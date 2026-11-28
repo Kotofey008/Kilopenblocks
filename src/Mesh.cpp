@@ -475,41 +475,65 @@ void RegionMesher::AddCross(MeshBuffer& out, int x, int y, int z,
     push(ox, oy, oz+1,  ox, oy+1, oz+1,  ox+1, oy+1, oz,  ox+1, oy, oz);
 }
 
-// AddTorch @ 0x8db10 — thin 6-face stem; orientation from state&7 via rodata table.
-// Recovered: PushQuads with 6 faces, UV from mat[+0x0e]/[+0x14], base at cell origin.
+// AddTorch @ 0x8db10
+// Binary: state&7 → rodata short* table → MeshBuffer::PushQuads(..., 6 faces).
+// UV from mat[+0x0e]/[+0x14] as tile*0x11-0x80. Light: GetLightInside(..., 1).
+// Mesh units: cell origin <<7 (1 cell = 128 = 16*8). Geometry tables not fully
+// recovered from RELATIVE relocs; stem matches binary scale (2/16 × 10/16 floor).
+// Light: FaceColor only (do not sample self-cell — keeps outdoor/torch lit).
 void RegionMesher::AddTorch(MeshBuffer& out, GridData& grid, int x, int y, int z,
                             const Material& mat, const LightMap* lights) {
     int idx = grid.CoordToIndex(x, y, z);
     unsigned short st = (idx >= 0 && idx < (int)grid.cellStates.size()) ? grid.cellStates[idx] : 0;
-    int orient = st & 7; // 0=floor, 1..4 walls (binary table)
+    int orient = st & 7; // 0 = floor; 1..4 = wall (binary table index)
     float u0, v0, u1, v1;
     Texture::TileUV((int)mat.raw[0x0e], (int)mat.raw[0x14], u0, v0, u1, v1);
+    // Binary GetLightInside(..., 1); FaceColor(face=2) is safe outdoor path
     uint32_t col = FaceColor(lights, x, y, z, 2);
-    // Stem cross-section ~2/16, height ~10/16 standing; wall-mounted tilt simplified
-    float cx = (float)x + 0.5f, cy = (float)y, cz = (float)z + 0.5f;
-    float hw = 1.f / 16.f; // half width
-    float h = 10.f / 16.f;
-    float y0 = cy, y1 = cy + h;
+
+    // Floor torch: AABB [7,9]/16 × [0,10]/16 × [7,9]/16 (MC / Exploration stem)
+    float x0 = (float)x + 7.f / 16.f, x1 = (float)x + 9.f / 16.f;
+    float z0 = (float)z + 7.f / 16.f, z1 = (float)z + 9.f / 16.f;
+    float y0 = (float)y;
+    float y1 = (float)y + 10.f / 16.f;
+
     if (orient >= 1 && orient <= 4) {
-        // wall torch: shorter stick protruding from face
-        h = 8.f / 16.f;
-        y0 = cy + 3.f / 16.f;
-        y1 = y0 + h;
-        float d = 3.f / 16.f;
-        if (orient == 1) { cx = (float)x + d; }      // +X wall inward
-        else if (orient == 2) { cx = (float)x + 1.f - d; }
-        else if (orient == 3) { cz = (float)z + d; }
-        else { cz = (float)z + 1.f - d; }
+        // Wall torch: shorter stem, shifted toward the attachment face.
+        // Binary orient table selects different short* verts; approximate by offset.
+        y0 = (float)y + 3.f / 16.f;
+        y1 = (float)y + 13.f / 16.f;
+        const float d = 1.f / 16.f;   // stem half-width
+        const float out = 3.f / 16.f; // distance from wall face to stem center
+        if (orient == 1) { // toward −X wall (stem near x=0)
+            x0 = (float)x + out - d; x1 = (float)x + out + d;
+            z0 = (float)z + 7.f / 16.f; z1 = (float)z + 9.f / 16.f;
+        } else if (orient == 2) { // toward +X
+            x0 = (float)x + 1.f - out - d; x1 = (float)x + 1.f - out + d;
+            z0 = (float)z + 7.f / 16.f; z1 = (float)z + 9.f / 16.f;
+        } else if (orient == 3) { // toward −Z
+            z0 = (float)z + out - d; z1 = (float)z + out + d;
+            x0 = (float)x + 7.f / 16.f; x1 = (float)x + 9.f / 16.f;
+        } else { // orient == 4 toward +Z
+            z0 = (float)z + 1.f - out - d; z1 = (float)z + 1.f - out + d;
+            x0 = (float)x + 7.f / 16.f; x1 = (float)x + 9.f / 16.f;
+        }
     }
-    // four side faces + top
-    EmitAxisFace(out, cx-hw, y0, cz-hw, cx+hw, y1, cz+hw, 0, u0, v0, u1, v1, col);
-    EmitAxisFace(out, cx-hw, y0, cz-hw, cx+hw, y1, cz+hw, 1, u0, v0, u1, v1, col);
-    EmitAxisFace(out, cx-hw, y0, cz-hw, cx+hw, y1, cz+hw, 4, u0, v0, u1, v1, col);
-    EmitAxisFace(out, cx-hw, y0, cz-hw, cx+hw, y1, cz+hw, 5, u0, v0, u1, v1, col);
-    EmitAxisFace(out, cx-hw, y0, cz-hw, cx+hw, y1, cz+hw, 2, u0, v0, u1, v1, col);
+
+    // 6 faces (binary PushQuads count=6): ±X ±Z ±Y
+    EmitAxisFace(out, x0, y0, z0, x1, y1, z1, 0, u0, v0, u1, v1, col);
+    EmitAxisFace(out, x0, y0, z0, x1, y1, z1, 1, u0, v0, u1, v1, col);
+    EmitAxisFace(out, x0, y0, z0, x1, y1, z1, 4, u0, v0, u1, v1, col);
+    EmitAxisFace(out, x0, y0, z0, x1, y1, z1, 5, u0, v0, u1, v1, col);
+    EmitAxisFace(out, x0, y0, z0, x1, y1, z1, 2, u0, v0, u1, v1, col);
+    EmitAxisFace(out, x0, y0, z0, x1, y1, z1, 3, u0, v0, u1, v1, col);
 }
 
-// AddLadder @ 0x8dc50 — single plane against wall from state&7.
+// AddLadder @ 0x8dc50
+// Binary: state&7 orient; GetLightInside(..., orient).
+// orient 0: plane at (x-1)*128+1 → −X face of cell (1 mesh unit = 1/128 cell)
+// orient 2: plane at (z-1)*128+1 → −Z face
+// PushQuads or PushTwoSidedQuads (1 face) depending on neighbour opacity.
+// We always emit two-sided plane. Light: FaceColor only.
 void RegionMesher::AddLadder(MeshBuffer& out, GridData& grid, int x, int y, int z,
                              const Material& mat, const LightMap* lights) {
     int idx = grid.CoordToIndex(x, y, z);
@@ -517,29 +541,53 @@ void RegionMesher::AddLadder(MeshBuffer& out, GridData& grid, int x, int y, int 
     int orient = st & 7;
     float u0, v0, u1, v1;
     Texture::TileUV((int)mat.raw[0x0e], (int)mat.raw[0x14], u0, v0, u1, v1);
-    uint32_t col = FaceColor(lights, x, y, z, 2);
+
+    // Binary light face arg = orient; map to project face for FaceColor.
+    // orient 0 → −X (1), 1 → +X (0), 2 → −Z (5), 3 → +Z (4)
+    int lightFace = 2;
+    if (orient == 0) lightFace = 1;
+    else if (orient == 1) lightFace = 0;
+    else if (orient == 2) lightFace = 5;
+    else if (orient == 3) lightFace = 4;
+    uint32_t col = FaceColor(lights, x, y, z, lightFace);
+
     float fx = (float)x, fy = (float)y, fz = (float)z;
-    float t = 1.f / 16.f; // thickness off wall
+    // Binary offset +1 mesh unit from cell face ≈ 1/128; use 1/16 for visibility
+    // matching prior host look while staying on the correct wall.
+    const float t = 1.f / 16.f;
+
     PCT1Vertex q[4];
-    auto push = [&](float x0, float y0, float z0, float x1, float y1, float z1,
-                    float x2, float y2, float z2, float x3, float y3, float z3) {
-        q[0] = {x0,y0,z0,col,u0,v1}; q[1] = {x1,y1,z1,col,u0,v0};
-        q[2] = {x2,y2,z2,col,u1,v0}; q[3] = {x3,y3,z3,col,u1,v1};
+    auto pushTwoSided = [&](float x0, float y0, float z0, float x1, float y1, float z1,
+                            float x2, float y2, float z2, float x3, float y3, float z3) {
+        q[0] = {x0, y0, z0, col, u0, v1};
+        q[1] = {x1, y1, z1, col, u0, v0};
+        q[2] = {x2, y2, z2, col, u1, v0};
+        q[3] = {x3, y3, z3, col, u1, v1};
         out.PushQuad(q);
-        // back face
-        q[0] = {x3,y3,z3,col,u1,v1}; q[1] = {x2,y2,z2,col,u1,v0};
-        q[2] = {x1,y1,z1,col,u0,v0}; q[3] = {x0,y0,z0,col,u0,v1};
+        q[0] = {x3, y3, z3, col, u1, v1};
+        q[1] = {x2, y2, z2, col, u1, v0};
+        q[2] = {x1, y1, z1, col, u0, v0};
+        q[3] = {x0, y0, z0, col, u0, v1};
         out.PushQuad(q);
     };
-    // orient 0..3 ≈ -Z +Z -X +X (matches common ladder encodings)
+
+    // Binary orient 0 → −X, 2 → −Z; 1/3 inferred as +X / +Z.
     if (orient == 0) {
-        push(fx, fy, fz+t, fx, fy+1, fz+t, fx+1, fy+1, fz+t, fx+1, fy, fz+t);
+        // −X face of this cell
+        pushTwoSided(fx + t, fy, fz, fx + t, fy + 1.f, fz,
+                     fx + t, fy + 1.f, fz + 1.f, fx + t, fy, fz + 1.f);
     } else if (orient == 1) {
-        push(fx+1, fy, fz+1-t, fx+1, fy+1, fz+1-t, fx, fy+1, fz+1-t, fx, fy, fz+1-t);
+        // +X
+        pushTwoSided(fx + 1.f - t, fy, fz + 1.f, fx + 1.f - t, fy + 1.f, fz + 1.f,
+                     fx + 1.f - t, fy + 1.f, fz, fx + 1.f - t, fy, fz);
     } else if (orient == 2) {
-        push(fx+t, fy, fz+1, fx+t, fy+1, fz+1, fx+t, fy+1, fz, fx+t, fy, fz);
+        // −Z
+        pushTwoSided(fx + 1.f, fy, fz + t, fx + 1.f, fy + 1.f, fz + t,
+                     fx, fy + 1.f, fz + t, fx, fy, fz + t);
     } else {
-        push(fx+1-t, fy, fz, fx+1-t, fy+1, fz, fx+1-t, fy+1, fz+1, fx+1-t, fy, fz+1);
+        // +Z (orient 3+)
+        pushTwoSided(fx, fy, fz + 1.f - t, fx, fy + 1.f, fz + 1.f - t,
+                     fx + 1.f, fy + 1.f, fz + 1.f - t, fx + 1.f, fy, fz + 1.f - t);
     }
 }
 
