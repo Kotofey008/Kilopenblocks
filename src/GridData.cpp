@@ -163,16 +163,9 @@ void GridData::SetCell(int x, int y, int z, unsigned char type, unsigned short s
                     if (L > 0) emit = L > emit ? L : emit;
                 }
             }
-            // Non-emit: only the cell's column (already MarkRegionDirty above + face
-            // neighbours). Emitters: dirty ±15 light radius in 16-col steps so torch
-            // light reach remeshes without full-world span every solid place.
-            if (emit > 0) {
-                const int step = 16;
-                const int span = 16;
-                for (int dz = -span; dz <= span; dz += step)
-                    for (int dx = -span; dx <= span; dx += step)
-                        MarkRegionDirty(x + dx, y, z + dz);
-            }
+            // Mesh remesh for lit columns happens when light nibbles change
+            // (LightMap::RunUpdate → MarkRegionDirty). Do not pre-dirty ±16
+            // region grid here — that + sync prop was the torch-toggle lag spike.
             NoteLightDirty(x, y, z, emit > 0 ? 15 : 2);
         }
     }

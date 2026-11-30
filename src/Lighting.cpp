@@ -569,50 +569,32 @@ void LightMap::PropagateBlockLights(GridData& grid) {
 
 void LightMap::PropagateBlockLightsLocal(GridData& grid, int minX, int maxX, int minY, int maxY,
                                          int minZ, int maxZ) {
-    // Immediate vertical sky for touched columns so dig/open roof is not left at
-    // sky=0 until app resume. Then mark those columns dirty so mesh rebuilds.
-    int lx0 = minX - ox_; if (lx0 < 0) lx0 = 0;
-    int lx1 = maxX - ox_; if (lx1 > sizeX_) lx1 = sizeX_;
-    int lz0 = minZ - oz_; if (lz0 < 0) lz0 = 0;
-    int lz1 = maxZ - oz_; if (lz1 > sizeZ_) lz1 = sizeZ_;
-    if (lx0 < lx1 && lz0 < lz1) {
-        PropagateSky(grid, lx0, lx1, 0, sizeY_, lz0, lz1);
-        for (int z = lz0; z < lz1; ++z)
-            for (int x = lx0; x < lx1; ++x)
-                grid.MarkRegionDirty(x + ox_, 0, z + oz_);
-    }
-    // Wide sky enqueue for horizontal entrance blend (processed budgeted).
-    const int margin = 8;
-    Enqueue(LightLayer::Sky,
-            minX - margin, oy_, minZ - margin,
-            maxX - 1 + margin, oy_ + sizeY_ - 1, maxZ - 1 + margin);
-
-    // Block: enqueue; if L-related (AABB ≥ ~15 or any emitter in box), sync flood
-    // with modest radius to avoid multi-frame lag on every solid place.
+    // Always enqueue (budgeted ProcessLightQueue). Sync full-volume PropagateBlock
+    // + MarkRegionDirty over R=15 on every torch/furnace toggle caused multi-frame lag.
+    // RunUpdate marks mesh dirty only when a light nibble actually changes.
+    (void)grid;
     int y0 = minY, y1 = maxY - 1;
     if (y1 < y0) y1 = y0;
-    bool anyEmit = false;
-    for (int z = minZ; z < maxZ && !anyEmit; ++z)
-        for (int y = y0; y <= y1 && !anyEmit; ++y)
-            for (int x = minX; x < maxX; ++x)
-                if (LightRules::EmissionAt(grid, x, y, z) > 0) { anyEmit = true; break; }
-    // Wide dirty AABB comes from NoteLightDirty(R=15) on L+/L- edits.
-    bool wide = (maxX - minX) >= 20 || (maxZ - minZ) >= 20;
-    if (anyEmit || wide) {
-        int R = anyEmit ? 12 : 10;
-        int bx0 = (minX - R) - ox_; if (bx0 < 0) bx0 = 0;
-        int bx1 = (maxX + R) - ox_; if (bx1 > sizeX_) bx1 = sizeX_;
-        int by0 = (y0 - R) - oy_; if (by0 < 0) by0 = 0;
-        int by1 = (y1 + R) - oy_; if (by1 > sizeY_) by1 = sizeY_;
-        int bz0 = (minZ - R) - oz_; if (bz0 < 0) bz0 = 0;
-        int bz1 = (maxZ + R) - oz_; if (bz1 > sizeZ_) bz1 = sizeZ_;
-        PropagateBlock(grid, bx0, bx1, by0, by1, bz0, bz1);
-        for (int z = bz0; z < bz1; ++z)
-            for (int x = bx0; x < bx1; ++x)
-                grid.MarkRegionDirty(x + ox_, 0, z + oz_);
-    } else {
-        Enqueue(LightLayer::Block, minX, y0, minZ, maxX - 1, y1, maxZ - 1);
+
+    const bool wide = (maxX - minX) >= 20 || (maxZ - minZ) >= 20;
+
+    // Sky: small dig/place boxes still get a column sky refresh so open roofs fill.
+    // Wide emitter AABBs (NoteLightDirty R=15) skip bulk sky — block light only.
+    if (!wide) {
+        int lx0 = minX - ox_; if (lx0 < 0) lx0 = 0;
+        int lx1 = maxX - ox_; if (lx1 > sizeX_) lx1 = sizeX_;
+        int lz0 = minZ - oz_; if (lz0 < 0) lz0 = 0;
+        int lz1 = maxZ - oz_; if (lz1 > sizeZ_) lz1 = sizeZ_;
+        if (lx0 < lx1 && lz0 < lz1)
+            PropagateSky(grid, lx0, lx1, 0, sizeY_, lz0, lz1);
+        const int margin = 4;
+        Enqueue(LightLayer::Sky,
+                minX - margin, oy_, minZ - margin,
+                maxX - 1 + margin, oy_ + sizeY_ - 1, maxZ - 1 + margin);
     }
+
+    // Block light always budgeted — torch toggle catches up over 1–3 frames.
+    Enqueue(LightLayer::Block, minX, y0, minZ, maxX - 1, y1, maxZ - 1);
 }
 
 void LightMap::RefreshColumnSky(GridData& grid, int worldOx, int worldOz, int colsX, int colsZ) {
