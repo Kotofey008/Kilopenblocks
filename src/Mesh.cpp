@@ -476,76 +476,95 @@ void RegionMesher::AddCross(MeshBuffer& out, int x, int y, int z,
 }
 
 // AddTorch @ 0x8db10
-// ConfigureState stores binary hit-face in state&7:
-//   0=XP 1=YP 2=ZP 3=XN 4=YN 5=ZN  (same as TracePoint / GetAddingPosition)
-// YP (1) = standing on floor; XP/XN/ZP/ZN = wall-mounted against that hit face
-// (torch cell is adjacent; stem sits on the face toward the support block).
-// UV: mat[+0x0e]/[+0x14] (Uzp/Vzp). Light: FaceColor only (outdoor-safe).
+// Binary: state&7 indexes short* geometry tables → PushQuads × 6 faces.
+// Mesh units: 1 cell = 128 (<<7); tables store absolute offsets in that space.
+// Floor table recovered @ SO .data 0x12cd00 (AABB 56..72 × 0..80 × 56..72).
+// Wall lean table @ 0x12dba0 (base y=24 near wall, top y=104 leaned into cell).
+// UV: crop sub-rect of atlas tile; V shifted +2 px (was 2 px low vs geometry).
 void RegionMesher::AddTorch(MeshBuffer& out, GridData& grid, int x, int y, int z,
                             const Material& mat, const LightMap* lights) {
     int idx = grid.CoordToIndex(x, y, z);
     unsigned short st = (idx >= 0 && idx < (int)grid.cellStates.size()) ? grid.cellStates[idx] : 0;
-    int face = st & 7; // binary face 0..5
-    // Full atlas tile — crop a sub-rect onto the stem (do not squash whole tile).
+    int face = st & 7; // binary 0=XP 1=YP 2=ZP 3=XN 4=YN 5=ZN
+
     float tu0, tv0, tu1, tv1;
     Texture::TileUV((int)mat.raw[0x0e], (int)mat.raw[0x14], tu0, tv0, tu1, tv1);
     const float tileDu = tu1 - tu0;
     const float tileDv = tv1 - tv0;
-    uint32_t col = FaceColor(lights, x, y, z, 2); // GetLightInside(...,1) approx
+    uint32_t col = FaceColor(lights, x, y, z, 2);
 
-    // Default floor stem [7,9]/16 × [0,10]/16 × [7,9]/16
-    float x0 = (float)x + 7.f / 16.f, x1 = (float)x + 9.f / 16.f;
-    float z0 = (float)z + 7.f / 16.f, z1 = (float)z + 9.f / 16.f;
-    float y0 = (float)y;
-    float y1 = (float)y + 10.f / 16.f;
-    // UV crop windows in 1/16 of tile (pixel-scale, not full-tile stretch)
-    float sideU0 = 7.f, sideU1 = 9.f;
-    float sideV0 = 0.f, sideV1 = 10.f;
-    float topU0 = 7.f, topU1 = 9.f;
-    float topV0 = 8.f, topV1 = 10.f;
-
-    if (face == 0 || face == 2 || face == 3 || face == 5) {
-        y0 = (float)y + 3.f / 16.f;
-        y1 = (float)y + 13.f / 16.f;
-        sideV0 = 3.f; sideV1 = 13.f;
-        const float hw = 1.f / 16.f;
-        const float inset = 3.f / 16.f;
-        if (face == 0) {
-            x0 = (float)x + inset - hw; x1 = (float)x + inset + hw;
-            z0 = (float)z + 7.f / 16.f; z1 = (float)z + 9.f / 16.f;
-        } else if (face == 3) {
-            x0 = (float)x + 1.f - inset - hw; x1 = (float)x + 1.f - inset + hw;
-            z0 = (float)z + 7.f / 16.f; z1 = (float)z + 9.f / 16.f;
-        } else if (face == 2) {
-            z0 = (float)z + inset - hw; z1 = (float)z + inset + hw;
-            x0 = (float)x + 7.f / 16.f; x1 = (float)x + 9.f / 16.f;
-        } else {
-            z0 = (float)z + 1.f - inset - hw; z1 = (float)z + 1.f - inset + hw;
-            x0 = (float)x + 7.f / 16.f; x1 = (float)x + 9.f / 16.f;
-        }
-    } else if (face == 4) {
-        y0 = (float)y + 6.f / 16.f;
-        y1 = (float)y + 1.f;
-        sideV0 = 6.f; sideV1 = 16.f;
-    }
-
-    auto crop = [&](float a0, float a1, float b0, float b1,
-                    float& ou0, float& ov0, float& ou1, float& ov1) {
-        ou0 = tu0 + (a0 / 16.f) * tileDu;
-        ou1 = tu0 + (a1 / 16.f) * tileDu;
-        ov0 = tv0 + (b0 / 16.f) * tileDv;
-        ov1 = tv0 + (b1 / 16.f) * tileDv;
+    // Floor verts: 6 faces × 4 verts × (x,y,z) in mesh units (from 0x12cd00)
+    static const short kFloor[6][4][3] = {
+        {{72, 80, 56}, {72, 80, 72}, {72,  0, 72}, {72,  0, 56}}, // +X
+        {{56, 80, 56}, {56, 80, 72}, {72, 80, 72}, {72, 80, 56}}, // +Y top
+        {{72, 80, 72}, {56, 80, 72}, {56,  0, 72}, {72,  0, 72}}, // +Z
+        {{56, 80, 72}, {56, 80, 56}, {56,  0, 56}, {56,  0, 72}}, // -X
+        {{56,  0, 56}, {72,  0, 56}, {72,  0, 72}, {56,  0, 72}}, // -Y bottom
+        {{56, 80, 56}, {72, 80, 56}, {72,  0, 56}, {56,  0, 56}}, // -Z
     };
-    float su0, sv0, su1, sv1, ku0, kv0, ku1, kv1;
-    crop(sideU0, sideU1, sideV0, sideV1, su0, sv0, su1, sv1);
-    crop(topU0, topU1, topV0, topV1, ku0, kv0, ku1, kv1);
+    // Wall lean (attach −X / XP hit): base near x=0, top leaned +X (from 0x12dba0)
+    static const short kWallXN[6][4][3] = {
+        {{40, 104, 56}, {40, 104, 72}, { 8,  24, 72}, { 8,  24, 56}},
+        {{24, 104, 56}, {24, 104, 72}, {40, 104, 72}, {40, 104, 56}},
+        {{40, 104, 72}, {24, 104, 72}, {-8,  24, 72}, { 8,  24, 72}},
+        {{24, 104, 72}, {24, 104, 56}, {-8,  24, 56}, {-8,  24, 72}},
+        {{-8,  24, 72}, {-8,  24, 56}, { 8,  24, 56}, { 8,  24, 72}},
+        {{24, 104, 56}, {40, 104, 56}, { 8,  24, 56}, {-8,  24, 56}},
+    };
 
-    EmitAxisFace(out, x0, y0, z0, x1, y1, z1, 0, su0, sv0, su1, sv1, col);
-    EmitAxisFace(out, x0, y0, z0, x1, y1, z1, 1, su0, sv0, su1, sv1, col);
-    EmitAxisFace(out, x0, y0, z0, x1, y1, z1, 4, su0, sv0, su1, sv1, col);
-    EmitAxisFace(out, x0, y0, z0, x1, y1, z1, 5, su0, sv0, su1, sv1, col);
-    EmitAxisFace(out, x0, y0, z0, x1, y1, z1, 2, ku0, kv0, ku1, kv1, col);
-    EmitAxisFace(out, x0, y0, z0, x1, y1, z1, 3, ku0, kv0, ku1, kv1, col);
+    const short (*src)[4][3] = kFloor;
+    bool wall = (face == 0 || face == 2 || face == 3 || face == 5);
+    if (wall)
+        src = kWallXN;
+
+    // UV crop in tile pixels; +2 V to match binary (texture was 2px low)
+    const float vShift = 2.f;
+    float sideU0 = 7.f, sideU1 = 9.f;
+    float sideV0 = wall ? (3.f + vShift) : (0.f + vShift);
+    float sideV1 = wall ? (13.f + vShift) : (10.f + vShift);
+    float topU0 = 7.f, topU1 = 9.f;
+    float topV0 = 8.f + vShift, topV1 = 10.f + vShift;
+
+    auto uOf = [&](float px) { return tu0 + (px / 16.f) * tileDu; };
+    auto vOf = [&](float py) { return tv0 + (py / 16.f) * tileDv; };
+    const float su0 = uOf(sideU0), su1 = uOf(sideU1);
+    const float sv0 = vOf(sideV0), sv1 = vOf(sideV1);
+    const float ku0 = uOf(topU0), ku1 = uOf(topU1);
+    const float kv0 = vOf(topV0), kv1 = vOf(topV1);
+
+    // Transform table mesh-units → world; mirror/swap for wall faces.
+    auto xform = [&](short mx, short my, short mz, float& ox, float& oy, float& oz) {
+        float fx = (float)mx, fy = (float)my, fz = (float)mz;
+        if (face == 3) { // XN: mirror X about cell center 64
+            fx = 128.f - fx;
+        } else if (face == 2) { // ZP: lean toward −Z → swap so table-X becomes Z from 0
+            float t = fx; fx = fz; fz = t;
+        } else if (face == 5) { // ZN: swap then mirror Z
+            float t = fx; fx = fz; fz = 128.f - t;
+        }
+        // face 0 XP: table as-is (lean +X from −X wall)
+        // face 1 YP / 4 YN: floor table
+        ox = (float)x + fx / 128.f;
+        oy = (float)y + fy / 128.f;
+        oz = (float)z + fz / 128.f;
+    };
+
+    PCT1Vertex q[4];
+    for (int fi = 0; fi < 6; ++fi) {
+        // Top/bottom faces (indices 1 and 4 in floor table) use top UV crop
+        const bool isY = (fi == 1 || fi == 4);
+        float u0 = isY ? ku0 : su0, u1 = isY ? ku1 : su1;
+        float v0 = isY ? kv0 : sv0, v1 = isY ? kv1 : sv1;
+        for (int vi = 0; vi < 4; ++vi) {
+            float px, py, pz;
+            xform(src[fi][vi][0], src[fi][vi][1], src[fi][vi][2], px, py, pz);
+            // UV corners: 0=(u0,v1) 1=(u0,v0) 2=(u1,v0) 3=(u1,v1) — same as EmitAxisFace
+            float u = (vi == 0 || vi == 1) ? u0 : u1;
+            float v = (vi == 0 || vi == 3) ? v1 : v0;
+            q[vi] = {px, py, pz, col, u, v};
+        }
+        out.PushQuad(q);
+    }
 }
 
 // AddLadder @ 0x8dc50
