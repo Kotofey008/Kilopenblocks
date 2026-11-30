@@ -50,16 +50,16 @@ Legend:
 
 | ID | Issue | Severity | Status | Original | Project | Action |
 |----|-------|----------|--------|----------|---------|--------|
-| BMT2-01 | Geometry table | **P0** | Open | state&7 → rodata short* table → PushQuads (6 faces) | Thin stem approx + basic orient | Recover table + PushQuads call exactly. |
-| BMT2-02 | Light argument | P1 | Open | GetLightInside(..., 1) | Generic FaceColor | Match. |
+| BMT2-01 | Geometry table | **P0** | **Partial** | state&7 → rodata short* → PushQuads×6 | Floor 7–9/16×10/16 stem; wall offset by orient 1–4 (2026-11-28) | Exact short tables still behind R_386_RELATIVE; not bit-exact verts. |
+| BMT2-02 | Light argument | P1 | **Partial** | GetLightInside(..., 1) | FaceColor face=2 (outdoor-safe) | Keep FaceColor; do not sample self-cell. |
 | BMT2-03 | Collision | P1 | Partial | Non-solid (Col / class) | CellHasCollision returns false for class 2 | OK; confirm selection box. |
 
 ### BMT 3 — Ladder
 
 | ID | Issue | Severity | Status | Original | Project | Action |
 |----|-------|----------|--------|----------|---------|--------|
-| BMT3-01 | Plane placement + side flags | **P0** | Open | Complex region side checks (0x2ed/0x4ad), state&7, wall attach | Single thin plane, orient 0..3 simplified | Recover full AddLadder body. |
-| BMT3-02 | Light direction | P1 | Open | Light from orient | Generic | Match. |
+| BMT3-01 | Plane placement + side flags | **P0** | **Partial** | orient 0→−X @ +1 mesh unit; 2→−Z; region edge early-outs | Two-sided plane on −X/+X/−Z/+Z by orient (2026-11-28) | Region side-flag early-outs (0x2ed/0x4ad) not yet; exact 1/128 offset optional. |
+| BMT3-02 | Light direction | P1 | **Partial** | GetLightInside(..., orient) | FaceColor mapped by orient | Outdoor-safe; not GetLightInside. |
 | BMT3-03 | OnLadder detection | P1 | Partial | class 3 overlap body AABB | Present | Verify extents. |
 | BMT3-04 | Place rules (reject Y faces) | P1 | Partial | IsPossibleToAdd rejects face 1/4 | Present | Keep. |
 

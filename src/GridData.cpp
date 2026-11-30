@@ -617,13 +617,17 @@ int GridData::GetCellCollisionBoxArray(int cellIndex, CellAabb* out, int maxOut)
         return 1;
     }
     uint8_t cls = m->prop01();
-    // BMT 1/4: binary GetCellCollisionBoxArray falls through to GetCellSelectionBox.
-    // Torch (2): no full-cell collision in project (binary has dedicated small AABB).
-    if (cls == 2) return 0;
+    unsigned short st = (cellIndex < (int)cellStates.size()) ? cellStates[cellIndex] : 0;
+    int n = 0;
+    auto push = [&](float x0, float y0, float z0, float x1, float y1, float z1) {
+        if (n >= maxOut) return;
+        out[n].mn = Vector(x0, y0, z0);
+        out[n].mx = Vector(x1, y1, z1);
+        ++n;
+    };
+
+    // Col==0 classes that still need ray/break AABBs (plants, torch, ladder).
     if (cls == 1 || cls == 4) {
-        // Same as GetCellSelectionBox BMT1/4 (binary 0x8f080).
-        // Returned even when Col==0 so FindFirstUsedCell can break plants;
-        // Entity physics must gate on Col separately (binary does).
         const float kHalf = 0.5f;
         const float kCenter = 8.f;
         const float kInv16 = 0.0625f;
@@ -636,16 +640,51 @@ int GridData::GetCellCollisionBoxArray(int cellIndex, CellAabb* out, int maxOut)
         out[0].mx = Vector(ox + maxXZ, oy + maxY, oz + maxXZ);
         return 1;
     }
-    if (!m->col()) return 0;
+    // BMT 2 torch — state&7 = binary face (ConfigureState)
+    if (cls == 2) {
+        int face = st & 7;
+        if (face == 0 || face == 2 || face == 3 || face == 5) {
+            const float hw = 1.f / 16.f, inset = 3.f / 16.f;
+            float y0 = oy + 3.f / 16.f, y1 = oy + 13.f / 16.f;
+            if (face == 0)
+                push(ox + inset - hw, y0, oz + 7.f / 16.f,
+                     ox + inset + hw, y1, oz + 9.f / 16.f);
+            else if (face == 3)
+                push(ox + 1.f - inset - hw, y0, oz + 7.f / 16.f,
+                     ox + 1.f - inset + hw, y1, oz + 9.f / 16.f);
+            else if (face == 2)
+                push(ox + 7.f / 16.f, y0, oz + inset - hw,
+                     ox + 9.f / 16.f, y1, oz + inset + hw);
+            else
+                push(ox + 7.f / 16.f, y0, oz + 1.f - inset - hw,
+                     ox + 9.f / 16.f, y1, oz + 1.f - inset + hw);
+        } else if (face == 4) {
+            push(ox + 7.f / 16.f, oy + 6.f / 16.f, oz + 7.f / 16.f,
+                 ox + 9.f / 16.f, oy + 1.f, oz + 9.f / 16.f);
+        } else {
+            push(ox + 7.f / 16.f, oy, oz + 7.f / 16.f,
+                 ox + 9.f / 16.f, oy + 10.f / 16.f, oz + 9.f / 16.f);
+        }
+        return n;
+    }
+    // BMT 3 ladder — thin plane; Col often 0
+    if (cls == 3) {
+        int face = st & 7;
+        float th = 3.f / 16.f;
+        if (face == 0)
+            push(ox, oy, oz, ox + th, oy + 1.f, oz + 1.f);
+        else if (face == 3)
+            push(ox + 1.f - th, oy, oz, ox + 1.f, oy + 1.f, oz + 1.f);
+        else if (face == 2)
+            push(ox, oy, oz, ox + 1.f, oy + 1.f, oz + th);
+        else if (face == 5)
+            push(ox, oy, oz + 1.f - th, ox + 1.f, oy + 1.f, oz + 1.f);
+        else
+            push(ox, oy, oz, ox + th, oy + 1.f, oz + 1.f);
+        return n;
+    }
 
-    unsigned short st = (cellIndex < (int)cellStates.size()) ? cellStates[cellIndex] : 0;
-    int n = 0;
-    auto push = [&](float x0, float y0, float z0, float x1, float y1, float z1) {
-        if (n >= maxOut) return;
-        out[n].mn = Vector(x0, y0, z0);
-        out[n].mx = Vector(x1, y1, z1);
-        ++n;
-    };
+    if (!m->col()) return 0;
 
     if (cls == 0) {
         int ht = (int)m->height();
@@ -654,15 +693,6 @@ int GridData::GetCellCollisionBoxArray(int cellIndex, CellAabb* out, int maxOut)
         float y0 = oy, y1 = oy + h;
         if (st & 4) { y1 = oy + 1.f; y0 = y1 - h; }
         push(ox, y0, oz, ox + 1.f, y1, oz + 1.f);
-        return n;
-    }
-    if (cls == 3) {
-        int facing = st & 7;
-        float th = 3.f / 16.f;
-        if (facing == 0) push(ox, oy, oz, ox+1, oy+1, oz+th);
-        else if (facing == 2) push(ox, oy, oz, ox+th, oy+1, oz+1);
-        else if (facing == 3) push(ox+1-th, oy, oz, ox+1, oy+1, oz+1);
-        else push(ox, oy, oz+1-th, ox+1, oy+1, oz+1);
         return n;
     }
     if (cls == 5) {
