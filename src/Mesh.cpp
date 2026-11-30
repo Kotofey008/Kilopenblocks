@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstring>
 #include <vector>
+#include <cstdint>
 
 void MeshBuffer::Create(int maxVerts, int maxIndices) {
     verts_.clear();
@@ -475,17 +476,21 @@ void RegionMesher::AddCross(MeshBuffer& out, int x, int y, int z,
     push(ox, oy, oz+1,  ox, oy+1, oz+1,  ox+1, oy+1, oz,  ox+1, oy, oz);
 }
 
-// AddTorch @ 0x8db10
-// state&7 = binary face (ConfigureState). Mesh units: 1 cell = 128 (<<7).
-// Floor table SO 0x12cd00: AABB 56..72 × 0..80 × 56..72.
-// Wall lean SO 0x12dba0: base y=24 at wall (a≈-8..+8), top y=104 leaned (a≈24..40).
-// UV: crop 2px-wide strip of atlas tile; V shifted +2 px.
-// Light: FaceColor only — lighting path untouched.
+// AddTorch @ 0x8db10 — exact binary path
+// state&7 → short* table (ebx-0x1e14)[face]; PushQuads × 6.
+// Mesh units: cell origin << 7, verts are absolute offsets in that space.
+// UV base = tile*17-128; per-vert char deltas from table ebx+0xccc (0x12dcc0):
+//   sides: (9,6)(7,6)(7,16)(9,16)  top: (9,8)(7,8)(7,6)(9,6)  bot: (9,16)(7,16)(7,14)(9,14)
+// Orient tables (.data vaddr, paddr=vaddr-0x1000):
+//   0 XP wall 0x12eba0, 1 YP floor 0x12dd00, 2 ZP wall 0x12ec40,
+//   3 XN wall 0x12ece0, 4 YN floor 0x12dd00, 5 ZN wall 0x12ed80.
+// Light: GetLightInside(...,1) → FaceColor face 2.
 void RegionMesher::AddTorch(MeshBuffer& out, GridData& grid, int x, int y, int z,
                             const Material& mat, const LightMap* lights) {
     int idx = grid.CoordToIndex(x, y, z);
     unsigned short st = (idx >= 0 && idx < (int)grid.cellStates.size()) ? grid.cellStates[idx] : 0;
     int face = st & 7;
+    if (face < 0 || face > 7) face = 1;
 
     float tu0, tv0, tu1, tv1;
     Texture::TileUV((int)mat.raw[0x0e], (int)mat.raw[0x14], tu0, tv0, tu1, tv1);
@@ -493,97 +498,91 @@ void RegionMesher::AddTorch(MeshBuffer& out, GridData& grid, int x, int y, int z
     const float tileDv = tv1 - tv0;
     uint32_t col = FaceColor(lights, x, y, z, 2);
 
-    auto cropUV = [&](float u0px, float u1px, float v0px, float v1px,
-                      float& ou0, float& ov0, float& ou1, float& ov1) {
-        ou0 = tu0 + (u0px / 16.f) * tileDu;
-        ou1 = tu0 + (u1px / 16.f) * tileDu;
-        ov0 = tv0 + (v0px / 16.f) * tileDv;
-        ov1 = tv0 + (v1px / 16.f) * tileDv;
+    // Geometry: 6 faces × 4 verts × (x,y,z) mesh units — orient 0..5
+    static const short kGeom[6][6][4][3] = {
+        // orient 0 XP wall @ 0x12eba0
+        {
+            {{40,104,56},{40,104,72},{8,24,72},{8,24,56}},
+            {{24,104,56},{24,104,72},{40,104,72},{40,104,56}},
+            {{40,104,72},{24,104,72},{-8,24,72},{8,24,72}},
+            {{24,104,72},{24,104,56},{-8,24,56},{-8,24,72}},
+            {{-8,24,72},{-8,24,56},{8,24,56},{8,24,72}},
+            {{24,104,56},{40,104,56},{8,24,56},{-8,24,56}},
+        },
+        // orient 1 YP floor @ 0x12dd00
+        {
+            {{72,80,56},{72,80,72},{72,0,72},{72,0,56}},
+            {{56,80,56},{56,80,72},{72,80,72},{72,80,56}},
+            {{72,80,72},{56,80,72},{56,0,72},{72,0,72}},
+            {{56,80,72},{56,80,56},{56,0,56},{56,0,72}},
+            {{56,0,72},{56,0,56},{72,0,56},{72,0,72}},
+            {{56,80,56},{72,80,56},{72,0,56},{56,0,56}},
+        },
+        // orient 2 ZP wall @ 0x12ec40
+        {
+            {{72,104,24},{72,104,40},{72,24,8},{72,24,-8}},
+            {{56,104,24},{56,104,40},{72,104,40},{72,104,24}},
+            {{72,104,40},{56,104,40},{56,24,8},{72,24,8}},
+            {{56,104,40},{56,104,24},{56,24,-8},{56,24,8}},
+            {{56,24,8},{56,24,-8},{72,24,-8},{72,24,8}},
+            {{56,104,24},{72,104,24},{72,24,-8},{56,24,-8}},
+        },
+        // orient 3 XN wall @ 0x12ece0
+        {
+            {{104,104,56},{104,104,72},{136,24,72},{136,24,56}},
+            {{88,104,56},{88,104,72},{104,104,72},{104,104,56}},
+            {{104,104,72},{88,104,72},{120,24,72},{136,24,72}},
+            {{88,104,72},{88,104,56},{120,24,56},{120,24,72}},
+            {{120,24,72},{120,24,56},{136,24,56},{136,24,72}},
+            {{88,104,56},{104,104,56},{136,24,56},{120,24,56}},
+        },
+        // orient 4 YN — same as floor
+        {
+            {{72,80,56},{72,80,72},{72,0,72},{72,0,56}},
+            {{56,80,56},{56,80,72},{72,80,72},{72,80,56}},
+            {{72,80,72},{56,80,72},{56,0,72},{72,0,72}},
+            {{56,80,72},{56,80,56},{56,0,56},{56,0,72}},
+            {{56,0,72},{56,0,56},{72,0,56},{72,0,72}},
+            {{56,80,56},{72,80,56},{72,0,56},{56,0,56}},
+        },
+        // orient 5 ZN wall @ 0x12ed80
+        {
+            {{72,104,88},{72,104,104},{72,24,136},{72,24,120}},
+            {{56,104,88},{56,104,104},{72,104,104},{72,104,88}},
+            {{72,104,104},{56,104,104},{56,24,136},{72,24,136}},
+            {{56,104,104},{56,104,88},{56,24,120},{56,24,136}},
+            {{56,24,136},{56,24,120},{72,24,120},{72,24,136}},
+            {{56,104,88},{72,104,88},{72,24,120},{56,24,120}},
+        },
+    };
+    // UV char deltas ebx+0xccc — 6 faces × 4 verts × (u,v) in tile pixels
+    static const int8_t kUV[6][4][2] = {
+        {{9,6},{7,6},{7,16},{9,16}}, // side
+        {{9,8},{7,8},{7,6},{9,6}},   // top
+        {{9,6},{7,6},{7,16},{9,16}},
+        {{9,6},{7,6},{7,16},{9,16}},
+        {{9,16},{7,16},{7,14},{9,14}}, // bottom
+        {{9,6},{7,6},{7,16},{9,16}},
     };
 
-    // Two-sided so lean mirrors never leave back-face-only (inverted) torch.
-    auto pushTS = [&](float x0, float y0, float z0, float x1, float y1, float z1,
-                      float x2, float y2, float z2, float x3, float y3, float z3,
-                      float u0, float v0, float u1, float v1) {
-        PCT1Vertex q[4];
-        q[0] = {x0, y0, z0, col, u0, v1};
-        q[1] = {x1, y1, z1, col, u0, v0};
-        q[2] = {x2, y2, z2, col, u1, v0};
-        q[3] = {x3, y3, z3, col, u1, v1};
-        out.PushQuad(q);
-        q[0] = {x3, y3, z3, col, u1, v1};
-        q[1] = {x2, y2, z2, col, u1, v0};
-        q[2] = {x1, y1, z1, col, u0, v0};
-        q[3] = {x0, y0, z0, col, u0, v1};
-        out.PushQuad(q);
-    };
+    int orient = face;
+    if (orient > 5) orient = 1; // 6,7 → floor table
 
     const float inv = 1.f / 128.f;
     const float ox = (float)x, oy = (float)y, oz = (float)z;
-    const bool wall = (face == 0 || face == 2 || face == 3 || face == 5);
-
-    float su0, sv0, su1, sv1, ku0, kv0, ku1, kv1;
-
-    if (!wall) {
-        // Floor AABB from 0x12cd00. UV: U 7..9, V 0..10 +2 = 2..12.
-        cropUV(7.f, 9.f, 2.f, 12.f, su0, sv0, su1, sv1);
-        cropUV(7.f, 9.f, 10.f, 12.f, ku0, kv0, ku1, kv1);
-        float x0 = ox + 56.f * inv, x1 = ox + 72.f * inv;
-        float z0 = oz + 56.f * inv, z1 = oz + 72.f * inv;
-        float y0 = oy, y1 = oy + 80.f * inv;
-        pushTS(x1, y0, z0, x1, y1, z0, x1, y1, z1, x1, y0, z1, su0, sv0, su1, sv1);
-        pushTS(x0, y0, z1, x0, y1, z1, x0, y1, z0, x0, y0, z0, su0, sv0, su1, sv1);
-        pushTS(x1, y0, z1, x1, y1, z1, x0, y1, z1, x0, y0, z1, su0, sv0, su1, sv1);
-        pushTS(x0, y0, z0, x0, y1, z0, x1, y1, z0, x1, y0, z0, su0, sv0, su1, sv1);
-        pushTS(x0, y1, z0, x0, y1, z1, x1, y1, z1, x1, y1, z0, ku0, kv0, ku1, kv1);
-        pushTS(x0, y0, z1, x0, y0, z0, x1, y0, z0, x1, y0, z1, ku0, kv0, ku1, kv1);
-        return;
-    }
-
-    // Wall lean from 0x12dba0: base a=-8..+8 y=24; top a=24..40 y=104; c=-8..+8.
-    cropUV(7.f, 9.f, 5.f, 15.f, su0, sv0, su1, sv1);  // V 3..13 +2
-    cropUV(7.f, 9.f, 10.f, 12.f, ku0, kv0, ku1, kv1);
-
-    // Local: a = depth from wall into cell, c = lateral about mid 64, y = height.
-    auto toWorld = [&](float a, float c, float ym, float& wx, float& wy, float& wz) {
-        float lz = c + 64.f;
-        if (face == 0) { // XP: wall −X, lean +X
-            wx = ox + a * inv; wy = oy + ym * inv; wz = oz + lz * inv;
-        } else if (face == 3) { // XN: wall +X, lean −X
-            wx = ox + (128.f - a) * inv; wy = oy + ym * inv; wz = oz + lz * inv;
-        } else if (face == 2) { // ZP: wall −Z, lean +Z
-            wx = ox + lz * inv; wy = oy + ym * inv; wz = oz + a * inv;
-        } else { // ZN: wall +Z, lean −Z
-            wx = ox + lz * inv; wy = oy + ym * inv; wz = oz + (128.f - a) * inv;
+    PCT1Vertex q[4];
+    for (int fi = 0; fi < 6; ++fi) {
+        for (int vi = 0; vi < 4; ++vi) {
+            float px = ox + (float)kGeom[orient][fi][vi][0] * inv;
+            float py = oy + (float)kGeom[orient][fi][vi][1] * inv;
+            float pz = oz + (float)kGeom[orient][fi][vi][2] * inv;
+            // char UV is absolute pixel within 16×16 tile
+            float u = tu0 + ((float)kUV[fi][vi][0] / 16.f) * tileDu;
+            float v = tv0 + ((float)kUV[fi][vi][1] / 16.f) * tileDv;
+            q[vi] = {px, py, pz, col, u, v};
         }
-    };
-
-    float b00[3], b01[3], b10[3], b11[3];
-    float t00[3], t01[3], t10[3], t11[3];
-    // base a=-8, top a=24/40 matching table spread
-    toWorld(-8.f, -8.f, 24.f, b00[0], b00[1], b00[2]);
-    toWorld(-8.f, +8.f, 24.f, b01[0], b01[1], b01[2]);
-    toWorld(+8.f, -8.f, 24.f, b10[0], b10[1], b10[2]);
-    toWorld(+8.f, +8.f, 24.f, b11[0], b11[1], b11[2]);
-    toWorld(24.f, -8.f, 104.f, t00[0], t00[1], t00[2]);
-    toWorld(24.f, +8.f, 104.f, t01[0], t01[1], t01[2]);
-    toWorld(40.f, -8.f, 104.f, t10[0], t10[1], t10[2]);
-    toWorld(40.f, +8.f, 104.f, t11[0], t11[1], t11[2]);
-
-    // Four sides of the lean prism
-    pushTS(b00[0], b00[1], b00[2], t00[0], t00[1], t00[2],
-           t10[0], t10[1], t10[2], b10[0], b10[1], b10[2], su0, sv0, su1, sv1);
-    pushTS(b11[0], b11[1], b11[2], t11[0], t11[1], t11[2],
-           t01[0], t01[1], t01[2], b01[0], b01[1], b01[2], su0, sv0, su1, sv1);
-    pushTS(b10[0], b10[1], b10[2], t10[0], t10[1], t10[2],
-           t11[0], t11[1], t11[2], b11[0], b11[1], b11[2], su0, sv0, su1, sv1);
-    pushTS(b01[0], b01[1], b01[2], t01[0], t01[1], t01[2],
-           t00[0], t00[1], t00[2], b00[0], b00[1], b00[2], su0, sv0, su1, sv1);
-    // Top + bottom
-    pushTS(t00[0], t00[1], t00[2], t01[0], t01[1], t01[2],
-           t11[0], t11[1], t11[2], t10[0], t10[1], t10[2], ku0, kv0, ku1, kv1);
-    pushTS(b00[0], b00[1], b00[2], b10[0], b10[1], b10[2],
-           b11[0], b11[1], b11[2], b01[0], b01[1], b01[2], ku0, kv0, ku1, kv1);
+        out.PushQuad(q);
+    }
 }
 
 // AddLadder @ 0x8dc50

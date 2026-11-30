@@ -569,17 +569,16 @@ void LightMap::PropagateBlockLights(GridData& grid) {
 
 void LightMap::PropagateBlockLightsLocal(GridData& grid, int minX, int maxX, int minY, int maxY,
                                          int minZ, int maxZ) {
-    // Always enqueue (budgeted ProcessLightQueue). Sync full-volume PropagateBlock
-    // + MarkRegionDirty over R=15 on every torch/furnace toggle caused multi-frame lag.
-    // RunUpdate marks mesh dirty only when a light nibble actually changes.
-    (void)grid;
+    // Wide AABB (NoteLightDirty R=15 on emitter toggle): finish block light NOW via
+    // PropagateBlock. Budgeted RunUpdate used to erase the box mid-pass so neighbour
+    // columns kept old light until a local SetCell re-dirtied them.
+    // Mesh dirty only when a nibble actually changes (inside PropagateBlock/setBlk path
+    // we also mark below after prop).
     int y0 = minY, y1 = maxY - 1;
     if (y1 < y0) y1 = y0;
 
     const bool wide = (maxX - minX) >= 20 || (maxZ - minZ) >= 20;
 
-    // Sky: small dig/place boxes still get a column sky refresh so open roofs fill.
-    // Wide emitter AABBs (NoteLightDirty R=15) skip bulk sky — block light only.
     if (!wide) {
         int lx0 = minX - ox_; if (lx0 < 0) lx0 = 0;
         int lx1 = maxX - ox_; if (lx1 > sizeX_) lx1 = sizeX_;
@@ -591,10 +590,31 @@ void LightMap::PropagateBlockLightsLocal(GridData& grid, int minX, int maxX, int
         Enqueue(LightLayer::Sky,
                 minX - margin, oy_, minZ - margin,
                 maxX - 1 + margin, oy_ + sizeY_ - 1, maxZ - 1 + margin);
+        Enqueue(LightLayer::Block, minX, y0, minZ, maxX - 1, y1, maxZ - 1);
+        return;
     }
 
-    // Block light always budgeted — torch toggle catches up over 1–3 frames.
-    Enqueue(LightLayer::Block, minX, y0, minZ, maxX - 1, y1, maxZ - 1);
+    // Emitter radius: clamp to lightmap, sync block flood, mark touched columns.
+    int bx0 = minX - ox_; if (bx0 < 0) bx0 = 0;
+    int bx1 = maxX - ox_; if (bx1 > sizeX_) bx1 = sizeX_;
+    int by0 = y0 - oy_; if (by0 < 0) by0 = 0;
+    int by1 = (y1 + 1) - oy_; if (by1 > sizeY_) by1 = sizeY_;
+    int bz0 = minZ - oz_; if (bz0 < 0) bz0 = 0;
+    int bz1 = maxZ - oz_; if (bz1 > sizeZ_) bz1 = sizeZ_;
+    if (bx0 >= bx1 || by0 >= by1 || bz0 >= bz1) return;
+
+    PropagateBlock(grid, bx0, bx1, by0, by1, bz0, bz1);
+    // Remesh columns in the light radius (region stride 16).
+    for (int z = bz0; z < bz1; z += 16)
+        for (int x = bx0; x < bx1; x += 16)
+            grid.MarkRegionDirty(x + ox_, 0, z + oz_);
+    // Also mark the trailing partial columns
+    if (((bz1 - 1) & 15) != 0)
+        for (int x = bx0; x < bx1; x += 16)
+            grid.MarkRegionDirty(x + ox_, 0, (bz1 - 1) + oz_);
+    if (((bx1 - 1) & 15) != 0)
+        for (int z = bz0; z < bz1; z += 16)
+            grid.MarkRegionDirty((bx1 - 1) + ox_, 0, z + oz_);
 }
 
 void LightMap::RefreshColumnSky(GridData& grid, int worldOx, int worldOz, int colsX, int colsZ) {
