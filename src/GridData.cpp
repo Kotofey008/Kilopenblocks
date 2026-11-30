@@ -2830,12 +2830,20 @@ void GridData::CloseStorage() {
 }
 
 bool GridData::SaveWorld(const char* path) {
-    // Write every 16×sizeY×16 column into an EXP1 file.
+    // Flush resident columns into EXP1. Logical bounds describe the full world on disk.
     if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) return false;
-    if (!OpenStorage(path, true)) return false;
+    if (!storage_ || !storage_->IsOpen()) {
+        if (!OpenStorage(path, true)) return false;
+    }
 
-    // Header object: origin + size (so LoadWorld can rebuild the grid)
-    int hdr[6] = {originX, originY, originZ, sizeX, sizeY, sizeZ};
+    // Header: logical world min + extent (or resident if logical unset)
+    const int lminX = streamingWorld_ ? logicalMinX_ : originX;
+    const int lminY = streamingWorld_ ? logicalMinY_ : originY;
+    const int lminZ = streamingWorld_ ? logicalMinZ_ : originZ;
+    const int lsx = streamingWorld_ ? (logicalMaxX_ - logicalMinX_) : sizeX;
+    const int lsy = streamingWorld_ ? (logicalMaxY_ - logicalMinY_) : sizeY;
+    const int lsz = streamingWorld_ ? (logicalMaxZ_ - logicalMinZ_) : sizeZ;
+    int hdr[8] = {lminX, lminY, lminZ, lsx, lsy, lsz, originX, originZ};
     if (!storage_->BeginTransaction()) return false;
     if (!storage_->SetHeaderObject(hdr, (int)sizeof(hdr))) {
         storage_->CancelTransaction();
@@ -2843,24 +2851,19 @@ bool GridData::SaveWorld(const char* path) {
     }
     if (!storage_->CommitTransaction()) return false;
 
+    // Save currently resident columns only (rest already on disk from streaming gen)
     const int rxCount = (sizeX + 15) / 16;
     const int rzCount = (sizeZ + 15) / 16;
     for (int rz = 0; rz < rzCount; ++rz) {
         for (int rx = 0; rx < rxCount; ++rx) {
-            if (!SaveColumn(rx, rz)) {
-                CloseStorage();
-                return false;
-            }
+            if (!SaveColumn(rx, rz)) return false;
         }
     }
-    // Keep storage open for further incremental saves, or close:
-    // CloseStorage();
     return true;
 }
 
 bool GridData::LoadWorld(const char* path) {
     if (!OpenStorage(path, false)) {
-        // Backward compat: try legacy ELW1
         FILE* fp = std::fopen(path, "rb");
         if (!fp) return false;
         char magic[4];
@@ -2889,41 +2892,158 @@ bool GridData::LoadWorld(const char* path) {
         }
         std::fread(cellStates.data(), sizeof(unsigned short), n, fp);
         std::fclose(fp);
+        SetLogicalWorldBounds(originX, originY, originZ, originX + sizeX, originY + sizeY,
+                              originZ + sizeZ);
+        streamingWorld_ = false;
         meshesDirty_ = true;
         return true;
     }
 
-    // EXP1 path
-    int hdr[6] = {0};
+    int hdr[8] = {0};
     int hdrSize = (int)sizeof(hdr);
     if (!storage_->BeginTransaction()) return false;
-    if (!storage_->GetHeaderObject(hdr, hdrSize) || hdrSize < (int)sizeof(hdr)) {
-        storage_->CancelTransaction();
-        // Header missing: still allow loading columns if dims already set
-    } else {
-        originX = hdr[0];
-        originY = hdr[1];
-        originZ = hdr[2];
-        sizeX = hdr[3];
-        sizeY = hdr[4];
-        sizeZ = hdr[5];
-    }
+    bool got = storage_->GetHeaderObject(hdr, hdrSize) && hdrSize >= 24;
     storage_->CancelTransaction();
+    if (!got) return false;
 
-    if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) return false;
-    size_t n = (size_t)sizeX * (size_t)sizeY * (size_t)sizeZ;
-    cellTypes.assign(n, 0);
-    cellStates.assign(n, 0);
+    logicalMinX_ = hdr[0];
+    logicalMinY_ = hdr[1];
+    logicalMinZ_ = hdr[2];
+    logicalMaxX_ = hdr[0] + hdr[3];
+    logicalMaxY_ = hdr[1] + hdr[4];
+    logicalMaxZ_ = hdr[2] + hdr[5];
+    streamingWorld_ = true;
+    worldMin = Vector((float)logicalMinX_, (float)logicalMinY_, (float)logicalMinZ_);
+    worldMax = Vector((float)logicalMaxX_, (float)logicalMaxY_, (float)logicalMaxZ_);
+
+    // Resident window size: prefer current size if set, else logical (small worlds) or 128
+    int rsx = sizeX > 0 ? sizeX : (hdr[3] <= 192 ? hdr[3] : 128);
+    int rsy = sizeY > 0 ? sizeY : hdr[4];
+    int rsz = sizeZ > 0 ? sizeZ : (hdr[5] <= 192 ? hdr[5] : 128);
+    if (rsy < 16) rsy = hdr[4] > 0 ? hdr[4] : 128;
+
+    int centerX = hdrSize >= 32 ? hdr[6] + rsx / 2 : (logicalMinX_ + logicalMaxX_) / 2;
+    int centerZ = hdrSize >= 32 ? hdr[7] + rsz / 2 : (logicalMinZ_ + logicalMaxZ_) / 2;
+    int ox = centerX - rsx / 2;
+    int oz = centerZ - rsz / 2;
+    // Align to 16
+    ox &= ~15;
+    oz &= ~15;
+    AllocateResident(rsx, rsy, rsz, ox, logicalMinY_, oz);
 
     const int rxCount = (sizeX + 15) / 16;
     const int rzCount = (sizeZ + 15) / 16;
     for (int rz = 0; rz < rzCount; ++rz) {
         for (int rx = 0; rx < rxCount; ++rx) {
-            const int wx = originX + rx * 16;
-            const int wz = originZ + rz * 16;
-            LoadColumn(rx, rz, wx, wz);  // missing columns stay air
+            LoadColumn(rx, rz, originX + rx * 16, originZ + rz * 16);
         }
     }
+    meshesDirty_ = true;
+    return true;
+}
+
+void GridData::SetLogicalWorldBounds(int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
+    logicalMinX_ = minX;
+    logicalMinY_ = minY;
+    logicalMinZ_ = minZ;
+    logicalMaxX_ = maxX;
+    logicalMaxY_ = maxY;
+    logicalMaxZ_ = maxZ;
+    worldMin = Vector((float)minX, (float)minY, (float)minZ);
+    worldMax = Vector((float)maxX, (float)maxY, (float)maxZ);
+}
+
+void GridData::AllocateResident(int sx, int sy, int sz, int ox, int oy, int oz) {
+    if (sx < 16) sx = 16;
+    if (sy < 16) sy = 16;
+    if (sz < 16) sz = 16;
+    sx = (sx + 15) & ~15;
+    sz = (sz + 15) & ~15;
+    originX = ox;
+    originY = oy;
+    originZ = oz;
+    sizeX = sx;
+    sizeY = sy;
+    sizeZ = sz;
+    size_t n = (size_t)sx * (size_t)sy * (size_t)sz;
+    cellTypes.assign(n, 0);
+    cellStates.assign(n, 0);
+    aux4000L0_.assign((n >> 4) + 1, 0);
+    aux4000L1_.assign((n >> 8) + 1, 0);
+    aux4000L2_.assign((n >> 12) + 1, 0);
+    aux4000L3_.assign((n >> 16) + 1, 0);
+    InitRegions();
+    meshesDirty_ = true;
+}
+
+bool GridData::SetView(float worldX, float worldZ) {
+    if (!streamingWorld_ || !storage_) return false;
+    int rsx = sizeX, rsy = sizeY, rsz = sizeZ;
+    if (rsx < 16 || rsz < 16) return false;
+
+    int newOx = ((int)worldX - rsx / 2) & ~15;
+    int newOz = ((int)worldZ - rsz / 2) & ~15;
+    // Clamp window inside logical world when possible
+    if (logicalMaxX_ > logicalMinX_ + rsx) {
+        if (newOx < logicalMinX_) newOx = logicalMinX_ & ~15;
+        if (newOx + rsx > logicalMaxX_) newOx = (logicalMaxX_ - rsx) & ~15;
+    }
+    if (logicalMaxZ_ > logicalMinZ_ + rsz) {
+        if (newOz < logicalMinZ_) newOz = logicalMinZ_ & ~15;
+        if (newOz + rsz > logicalMaxZ_) newOz = (logicalMaxZ_ - rsz) & ~15;
+    }
+    if (newOx == originX && newOz == originZ) return false;
+
+    // Flush current resident columns to disk
+    const int rxCount = (rsx + 15) / 16;
+    const int rzCount = (rsz + 15) / 16;
+    for (int rz = 0; rz < rzCount; ++rz)
+        for (int rx = 0; rx < rxCount; ++rx) SaveColumn(rx, rz);
+
+    AllocateResident(rsx, rsy, rsz, newOx, originY, newOz);
+    for (int rz = 0; rz < rzCount; ++rz)
+        for (int rx = 0; rx < rxCount; ++rx)
+            LoadColumn(rx, rz, originX + rx * 16, originZ + rz * 16);
+
+    SyncHierarchyFromStates();
+    meshesDirty_ = true;
+    return true;
+}
+
+bool GridData::GenerateWorldStreamingFn(ColumnGenFn fn, void* user, int centerX, int centerZ,
+                                        int residentSX, int residentSY, int residentSZ) {
+    if (!fn || !storage_ || !storage_->IsOpen()) return false;
+    if (logicalMaxX_ <= logicalMinX_ || logicalMaxZ_ <= logicalMinZ_) return false;
+
+    const int y0 = logicalMinY_;
+    const int y1 = logicalMaxY_;
+    const int sy = y1 - y0;
+    streamingWorld_ = true;
+
+    // Generate column-by-column into a tiny resident grid, then SaveColumn
+    for (int wz = logicalMinZ_; wz < logicalMaxZ_; wz += 16) {
+        for (int wx = logicalMinX_; wx < logicalMaxX_; wx += 16) {
+            AllocateResident(16, sy > 0 ? sy : 128, 16, wx, y0, wz);
+            SetBatchFlag(1);
+            fn(user, *this, wx, wz, wx + 16, wz + 16);
+            SetBatchFlag(0);
+            if (!SaveColumn(0, 0)) return false;
+        }
+    }
+
+    // Place window around center and load
+    int rsx = residentSX > 0 ? residentSX : 128;
+    int rsy = residentSY > 0 ? residentSY : (sy > 0 ? sy : 128);
+    int rsz = residentSZ > 0 ? residentSZ : 128;
+    int ox = (centerX - rsx / 2) & ~15;
+    int oz = (centerZ - rsz / 2) & ~15;
+    AllocateResident(rsx, rsy, rsz, ox, y0, oz);
+    const int rxCount = (sizeX + 15) / 16;
+    const int rzCount = (sizeZ + 15) / 16;
+    for (int rz = 0; rz < rzCount; ++rz)
+        for (int rx = 0; rx < rxCount; ++rx)
+            LoadColumn(rx, rz, originX + rx * 16, originZ + rz * 16);
+    SyncHierarchyFromStates();
     meshesDirty_ = true;
     return true;
 }

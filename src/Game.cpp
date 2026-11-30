@@ -33,6 +33,7 @@ void Game::InitUI() {
     // start.scene FileName "Screen/ui/hud.txt" / "Screen/ui/menu.txt" → assets/ui/
     // Localize table (GLApplication::Localize @ 0x6fd50) from assets/loc/<lang>.csv
     // Language is set by GLApplication before InitUI via InitFromSystem; default en here.
+    LoadGameSettingsFile();  // game.dat (EXPG)
     if (Localization::Instance().CurrentLang().empty())
         Localization::Instance().LoadLanguage("en");
     scene_.Load("scenes/start.scene");
@@ -555,51 +556,106 @@ void Game::InitSceneConnections() {
 }
 
 void Game::Play(int slot) {
-    // Original @ 0x6c720 size 2679 — major entry: load/create world, spawn player
+    // Original @ 0x6c720 — load/create world, spawn player
     state_ = GameState::Loading;
-    // Globals.WorldSize* with mobile XZ clamp (keep scene values in scene_.globals)
-    scene_.ApplyGlobalsToGrid(grid_, /*mobileClamp=*/true);
-    // Binary ApplyGraphicsSettings: GridData+0x22c = (DrawDistanceTable[level].x - 0x20) / 2
-    // Tiny 96→32, Short 128→48, Normal 160→64, Far 192→80
-    {
-        int level = (int)drawDistancePending_;
-        if (level < 0) level = 0;
-        if (level > 3) level = 3;
-        drawDistance_ = (DrawDistance)level;
-        int hx = s_DrawDistanceSize[level][0];
-        int vd = (hx - 0x20) / 2;
-        if (vd < 16) vd = 16;
-        grid_.SetViewDistanceCells(vd);
+    activeSaveSlot_ = slot;
+
+    // Draw-distance → resident window size (binary kGridDataSizes)
+    int level = (int)drawDistancePending_;
+    if (level < 0) level = 0;
+    if (level > 3) level = 3;
+    drawDistance_ = (DrawDistance)level;
+    const int resX = s_DrawDistanceSize[level][0];
+    const int resY = s_DrawDistanceSize[level][1];
+    const int resZ = s_DrawDistanceSize[level][2];
+    int vd = (resX - 0x20) / 2;
+    if (vd < 16) vd = 16;
+    grid_.SetViewDistanceCells(vd);
+
+    // Try load existing EXP1 save first
+    char savePath[512];
+    GetSaveName(savePath, "save%02d.dat", slot);
+    FILE* probe = std::fopen(savePath, "rb");
+    if (probe) {
+        std::fclose(probe);
+        grid_.AllocateResident(resX, resY, resZ, 0, 0, 0);  // size hint before LoadWorld
+        if (grid_.LoadWorld(savePath)) {
+            worldTimeMs_ = 8LL * 50304LL;
+            timeOfDay_ = (float)worldTimeMs_ / 1209600.f;
+            SpawnPlayer();
+            state_ = GameState::Playing;
+            UpdateAndSaveGameSettings(GameState::Playing);
+            menuOpen_ = false;
+            for (auto& p : uiPanels_) {
+                if (!p.loaded) continue;
+                if (p.sceneName == "hud_ui") {
+                    p.visible = true;
+                    p.doc.SetAllVisible(true);
+                    hudLoaded_ = true;
+                } else {
+                    p.visible = false;
+                    p.doc.SetAllVisible(false);
+                }
+            }
+            return;
+        }
     }
-    // this+0xf0 batch flag: suppress neighbour SetState|0xC000 during bulk gen
-    // (SetCell COMPLETE.md — gate on batch path).
-    grid_.SetBatchFlag(1);
-    switch (terrainType_) {
-        case TerrainType::Earth:
+
+    // —— New world ——
+    // Logical size from terrain_size slider (up to 4096); no mobile 64 clamp.
+    const int (*table)[3] = ActiveWorldSizeTable();
+    int tidx = terrainSizeIndex_;
+    if (tidx < 0) tidx = 0;
+    if (tidx >= kWorldSizeCount) tidx = kWorldSizeCount - 1;
+    int worldXZ = table[tidx][0];
+    int worldY = table[tidx][1];
+    int half = worldXZ / 2;
+    int ymin = -64;
+    int ymax = ymin + worldY;
+    // Prefer scene Y span when available
+    scene_.ApplyGlobalsToGrid(grid_, /*mobileClamp=*/false);
+    if ((int)(grid_.worldMax.y - grid_.worldMin.y) >= 64) {
+        ymin = (int)grid_.worldMin.y;
+        ymax = (int)grid_.worldMax.y;
+        worldY = ymax - ymin;
+    }
+    grid_.SetLogicalWorldBounds(-half, ymin, -half, half, ymax, half);
+
+    if (!grid_.OpenStorage(savePath, true)) {
+        // Fall back to in-memory only for tiny worlds
+        grid_.AllocateResident(worldXZ, worldY, worldXZ, -half, ymin, -half);
+        grid_.SetBatchFlag(1);
+        if (terrainType_ == TerrainType::Earth) {
             genEarth_.Init(grid_, (int64_t)slot * 0x1234ABCD);
-            genEarth_.Generate(grid_,
-                (int)grid_.worldMin.x, (int)grid_.worldMin.z,
-                (int)grid_.worldMax.x, (int)grid_.worldMax.z);
-            break;
-        case TerrainType::Flat:
+            genEarth_.Generate(grid_, -half, -half, half, half);
+        } else if (terrainType_ == TerrainType::Flat) {
             genFlat_.Init(grid_, 0);
-            genFlat_.Generate(grid_,
-                (int)grid_.worldMin.x, (int)grid_.worldMin.z,
-                (int)grid_.worldMax.x, (int)grid_.worldMax.z);
-            break;
-        default:
-            break;
+            genFlat_.Generate(grid_, -half, -half, half, half);
+        }
+        grid_.SetBatchFlag(0);
+        grid_.SyncHierarchyFromStates();
+    } else {
+        // Stream-generate columns into EXP1 — RAM stays at one column then window
+        genEarth_.Init(grid_, (int64_t)slot * 0x1234ABCD);
+        genFlat_.Init(grid_, 0);
+        struct GenCtx {
+            Game* game;
+            int slot;
+        } ctx = {this, slot};
+        auto genFn = [](void* user, GridData& g, int x0, int z0, int x1, int z1) {
+            GenCtx* c = (GenCtx*)user;
+            c->game->GenerateColumnRange(g, x0, z0, x1, z1, c->slot);
+        };
+        grid_.GenerateWorldStreamingFn(genFn, &ctx, 0, 0, resX, worldY, resZ);
+        grid_.SaveWorld(savePath);
     }
-    grid_.SetBatchFlag(0);
-    // PutCell wrote 0xE000/0xC3C0 with bit 0x4000 but skipped hierarchy; sync so
-    // UpdateWaterState walks gen-time liquid sources (binary post-gen path).
-    grid_.SyncHierarchyFromStates();
-    // New world clock: UI 08:00. Day length 0x127500=1209600 ms; hour = 0xC4E0=50304 ms.
-    // 8 * 50304 = 402432 → displays 08:00 (not 00:00).
+
     worldTimeMs_ = 8LL * 50304LL;
     timeOfDay_ = (float)worldTimeMs_ / 1209600.f;
     SpawnPlayer();
     state_ = GameState::Playing;
+    UpdateAndSaveGameHeader();
+    UpdateAndSaveGameSettings(GameState::Playing);
     // Create/play paths in start.scene often omit "hud_* SetVisible 1"; binary shows HUD
     // when entering Playing. Close menus and reveal on-screen controls.
     menuOpen_ = false;
@@ -659,6 +715,9 @@ void Game::Update() {
             player_->FixedUpdate();
             player_->FixedPostUpdate();
             playerSet_.ClearActionFlags();
+            // Stream window with player (binary ProcessChunk / SetView)
+            if (grid_.IsStreamingWorld())
+                grid_.SetView(player_->position.x, player_->position.z);
             // DrawCursor uses this frame's hit only (cellIndex < 0 → no cursor)
             crosshairHit_ = player_->GetHitTrace();
         } else {
@@ -2090,37 +2149,85 @@ void Game::LoadGameHeader(GameHeader& hdr, Stream& stream) {
 }
 
 void Game::SaveGameSettings(GameSettings& settings, Stream& stream) {
+    settings.magic = GameSettings::kMagic;
+    settings.version = GameSettings::kVersion;
+    stream.Ser(settings.magic);
+    stream.Ser(settings.version);
     stream.Ser(settings.drawDistance);
     stream.Ser(settings.leavesQuality);
     stream.Ser(settings.clouds);
     stream.Ser(settings.animatedWater);
     stream.Ser(settings.sensitivity);
     stream.Ser(settings.timeOfDay);
+    stream.Ser(settings.currentGame);
+    stream.Ser(settings.gameState);
+    stream.Ser(settings.screenSize);
+}
+
+void Game::LoadGameSettings(GameSettings& settings, Stream& stream) {
+    stream.Ser(settings.magic);
+    stream.Ser(settings.version);
+    stream.Ser(settings.drawDistance);
+    stream.Ser(settings.leavesQuality);
+    stream.Ser(settings.clouds);
+    stream.Ser(settings.animatedWater);
+    stream.Ser(settings.sensitivity);
+    stream.Ser(settings.timeOfDay);
+    stream.Ser(settings.currentGame);
+    stream.Ser(settings.gameState);
+    stream.Ser(settings.screenSize);
 }
 
 void Game::UpdateAndSaveGameHeader() {
     GameHeader hdr;
-    hdr.worldSizeX = (int)(grid_.worldMax.x - grid_.worldMin.x);
-    hdr.worldSizeY = (int)(grid_.worldMax.y - grid_.worldMin.y);
-    hdr.worldSizeZ = (int)(grid_.worldMax.z - grid_.worldMin.z);
+    hdr.magic = GameHeader::kMagic;
+    hdr.version = GameHeader::kVersion;
+    if (grid_.IsStreamingWorld()) {
+        hdr.worldMinX = grid_.LogicalMinX();
+        hdr.worldMinY = (int)grid_.worldMin.y;
+        hdr.worldMinZ = grid_.LogicalMinZ();
+        hdr.worldMaxX = grid_.LogicalMaxX();
+        hdr.worldMaxY = (int)grid_.worldMax.y;
+        hdr.worldMaxZ = grid_.LogicalMaxZ();
+    } else {
+        hdr.worldMinX = (int)grid_.worldMin.x;
+        hdr.worldMinY = (int)grid_.worldMin.y;
+        hdr.worldMinZ = (int)grid_.worldMin.z;
+        hdr.worldMaxX = (int)grid_.worldMax.x;
+        hdr.worldMaxY = (int)grid_.worldMax.y;
+        hdr.worldMaxZ = (int)grid_.worldMax.z;
+    }
+    hdr.worldSizeX = hdr.worldMaxX - hdr.worldMinX;
+    hdr.worldSizeY = hdr.worldMaxY - hdr.worldMinY;
+    hdr.worldSizeZ = hdr.worldMaxZ - hdr.worldMinZ;
     hdr.terrainType = (int)terrainType_;
+    if (player_) {
+        hdr.spawnX = player_->position.x;
+        hdr.spawnY = player_->position.y;
+        hdr.spawnZ = player_->position.z;
+    }
+    // Binary stores EXPS header inside the save stream; also keep a sidecar for list UI
     char path[512];
-    GetSaveName(path, "header.dat");
+    GetSaveName(path, "header_%02d.dat", activeSaveSlot_);
     FileStream fs;
     if (fs.Open(path, FileStream::Mode::Write))
         SaveGameHeader(hdr, fs);
 }
 
-void Game::UpdateAndSaveGameSettings(GameState) {
+void Game::UpdateAndSaveGameSettings(GameState st) {
     GameSettings s;
+    s.magic = GameSettings::kMagic;
+    s.version = GameSettings::kVersion;
     s.drawDistance = (int)drawDistance_;
     s.leavesQuality = 2;
     s.clouds = cloudsEnabled_ ? 1 : 0;
     s.animatedWater = animatedWater_ ? 1 : 0;
     s.sensitivity = sensitivity_;
     s.timeOfDay = timeOfDay_;
+    s.currentGame = activeSaveSlot_;
+    s.gameState = (st == GameState::Playing) ? 1 : 0;
     char path[512];
-    GetSaveName(path, "settings.dat");
+    GetSaveName(path, "game.dat");  // binary name
     FileStream fs;
     if (fs.Open(path, FileStream::Mode::Write))
         SaveGameSettings(s, fs);
@@ -2165,11 +2272,37 @@ unsigned char Game::GetSelectedBlockType() const {
     return 1;
 }
 
+void Game::GenerateColumnRange(GridData& g, int x0, int z0, int x1, int z1, int slot) {
+    (void)slot;
+    if (terrainType_ == TerrainType::Earth)
+        genEarth_.Generate(g, x0, z0, x1, z1);
+    else if (terrainType_ == TerrainType::Flat)
+        genFlat_.Generate(g, x0, z0, x1, z1);
+}
+
+void Game::LoadGameSettingsFile() {
+    char path[512];
+    GetSaveName(path, "game.dat");
+    FileStream fs;
+    if (!fs.Open(path, FileStream::Mode::Read)) return;
+    GameSettings s;
+    LoadGameSettings(s, fs);
+    if (s.magic != 0 && s.magic != GameSettings::kMagic) return;
+    drawDistancePending_ = (DrawDistance)s.drawDistance;
+    drawDistance_ = drawDistancePending_;
+    cloudsEnabled_ = s.clouds != 0;
+    animatedWater_ = s.animatedWater != 0;
+    sensitivity_ = s.sensitivity;
+    timeOfDay_ = s.timeOfDay;
+    if (s.currentGame >= 0) activeSaveSlot_ = s.currentGame;
+}
+
 bool Game::SaveWorld(int slot) {
     char path[256];
     // Binary: save%02d.dat is EXP1 (StorageFile) of LZ4 columns
     GetSaveName(path, "save%02d.dat", slot);
     UpdateAndSaveGameHeader();
+    UpdateAndSaveGameSettings(state_);
     return grid_.SaveWorld(path);
 }
 bool Game::LoadWorld(int slot) {

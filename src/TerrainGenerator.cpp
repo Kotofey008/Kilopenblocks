@@ -30,7 +30,8 @@ uint32_t TerrainGeneratorEarth::NextRand() {
 void TerrainGeneratorEarth::Init(GridData& grid, int64_t seed) {
     seed_ = seed;
     rng_state_ = static_cast<uint32_t>(seed);
-    grid.InitDimensionsFromWorldBounds();
+    // Resident dimensions owned by Play / GenerateWorldStreamingFn — do not realloc here.
+    (void)grid;
 }
 
 void TerrainGeneratorEarth::Generate(GridData& grid, int x0, int z0, int x1, int z1) {

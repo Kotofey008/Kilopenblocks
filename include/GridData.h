@@ -466,6 +466,25 @@ public:
     bool OpenStorage(const char* path, bool createIfMissing);
     void CloseStorage();
 
+    // Logical world bounds (disk) — may exceed resident sizeX/Y/Z
+    void SetLogicalWorldBounds(int minX, int minY, int minZ, int maxX, int maxY, int maxZ);
+    int LogicalMinX() const { return logicalMinX_; }
+    int LogicalMaxX() const { return logicalMaxX_; }
+    int LogicalMinZ() const { return logicalMinZ_; }
+    int LogicalMaxZ() const { return logicalMaxZ_; }
+    bool IsStreamingWorld() const { return streamingWorld_; }
+
+    // Allocate only a resident window (draw-distance size)
+    void AllocateResident(int sx, int sy, int sz, int ox, int oy, int oz);
+
+    // Re-center window on world XZ; flush outgoing columns, load incoming from EXP1
+    bool SetView(float worldX, float worldZ);
+
+    // Generate full logical world column-by-column into EXP1, then load window at center
+    typedef void (*ColumnGenFn)(void* user, GridData& grid, int x0, int z0, int x1, int z1);
+    bool GenerateWorldStreamingFn(ColumnGenFn fn, void* user, int centerX, int centerZ,
+                                  int residentSX, int residentSY, int residentSZ);
+
 private:
     StorageFile* storage_ = nullptr;
     std::unique_ptr<StorageFile> ownedStorage_;
@@ -474,4 +493,8 @@ private:
     int chunkWorldX_ = 0;
     int chunkWorldZ_ = 0;
     int chunkFlags_ = 0;
+
+    int logicalMinX_ = 0, logicalMinY_ = 0, logicalMinZ_ = 0;
+    int logicalMaxX_ = 0, logicalMaxY_ = 0, logicalMaxZ_ = 0;
+    bool streamingWorld_ = false;
 };

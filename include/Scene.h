@@ -222,7 +222,8 @@ public:
     GridData* grid = nullptr;
 
     // Mobile-safe active world (XZ). Full scene bounds stay in globals.
-    static constexpr float kMobileWorldHalfExtent = 64.f;
+    // Soft clamp only; Play uses streaming + logical bounds up to 4096.
+    static constexpr float kMobileWorldHalfExtent = 2048.f;
     static constexpr float kMobileWorldMinY = -16.f;
     static constexpr float kMobileWorldMaxY = 96.f;
 

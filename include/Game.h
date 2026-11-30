@@ -26,28 +26,37 @@ class Stream;
 // GameHeader layout recovered from SaveGameHeader sequential ByteOrderSerialize of 4-byte fields
 // Offsets 0,4,8,0xc,0x10,0x14,0x18,... — exact field names still partial
 struct GameHeader {
-    // Layout recovered from UpdateGameListUI / SaveGameHeader field use in binary
-    int magic = 0x53505845;     // 'EXPS' when valid save (binary compares 0x53505845)
-    int version = 133;
+    // EXPS — binary SaveGameHeader / LoadGameHeader
+    static constexpr int kMagic = 0x53505845;  // 'EXPS'
+    static constexpr int kVersion = 0x132;
+    int magic = kMagic;
+    int version = kVersion;
     int worldMinX = 0, worldMinY = 0, worldMinZ = 0;
     int worldMaxX = 0, worldMaxY = 0, worldMaxZ = 0;
     int terrainType = 0;
     int seed = 0;
     int flags = 0;
-    int createTime = 0;         // unix-ish; TimeStr in UpdateGameListUI
+    int createTime = 0;
     int modifyTime = 0;
     float spawnX = 0, spawnY = 0, spawnZ = 0;
-    // legacy aliases used by older Ser paths
     int worldSizeX = 0, worldSizeY = 0, worldSizeZ = 0;
 };
 
 struct GameSettings {
+    // EXPG — binary game.dat
+    static constexpr int kMagic = 0x47505845;  // 'EXPG'
+    static constexpr int kVersion = 0x133;
+    int magic = kMagic;
+    int version = kVersion;
     int drawDistance = 1;
     int leavesQuality = 2;
     int clouds = 1;
     int animatedWater = 1;
     float sensitivity = 1.f;
     float timeOfDay = 0.5f;
+    int currentGame = -1;
+    int gameState = 0;
+    int screenSize = 0;
 };
 
 class Game {
@@ -162,8 +171,12 @@ public:
     void SaveGameHeader(GameHeader& hdr, class Stream& stream);
     void LoadGameHeader(GameHeader& hdr, class Stream& stream);
     void SaveGameSettings(GameSettings& settings, class Stream& stream);
+    void LoadGameSettings(GameSettings& settings, class Stream& stream);
     void UpdateAndSaveGameHeader();
     void UpdateAndSaveGameSettings(GameState state);
+    void LoadGameSettingsFile();  // game.dat
+    // Used by streaming world gen (one column range)
+    void GenerateColumnRange(GridData& g, int x0, int z0, int x1, int z1, int slot);
     void SaveScreenshot();
     bool SaveWorld(int slot);
     bool LoadWorld(int slot);
