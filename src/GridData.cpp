@@ -2,6 +2,8 @@
 #include <cstdint>
 #include <vector>
 #include "GridData.h"
+#include "LZ4.h"
+#include "StorageFile.h"
 #include <sstream>
 #include "Assets.h"
 #include <cmath>
@@ -689,7 +691,42 @@ int GridData::GetCellCollisionBoxArray(int cellIndex, CellAabb* out, int maxOut)
         return n;
     }
     if (cls == 5) {
+        // Post: mesh units 48..80 → 6/16..10/16 (binary 0x8ffc0)
         push(ox + 6.f/16.f, oy, oz + 6.f/16.f, ox + 10.f/16.f, oy + 1.f, oz + 10.f/16.f);
+        // Arms toward connectable neighbours (BMT5/9 or full solid BMT0 MBI0 Col BH 0/16)
+        auto can = [&](int nx, int ny, int nz) -> bool {
+            int ni = CoordToIndex(nx, ny, nz);
+            if (ni < 0) return false;
+            const Material* nm = GetMaterial((int)cellTypes[ni]);
+            if (!nm) return false;
+            uint8_t bmt = nm->prop01();
+            if (bmt == 5 || bmt == 9) return true;
+            if (bmt != 0 || nm->prop02() != 0 || !nm->col()) return false;
+            uint8_t bh = nm->height();
+            return bh == 0 || bh == 0x10;
+        };
+        int wx = (int)ox, wy = (int)oy, wz = (int)oz;
+        // Lower + upper rail collision slabs toward each connected side
+        auto arm = [&](float x0, float y0, float z0, float x1, float y1, float z1) {
+            push(x0, y0, z0, x1, y1, z1);
+        };
+        const float p0 = 6.f/16.f, p1 = 10.f/16.f;
+        if (can(wx + 1, wy, wz)) {
+            arm(ox + p1, oy + 6.f/16.f, oz + p0, ox + 1.f, oy + 9.f/16.f, oz + p1);
+            arm(ox + p1, oy + 12.f/16.f, oz + p0, ox + 1.f, oy + 15.f/16.f, oz + p1);
+        }
+        if (can(wx - 1, wy, wz)) {
+            arm(ox, oy + 6.f/16.f, oz + p0, ox + p0, oy + 9.f/16.f, oz + p1);
+            arm(ox, oy + 12.f/16.f, oz + p0, ox + p0, oy + 15.f/16.f, oz + p1);
+        }
+        if (can(wx, wy, wz + 1)) {
+            arm(ox + p0, oy + 6.f/16.f, oz + p1, ox + p1, oy + 9.f/16.f, oz + 1.f);
+            arm(ox + p0, oy + 12.f/16.f, oz + p1, ox + p1, oy + 15.f/16.f, oz + 1.f);
+        }
+        if (can(wx, wy, wz - 1)) {
+            arm(ox + p0, oy + 6.f/16.f, oz, ox + p1, oy + 9.f/16.f, oz + p0);
+            arm(ox + p0, oy + 12.f/16.f, oz, ox + p1, oy + 15.f/16.f, oz + p0);
+        }
         return n;
     }
     if (cls == 6) {
@@ -991,23 +1028,16 @@ void GridData::Region::Free() {
 
 
 unsigned int GridData::EncodeWorldPos(int x, int z) {
-    // Exact recovery from 0xa2300:
-    // if negative: add 15 before sar 4 (arithmetic floor-divide by 16)
-    auto region = [](int v) -> int {
-        int t = v;
-        if (t < 0) t = v + 15;
-        return (t >> 4) + 0x8000;
-    };
-    unsigned int hx = (unsigned int)region(x) << 16;
-    unsigned int hz = (unsigned int)region(z);
-    return hx | hz;
+    // Ghidra @ 0xb2300: param_1=x, param_2=z
+    // return ((z>>4)+0x8000)<<16 | (x>>4)+0x8000  — Z high, X low
+    if (z < 0) z += 15;
+    if (x < 0) x += 15;
+    return (unsigned int)(((z >> 4) + 0x8000) << 16) | (unsigned int)((x >> 4) + 0x8000);
 }
 
 void GridData::DecodeWorldPos(int& x, int& z, unsigned int key) {
-    int rx = (int)((key >> 16) & 0xFFFF) - 0x8000;
-    int rz = (int)(key & 0xFFFF) - 0x8000;
-    x = rx * 16;
-    z = rz * 16;
+    x = (int)((key & 0xffff) - 0x8000) * 16;
+    z = (int)((key >> 16) - 0x8000) * 16;
 }
 
 void GridData::MarkModifiedRegions() {
@@ -2639,52 +2669,261 @@ void GridData::UpdateWater(int maxSteps) {
 
 
 
-// Save one 16×full-height×16 column strip keyed by EncodeWorldPos
-// Original SaveChunk @ 0xa25d0 — writes region key + cell payload
+// ---------------------------------------------------------------------------
+// EXP1 chunk storage (binary SaveChunk / LoadChunk / ChunkDataSize)
+// Column payload: types[ry*0x1000] + states[ry*0x2000] + sun[0x210]
+// Compressed object: 16-byte header (wx,wz,flags,lz4Size) + LZ4 block
+// ---------------------------------------------------------------------------
+
+int GridData::ChunkDataSize() const {
+    // Ghidra @ 0xb2360: return *(this+0x5c) * 0x3000 + 0x210
+    // +0x5c = ry_ = sizeY / 16
+    int ry = sizeY > 0 ? (sizeY + 15) / 16 : 0;
+    return ry * 0x3000 + 0x210;
+}
+
+void GridData::EnsureChunkBuffers() {
+    const int raw = ChunkDataSize();
+    if ((int)chunk_.size() < raw) chunk_.assign((size_t)raw, 0);
+    const int bound = LZ4CompressBound(raw) + 0x10;
+    if ((int)compressed_.size() < bound) compressed_.assign((size_t)bound, 0);
+}
+
+void GridData::CopyRegionsToChunk(int rx, int rz) {
+    EnsureChunkBuffers();
+    const int ry = sizeY > 0 ? (sizeY + 15) / 16 : 0;
+    uint8_t* types = chunk_.data();
+    uint8_t* states = chunk_.data() + ry * 0x1000;
+    uint8_t* sun = chunk_.data() + ry * 0x3000;
+    std::memset(chunk_.data(), 0, (size_t)ChunkDataSize());
+
+    // Grid is indexed as x + y*sizeX + z*sizeX*sizeY (CoordToIndex style)
+    // Column covers local cells [rx*16, rx*16+16) x all Y x [rz*16, rz*16+16)
+    const int x0 = rx * 16;
+    const int z0 = rz * 16;
+    for (int y = 0; y < sizeY; ++y) {
+        for (int lz = 0; lz < 16; ++lz) {
+            for (int lx = 0; lx < 16; ++lx) {
+                const int gx = x0 + lx;
+                const int gz = z0 + lz;
+                if (gx < 0 || gx >= sizeX || gz < 0 || gz >= sizeZ) continue;
+                const int idx = CoordToIndex(gx, y, gz);
+                if (idx < 0 || idx >= (int)cellTypes.size()) continue;
+                // types layout: for each (y,z-slice) row of 16 x
+                const int tOff = (y * 16 + lz) * 16 + lx;
+                types[tOff] = cellTypes[(size_t)idx];
+                uint16_t st = cellStates[(size_t)idx];
+                std::memcpy(states + tOff * 2, &st, 2);
+            }
+        }
+    }
+    // sunTop/sunUsed not fully tracked yet — leave 0x210 zeroed
+    (void)sun;
+    chunkFlags_ = 0;
+}
+
+void GridData::CopyChunkToRegions(int rx, int rz) {
+    if (chunk_.empty()) return;
+    const int ry = sizeY > 0 ? (sizeY + 15) / 16 : 0;
+    const uint8_t* types = chunk_.data();
+    const uint8_t* states = chunk_.data() + ry * 0x1000;
+    const int x0 = rx * 16;
+    const int z0 = rz * 16;
+    for (int y = 0; y < sizeY; ++y) {
+        for (int lz = 0; lz < 16; ++lz) {
+            for (int lx = 0; lx < 16; ++lx) {
+                const int gx = x0 + lx;
+                const int gz = z0 + lz;
+                if (gx < 0 || gx >= sizeX || gz < 0 || gz >= sizeZ) continue;
+                const int idx = CoordToIndex(gx, y, gz);
+                if (idx < 0 || idx >= (int)cellTypes.size()) continue;
+                const int tOff = (y * 16 + lz) * 16 + lx;
+                cellTypes[(size_t)idx] = types[tOff];
+                uint16_t st = 0;
+                std::memcpy(&st, states + tOff * 2, 2);
+                cellStates[(size_t)idx] = st;
+            }
+        }
+    }
+}
+
 void GridData::SaveChunk() {
-    // no-op without active stream; use SaveWorld for full dump
+    if (!storage_) return;
+    EnsureChunkBuffers();
+    const int raw = ChunkDataSize();
+    const int n = LZ4Compress((const char*)chunk_.data(), (char*)compressed_.data() + 0x10, raw);
+    uint8_t* h = compressed_.data();
+    int32_t wx = chunkWorldX_, wz = chunkWorldZ_, fl = chunkFlags_, cn = n;
+    std::memcpy(h + 0, &wx, 4);
+    std::memcpy(h + 4, &wz, 4);
+    std::memcpy(h + 8, &fl, 4);
+    std::memcpy(h + 12, &cn, 4);
+    storage_->WriteObject(EncodeWorldPos(chunkWorldX_, chunkWorldZ_), compressed_.data(), n + 0x10);
+}
+
+bool GridData::LoadChunk(int worldX, int worldZ, bool& loaded) {
+    loaded = false;
+    if (!storage_) return false;
+    EnsureChunkBuffers();
+    int size = LZ4CompressBound(ChunkDataSize()) + 0x10;
+    if ((int)compressed_.size() < size) compressed_.assign((size_t)size, 0);
+    if (!storage_->ReadObject(EncodeWorldPos(worldX, worldZ), compressed_.data(), size))
+        return false;
+    if (size == 0) return true;  // missing object
+    int32_t hx = 0, hz = 0;
+    std::memcpy(&hx, compressed_.data(), 4);
+    std::memcpy(&hz, compressed_.data() + 4, 4);
+    if (hx != worldX || hz != worldZ) return false;
+    loaded = true;
+    LZ4Uncompress((const char*)compressed_.data() + 0x10, (char*)chunk_.data(), ChunkDataSize());
+    chunkWorldX_ = hx;
+    chunkWorldZ_ = hz;
+    std::memcpy(&chunkFlags_, compressed_.data() + 8, 4);
+    return true;
+}
+
+bool GridData::SaveColumn(int rx, int rz) {
+    if (!storage_ || sizeX <= 0 || sizeZ <= 0) return false;
+    // world origin of this column inside the resident grid
+    chunkWorldX_ = originX + rx * 16;
+    chunkWorldZ_ = originZ + rz * 16;
+    CopyRegionsToChunk(rx, rz);
+    const bool txn = storage_->BeginTransaction();
+    SaveChunk();
+    if (txn && !storage_->CommitTransaction()) {
+        storage_->CancelTransaction();
+        return false;
+    }
+    return true;
+}
+
+bool GridData::LoadColumn(int rx, int rz, int worldX, int worldZ) {
+    if (!storage_) return false;
+    bool loaded = false;
+    if (!LoadChunk(worldX, worldZ, loaded) || !loaded) return false;
+    CopyChunkToRegions(rx, rz);
+    return true;
+}
+
+bool GridData::OpenStorage(const char* path, bool createIfMissing) {
+    CloseStorage();
+    ownedStorage_.reset(new StorageFile());
+    if (ownedStorage_->Open(path, StorageFile::kDefaultPageSize)) {
+        storage_ = ownedStorage_.get();
+        return true;
+    }
+    if (!createIfMissing) {
+        ownedStorage_.reset();
+        return false;
+    }
+    if (!ownedStorage_->Create(path, StorageFile::kDefaultPageSize, StorageFile::kHeaderSize)) {
+        ownedStorage_.reset();
+        return false;
+    }
+    storage_ = ownedStorage_.get();
+    return true;
+}
+
+void GridData::CloseStorage() {
+    storage_ = nullptr;
+    ownedStorage_.reset();
 }
 
 bool GridData::SaveWorld(const char* path) {
-    FILE* fp = std::fopen(path, "wb");
-    if (!fp) return false;
-    // Simple portable format (documented; not byte-identical to original):
-    // magic "ELW1", origin, size, then type[] then state[]
-    const char magic[4] = {'E','L','W','1'};
-    std::fwrite(magic, 1, 4, fp);
-    int hdr[6] = { originX, originY, originZ, sizeX, sizeY, sizeZ };
-    std::fwrite(hdr, sizeof(int), 6, fp);
-    if (!cellTypes.empty())
-        std::fwrite(cellTypes.data(), 1, cellTypes.size(), fp);
-    if (!cellStates.empty())
-        std::fwrite(cellStates.data(), sizeof(unsigned short), cellStates.size(), fp);
-    std::fclose(fp);
+    // Write every 16×sizeY×16 column into an EXP1 file.
+    if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) return false;
+    if (!OpenStorage(path, true)) return false;
+
+    // Header object: origin + size (so LoadWorld can rebuild the grid)
+    int hdr[6] = {originX, originY, originZ, sizeX, sizeY, sizeZ};
+    if (!storage_->BeginTransaction()) return false;
+    if (!storage_->SetHeaderObject(hdr, (int)sizeof(hdr))) {
+        storage_->CancelTransaction();
+        return false;
+    }
+    if (!storage_->CommitTransaction()) return false;
+
+    const int rxCount = (sizeX + 15) / 16;
+    const int rzCount = (sizeZ + 15) / 16;
+    for (int rz = 0; rz < rzCount; ++rz) {
+        for (int rx = 0; rx < rxCount; ++rx) {
+            if (!SaveColumn(rx, rz)) {
+                CloseStorage();
+                return false;
+            }
+        }
+    }
+    // Keep storage open for further incremental saves, or close:
+    // CloseStorage();
     return true;
 }
 
 bool GridData::LoadWorld(const char* path) {
-    FILE* fp = std::fopen(path, "rb");
-    if (!fp) return false;
-    char magic[4];
-    if (std::fread(magic, 1, 4, fp) != 4 || magic[0]!='E' || magic[1]!='L' || magic[2]!='W' || magic[3]!='1') {
-        std::fclose(fp); return false;
+    if (!OpenStorage(path, false)) {
+        // Backward compat: try legacy ELW1
+        FILE* fp = std::fopen(path, "rb");
+        if (!fp) return false;
+        char magic[4];
+        if (std::fread(magic, 1, 4, fp) != 4 || magic[0] != 'E' || magic[1] != 'L' ||
+            magic[2] != 'W' || magic[3] != '1') {
+            std::fclose(fp);
+            return false;
+        }
+        int hdr[6];
+        if (std::fread(hdr, sizeof(int), 6, fp) != 6) {
+            std::fclose(fp);
+            return false;
+        }
+        originX = hdr[0];
+        originY = hdr[1];
+        originZ = hdr[2];
+        sizeX = hdr[3];
+        sizeY = hdr[4];
+        sizeZ = hdr[5];
+        size_t n = (size_t)sizeX * (size_t)sizeY * (size_t)sizeZ;
+        cellTypes.assign(n, 0);
+        cellStates.assign(n, 0);
+        if (std::fread(cellTypes.data(), 1, n, fp) != n) {
+            std::fclose(fp);
+            return false;
+        }
+        std::fread(cellStates.data(), sizeof(unsigned short), n, fp);
+        std::fclose(fp);
+        meshesDirty_ = true;
+        return true;
     }
-    int hdr[6];
-    if (std::fread(hdr, sizeof(int), 6, fp) != 6) { std::fclose(fp); return false; }
-    originX = hdr[0]; originY = hdr[1]; originZ = hdr[2];
-    sizeX = hdr[3]; sizeY = hdr[4]; sizeZ = hdr[5];
-    size_t n = (size_t)sizeX * sizeY * sizeZ;
+
+    // EXP1 path
+    int hdr[6] = {0};
+    int hdrSize = (int)sizeof(hdr);
+    if (!storage_->BeginTransaction()) return false;
+    if (!storage_->GetHeaderObject(hdr, hdrSize) || hdrSize < (int)sizeof(hdr)) {
+        storage_->CancelTransaction();
+        // Header missing: still allow loading columns if dims already set
+    } else {
+        originX = hdr[0];
+        originY = hdr[1];
+        originZ = hdr[2];
+        sizeX = hdr[3];
+        sizeY = hdr[4];
+        sizeZ = hdr[5];
+    }
+    storage_->CancelTransaction();
+
+    if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) return false;
+    size_t n = (size_t)sizeX * (size_t)sizeY * (size_t)sizeZ;
     cellTypes.assign(n, 0);
     cellStates.assign(n, 0);
-    if (std::fread(cellTypes.data(), 1, n, fp) != n) { std::fclose(fp); return false; }
-    std::fread(cellStates.data(), sizeof(unsigned short), n, fp); // optional
-    std::fclose(fp);
+
+    const int rxCount = (sizeX + 15) / 16;
+    const int rzCount = (sizeZ + 15) / 16;
+    for (int rz = 0; rz < rzCount; ++rz) {
+        for (int rx = 0; rx < rxCount; ++rx) {
+            const int wx = originX + rx * 16;
+            const int wz = originZ + rz * 16;
+            LoadColumn(rx, rz, wx, wz);  // missing columns stay air
+        }
+    }
     meshesDirty_ = true;
     return true;
-}
-
-bool GridData::LoadChunk(int regionX, int regionZ) {
-    // Region key for lookup — full page cache not yet recovered
-    (void)EncodeWorldPos(regionX * 16, regionZ * 16);
-    return false; // page-cache path TBD
 }

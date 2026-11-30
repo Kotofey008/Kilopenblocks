@@ -931,13 +931,13 @@ void Game::EnterGameList() {
     // Game::EnterGameList @ 0x7a110 — Dir::FindFile scan of save slots, then UpdateGameListUI
     LeaveGameList();
     gameListSlots_.clear();
-    // Binary walks save directory; we probe known slot files world_%d.elw / save_%d.dat
+    // Binary walks save directory; probe save%02d.dat (EXP1) then legacy ELW1
     for (int slot = 0; slot < 64; ++slot) {
         char path[512];
-        GetSaveName(path, "world_%d.elw", slot);
+        GetSaveName(path, "save%02d.dat", slot);
         FILE* f = std::fopen(path, "rb");
         if (!f) {
-            GetSaveName(path, "save_%d.dat", slot);
+            GetSaveName(path, "world_%d.elw", slot);
             f = std::fopen(path, "rb");
         }
         if (f) {
@@ -2167,14 +2167,19 @@ unsigned char Game::GetSelectedBlockType() const {
 
 bool Game::SaveWorld(int slot) {
     char path[256];
-    GetSaveName(path, "world_%d.elw", slot);
+    // Binary: save%02d.dat is EXP1 (StorageFile) of LZ4 columns
+    GetSaveName(path, "save%02d.dat", slot);
     UpdateAndSaveGameHeader();
     return grid_.SaveWorld(path);
 }
 bool Game::LoadWorld(int slot) {
     char path[256];
-    GetSaveName(path, "world_%d.elw", slot);
-    if (!grid_.LoadWorld(path)) return false;
+    GetSaveName(path, "save%02d.dat", slot);
+    if (!grid_.LoadWorld(path)) {
+        // Legacy host ELW1 fallback
+        GetSaveName(path, "world_%d.elw", slot);
+        if (!grid_.LoadWorld(path)) return false;
+    }
     // re-spawn player above terrain
     SpawnPlayer();
     return true;

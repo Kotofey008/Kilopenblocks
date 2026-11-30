@@ -17,6 +17,8 @@ LOCAL_SRC_FILES := \
     ../src/TerrainGenerator.cpp \
     ../src/TreeBuilder.cpp \
     ../src/Stream.cpp \
+    ../src/LZ4.cpp \
+    ../src/StorageFile.cpp \
     ../src/Entity.cpp \
     ../src/Camera.cpp \
     ../src/InputMgr.cpp \

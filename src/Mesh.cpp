@@ -658,6 +658,20 @@ void RegionMesher::AddLadder(MeshBuffer& out, GridData& grid, int x, int y, int 
 // Class 8: small lamp (inset cube).
 // Class 9: fence gate.
 // Class 10: trapdoor.
+// Fence connect predicate from binary usage + user-confirmed solid rule:
+//   BMT==5 (fence) or BMT==9 (gate), OR
+//   BMT==0 && MBI==0 && Col && BH height in {0, 0x10} (full cube / air-height solid).
+static bool CanFenceConnect(const Material* m) {
+    if (!m) return false;
+    uint8_t bmt = m->prop01();
+    if (bmt == 5 || bmt == 9) return true;
+    if (bmt != 0) return false;
+    if (m->prop02() != 0) return false; // MBI
+    if (!m->col()) return false;
+    uint8_t bh = m->height();
+    return bh == 0 || bh == 0x10;
+}
+
 void RegionMesher::AddBlockFace(MeshBuffer& out, GridData& grid, int x, int y, int z,
                                 const Material& mat, int ourFace, int needFlags,
                                 const LightMap* lights) {
@@ -728,35 +742,59 @@ void RegionMesher::AddBlockFace(MeshBuffer& out, GridData& grid, int x, int y, i
     }
 
     if (cls == 5) {
-        // Fence: center post always; bars toward solid/fence neighbours on side faces.
-        const float p0 = 6.f/16.f, p1 = 10.f/16.f;
+        // BMT=5 fence — post 6..10/16 full height; dual rails toward connectable neighbours.
+        // Connection evaluated live (not meta); matches GetCellCollisionBoxArray post + arms.
+        const float p0 = 6.f / 16.f, p1 = 10.f / 16.f;
+        // Dual rails: lower [6,9]/16 and upper [12,15]/16 (classic EL/MCPE fence)
+        const float railY[2][2] = {{6.f / 16.f, 9.f / 16.f}, {12.f / 16.f, 15.f / 16.f}};
+
+        auto neighConnect = [&](int nx, int ny, int nz) -> bool {
+            int ni = grid.CoordToIndex(nx, ny, nz);
+            if (ni < 0) return false;
+            const Material* nm = grid.GetMaterial((int)grid.cellTypes[ni]);
+            return CanFenceConnect(nm);
+        };
+
+        // Y faces: only the post end-caps
         if (ourFace == 2 || ourFace == 3) {
-            EmitAxisFace(out, fx+p0, fy, fz+p0, fx+p1, fy+1, fz+p1, ourFace, u0, v0, u1, v1, col);
-        } else {
-            // post sides only for matching axis
-            EmitAxisFace(out, fx+p0, fy, fz+p0, fx+p1, fy+1, fz+p1, ourFace, u0, v0, u1, v1, col);
-            // connecting bar if neighbour is solid/fence
-            int nx = x, ny = y, nz = z;
-            if (ourFace == 0) nx++; else if (ourFace == 1) nx--;
-            else if (ourFace == 4) nz++; else if (ourFace == 5) nz--;
-            bool neighFence = false;
-            {
-                int ni = grid.CoordToIndex(nx, ny, nz);
-                if (ni >= 0) {
-                    const Material* nm = grid.GetMaterial((int)grid.cellTypes[ni]);
-                    if (nm && nm->prop01() == 5) neighFence = true;
-                }
+            EmitAxisFace(out, fx + p0, fy, fz + p0, fx + p1, fy + 1.f, fz + p1,
+                         ourFace, u0, v0, u1, v1, col);
+            return;
+        }
+
+        // Side faces: always the post face for this ourFace
+        EmitAxisFace(out, fx + p0, fy, fz + p0, fx + p1, fy + 1.f, fz + p1,
+                     ourFace, u0, v0, u1, v1, col);
+
+        // Rails owned by +X/+Z face passes only (avoid double from -X/-Z NeedFace).
+        if (ourFace != 0 && ourFace != 4)
+            return;
+
+        auto emitRail = [&](float x0, float y0, float z0, float x1, float y1, float z1) {
+            for (int f = 0; f < 6; ++f)
+                EmitAxisFace(out, x0, y0, z0, x1, y1, z1, f, u0, v0, u1, v1, col);
+        };
+        if (ourFace == 0) {
+            if (neighConnect(x + 1, y, z)) {
+                for (int r = 0; r < 2; ++r)
+                    emitRail(fx + p1, fy + railY[r][0], fz + p0,
+                             fx + 1.f, fy + railY[r][1], fz + p1);
             }
-            if (IsSolid(grid, nx, ny, nz) || neighFence) {
-                float yb0 = fy + 6.f/16.f, yb1 = fy + 9.f/16.f;
-                if (ourFace == 0)
-                    EmitAxisFace(out, fx+p1, yb0, fz+p0, fx+1, yb1, fz+p1, ourFace, u0, v0, u1, v1, col);
-                else if (ourFace == 1)
-                    EmitAxisFace(out, fx, yb0, fz+p0, fx+p0, yb1, fz+p1, ourFace, u0, v0, u1, v1, col);
-                else if (ourFace == 4)
-                    EmitAxisFace(out, fx+p0, yb0, fz+p1, fx+p1, yb1, fz+1, ourFace, u0, v0, u1, v1, col);
-                else if (ourFace == 5)
-                    EmitAxisFace(out, fx+p0, yb0, fz, fx+p1, yb1, fz+p0, ourFace, u0, v0, u1, v1, col);
+            if (neighConnect(x - 1, y, z)) {
+                for (int r = 0; r < 2; ++r)
+                    emitRail(fx, fy + railY[r][0], fz + p0,
+                             fx + p0, fy + railY[r][1], fz + p1);
+            }
+        } else { // ourFace == 4
+            if (neighConnect(x, y, z + 1)) {
+                for (int r = 0; r < 2; ++r)
+                    emitRail(fx + p0, fy + railY[r][0], fz + p1,
+                             fx + p1, fy + railY[r][1], fz + 1.f);
+            }
+            if (neighConnect(x, y, z - 1)) {
+                for (int r = 0; r < 2; ++r)
+                    emitRail(fx + p0, fy + railY[r][0], fz,
+                             fx + p1, fy + railY[r][1], fz + p0);
             }
         }
         return;

@@ -1,8 +1,10 @@
 #pragma once
 #include "Vector.h"
+#include "StorageFile.h"
 #include <cstdint>
 #include <vector>
 #include <string>
+#include <memory>
 
 // Evidence from symbols + disassembly:
 // - SetCell(x, y, z, unsigned char type, unsigned short state)
@@ -434,14 +436,42 @@ public:
     void InitDimensionsFromWorldBounds();
     int CoordToIndex(int x, int y, int z) const;
 
-    // Chunk key encoding (recovered from disassembly @ 0xa2300):
-    // region = floor_div16(coord); key = ((regionX+0x8000)<<16) | (regionZ+0x8000)
+    // Chunk key encoding (Ghidra EncodeWorldPos @ 0xb2300):
+    // key = ((floor_div16(z)+0x8000)<<16) | (floor_div16(x)+0x8000)  — Z high, X low
     static unsigned int EncodeWorldPos(int x, int z);
     static void DecodeWorldPos(int& x, int& z, unsigned int key);
 
-    // Save one chunk region (observed @ 0xa25d0)
+    // ChunkDataSize @ 0xb2360 = ry * 0x3000 + 0x210 (ry = sizeY/16)
+    int ChunkDataSize() const;
+
+    // EXP1 storage (StorageFile) — binary GridData storage pointer
+    void SetStorage(StorageFile* storage) { storage_ = storage; }
+    StorageFile* GetStorage() const { return storage_; }
+    void EnsureChunkBuffers();
+
+    // Column pack/unpack (16 × sizeY × 16) into chunk_ buffer
+    void CopyRegionsToChunk(int rx, int rz);
+    void CopyChunkToRegions(int rx, int rz);
+
+    // SaveChunk @ 0xb25d0 / LoadChunk @ 0xb24b0 — LZ4 + StorageFile object
     void SaveChunk();
-    bool LoadChunk(int regionX, int regionZ);
+    bool LoadChunk(int worldX, int worldZ, bool& loaded);
+    bool SaveColumn(int rx, int rz);
+    bool LoadColumn(int rx, int rz, int worldX, int worldZ);
+
+    // Full world via EXP1 (replaces host-only ELW1)
     bool SaveWorld(const char* path);
     bool LoadWorld(const char* path);
+
+    bool OpenStorage(const char* path, bool createIfMissing);
+    void CloseStorage();
+
+private:
+    StorageFile* storage_ = nullptr;
+    std::unique_ptr<StorageFile> ownedStorage_;
+    std::vector<uint8_t> chunk_;
+    std::vector<uint8_t> compressed_;
+    int chunkWorldX_ = 0;
+    int chunkWorldZ_ = 0;
+    int chunkFlags_ = 0;
 };
