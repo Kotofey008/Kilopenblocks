@@ -18,20 +18,44 @@ GridData::GridData() {
 GridData::~GridData() {}
 
 void GridData::InitDimensionsFromWorldBounds() {
-    // Inclusive integer cells covering the float bounds
+    // Logical bounds from scene / UI — do NOT allocate the full volume in RAM.
+    // Resident window is always ≤ Far draw distance (192×128×192). Full world
+    // lives on disk via EXP1 streaming (AllocateResident + SetView).
     originX = (int)worldMin.x;
     originY = (int)worldMin.y;
     originZ = (int)worldMin.z;
-    sizeX = (int)worldMax.x - originX;
-    sizeY = (int)worldMax.y - originY;
-    sizeZ = (int)worldMax.z - originZ;
-    if (sizeX < 1) sizeX = 1;
-    if (sizeY < 1) sizeY = 1;
-    if (sizeZ < 1) sizeZ = 1;
-    size_t n = (size_t)sizeX * sizeY * sizeZ;
-    cellTypes.assign(n, 0);   // Air
+    int fullX = (int)worldMax.x - originX;
+    int fullY = (int)worldMax.y - originY;
+    int fullZ = (int)worldMax.z - originZ;
+    if (fullX < 1) fullX = 1;
+    if (fullY < 1) fullY = 1;
+    if (fullZ < 1) fullZ = 1;
+
+    logicalMinX_ = originX;
+    logicalMinY_ = originY;
+    logicalMinZ_ = originZ;
+    logicalMaxX_ = originX + fullX;
+    logicalMaxY_ = originY + fullY;
+    logicalMaxZ_ = originZ + fullZ;
+
+    static const int kMaxResX = 192;
+    static const int kMaxResY = 256;
+    static const int kMaxResZ = 192;
+    sizeX = fullX > kMaxResX ? kMaxResX : fullX;
+    sizeY = fullY > kMaxResY ? kMaxResY : fullY;
+    sizeZ = fullZ > kMaxResZ ? kMaxResZ : fullZ;
+    // Align XZ to 16 (region grid)
+    sizeX = (sizeX + 15) & ~15;
+    sizeZ = (sizeZ + 15) & ~15;
+    if (sizeX < 16) sizeX = 16;
+    if (sizeY < 16) sizeY = 16;
+    if (sizeZ < 16) sizeZ = 16;
+
+    streamingWorld_ = (fullX > sizeX || fullZ > sizeZ);
+
+    size_t n = (size_t)sizeX * (size_t)sizeY * (size_t)sizeZ;
+    cellTypes.assign(n, 0);
     cellStates.assign(n, 0);
-    // Hierarchical 0x4000 maps (sizes cover worst-case shift of linear index)
     aux4000L0_.assign((n >> 4) + 1, 0);
     aux4000L1_.assign((n >> 8) + 1, 0);
     aux4000L2_.assign((n >> 12) + 1, 0);
@@ -921,9 +945,16 @@ bool GridData::Resize(int minX, int minY, int minZ, int maxX, int maxY, int maxZ
     sizeX = (int)(worldMax.x - worldMin.x);
     sizeY = (int)(worldMax.y - worldMin.y);
     sizeZ = (int)(worldMax.z - worldMin.z);
+    // Cap resident size — Resize is for the active window, not the full logical world
+    static const int kMaxResX = 192, kMaxResY = 256, kMaxResZ = 192;
+    if (sizeX > kMaxResX) sizeX = kMaxResX;
+    if (sizeY > kMaxResY) sizeY = kMaxResY;
+    if (sizeZ > kMaxResZ) sizeZ = kMaxResZ;
     if (sizeX < 16) sizeX = 16;
     if (sizeY < 16) sizeY = 16;
     if (sizeZ < 16) sizeZ = 16;
+    sizeX = (sizeX + 15) & ~15;
+    sizeZ = (sizeZ + 15) & ~15;
 
     size_t n = (size_t)sizeX * (size_t)sizeY * (size_t)sizeZ;
     cellTypes.assign(n, 0);

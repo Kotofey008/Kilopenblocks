@@ -142,15 +142,29 @@ void LightMap::SetBlock(int wx, int wy, int wz, int block) {
 }
 
 void LightMap::Init(GridData& grid) {
-    ox_ = grid.originX; oy_ = grid.originY; oz_ = grid.originZ;
-    sizeX_ = grid.sizeX > 0 ? grid.sizeX : (int)(grid.worldMax.x - grid.worldMin.x);
-    sizeY_ = grid.sizeY > 0 ? grid.sizeY : (int)(grid.worldMax.y - grid.worldMin.y);
-    sizeZ_ = grid.sizeZ > 0 ? grid.sizeZ : (int)(grid.worldMax.z - grid.worldMin.z);
-    if (sizeX_ <= 0) { ox_ = (int)grid.worldMin.x; sizeX_ = (int)(grid.worldMax.x - grid.worldMin.x); }
-    if (sizeY_ <= 0) { oy_ = (int)grid.worldMin.y; sizeY_ = (int)(grid.worldMax.y - grid.worldMin.y); }
-    if (sizeZ_ <= 0) { oz_ = (int)grid.worldMin.z; sizeZ_ = (int)(grid.worldMax.z - grid.worldMin.z); }
-    data_.assign((size_t)sizeX_ * (size_t)sizeY_ * (size_t)sizeZ_, 0);
-    skyHeight_.assign((size_t)sizeX_ * (size_t)sizeZ_, (uint16_t)sizeY_);
+    // Lightmap tracks the *resident window* only (same as GridData sizeX/Y/Z).
+    // Never fall back to full logical world bounds — that OOMs on 512+ worlds
+    // (std::bad_alloc → abort with fno-exceptions / uncaught).
+    ox_ = grid.originX;
+    oy_ = grid.originY;
+    oz_ = grid.originZ;
+    sizeX_ = grid.sizeX;
+    sizeY_ = grid.sizeY;
+    sizeZ_ = grid.sizeZ;
+
+    // Cap to Far draw-distance window (binary kGridDataSizes[3] = 192×128×192).
+    // Anything larger is a bug in caller (InitDimensionsFromWorldBounds / Play).
+    static const int kMaxResX = 192;
+    static const int kMaxResY = 256;
+    static const int kMaxResZ = 192;
+    if (sizeX_ <= 0 || sizeX_ > kMaxResX) sizeX_ = kMaxResX;
+    if (sizeY_ <= 0 || sizeY_ > kMaxResY) sizeY_ = kMaxResY;
+    if (sizeZ_ <= 0 || sizeZ_ > kMaxResZ) sizeZ_ = kMaxResZ;
+
+    const size_t n = (size_t)sizeX_ * (size_t)sizeY_ * (size_t)sizeZ_;
+    const size_t nXZ = (size_t)sizeX_ * (size_t)sizeZ_;
+    data_.assign(n, 0);
+    skyHeight_.assign(nXZ, (uint16_t)sizeY_);
     updates_.clear();
     dirty_ = true;
     InitDefaultCurves();

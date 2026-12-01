@@ -647,15 +647,17 @@ void Game::Play(int slot) {
     grid_.SetLogicalWorldBounds(-half, ymin, -half, half, ymax, half);
 
     if (!grid_.OpenStorage(savePath, true)) {
-        // Fall back to in-memory only for tiny worlds
-        grid_.AllocateResident(worldXZ, worldY, worldXZ, -half, ymin, -half);
+        // No storage: only the resident window around spawn (never full 1k+ in RAM).
+        int ox = (-resX / 2) & ~15;
+        int oz = (-resZ / 2) & ~15;
+        grid_.AllocateResident(resX, worldY, resZ, ox, ymin, oz);
         grid_.SetBatchFlag(1);
         if (terrainType_ == TerrainType::Earth) {
             genEarth_.Init(grid_, (int64_t)slot * 0x1234ABCD);
-            genEarth_.Generate(grid_, -half, -half, half, half);
+            genEarth_.Generate(grid_, ox, oz, ox + resX, oz + resZ);
         } else if (terrainType_ == TerrainType::Flat) {
             genFlat_.Init(grid_, 0);
-            genFlat_.Generate(grid_, -half, -half, half, half);
+            genFlat_.Generate(grid_, ox, oz, ox + resX, oz + resZ);
         }
         grid_.SetBatchFlag(0);
         grid_.SyncHierarchyFromStates();
