@@ -22,6 +22,31 @@ const int Game::s_DrawDistanceSize[4][3] = {
     {192, 128, 192}, // Far
 };
 
+// Game::s_WorldSizesLo @ RO 0x109da0 / s_WorldSizesHi @ 0x109e00 — must be visible to Play()
+static const int kWorldSizeTableLo[][3] = {
+    {128, 64, 128},
+    {256, 64, 256},
+    {512, 64, 512},
+    {1024, 64, 1024},
+    {2048, 64, 2048},
+    {4096, 64, 4096},
+};
+static const int kWorldSizeTableHi[][3] = {
+    {128, 128, 128},
+    {256, 128, 256},
+    {512, 128, 512},
+    {1024, 128, 1024},
+    {2048, 128, 2048},
+    {4096, 128, 4096},
+};
+static const int kWorldSizeCount = 6;
+
+static const int (*ActiveWorldSizeTable())[3] {
+    // Binary picks Lo when GetScreenWidth() < 0x280 (640). Prefer Hi until screen known.
+    (void)kWorldSizeTableLo;
+    return kWorldSizeTableHi;
+}
+
 Game::Game() {
     scene_.grid = &grid_;
 }
@@ -716,8 +741,10 @@ void Game::Update() {
             player_->FixedPostUpdate();
             playerSet_.ClearActionFlags();
             // Stream window with player (binary ProcessChunk / SetView)
-            if (grid_.IsStreamingWorld())
-                grid_.SetView(player_->position.x, player_->position.z);
+            if (grid_.IsStreamingWorld()) {
+                const Vector& pp = player_->GetPosition();
+                grid_.SetView(pp.x, pp.z);
+            }
             // DrawCursor uses this frame's hit only (cellIndex < 0 → no cursor)
             crosshairHit_ = player_->GetHitTrace();
         } else {
@@ -843,33 +870,6 @@ void Game::SelectTerrainType(TerrainType t) {
 
 void Game::UpdateTerrainType() {
     UpdateParameter("UpdateTerrainType");
-}
-
-// Game::s_WorldSizesLo @ RO 0x109da0 / s_WorldSizesHi @ 0x109e00
-// Stride 0xc = {x, y, z}. Count always 6 (this+0xe78). X shown via sprintf "%d".
-// Phone (width < 640) uses Y=64; wider uses Y=128. X/Z ladder identical.
-static const int kWorldSizeTableLo[][3] = {
-    {128, 64, 128},
-    {256, 64, 256},
-    {512, 64, 512},
-    {1024, 64, 1024},
-    {2048, 64, 2048},
-    {4096, 64, 4096},
-};
-static const int kWorldSizeTableHi[][3] = {
-    {128, 128, 128},
-    {256, 128, 256},
-    {512, 128, 512},
-    {1024, 128, 1024},
-    {2048, 128, 2048},
-    {4096, 128, 4096},
-};
-static const int kWorldSizeCount = 6;
-
-static const int (*ActiveWorldSizeTable())[3] {
-    // Binary picks Lo when GetScreenWidth() < 0x280 (640).
-    // Approximate with design width until screen is known: prefer Hi for tablets.
-    return kWorldSizeTableHi;
 }
 
 // Game::UpdateTerrainSize @ 0x65c90
@@ -2202,9 +2202,10 @@ void Game::UpdateAndSaveGameHeader() {
     hdr.worldSizeZ = hdr.worldMaxZ - hdr.worldMinZ;
     hdr.terrainType = (int)terrainType_;
     if (player_) {
-        hdr.spawnX = player_->position.x;
-        hdr.spawnY = player_->position.y;
-        hdr.spawnZ = player_->position.z;
+        const Vector& sp = player_->GetPosition();
+        hdr.spawnX = sp.x;
+        hdr.spawnY = sp.y;
+        hdr.spawnZ = sp.z;
     }
     // Binary stores EXPS header inside the save stream; also keep a sidecar for list UI
     char path[512];
