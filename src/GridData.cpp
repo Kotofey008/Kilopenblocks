@@ -2721,6 +2721,11 @@ void GridData::EnsureChunkBuffers() {
 }
 
 void GridData::CopyRegionsToChunk(int rx, int rz) {
+    // Binary / 3rd-party column layout (GridDataChunk.cpp):
+    //   types:  sizeY*16 rows × 16 x  (row r = lz*sizeY + ly)
+    //   states: same order, uint16 each
+    //   sun:    0x210 after types+states
+    // Index in grid is WORLD coords via CoordToIndex (originY often −64).
     EnsureChunkBuffers();
     const int ry = sizeY > 0 ? (sizeY + 15) / 16 : 0;
     uint8_t* types = chunk_.data();
@@ -2728,27 +2733,22 @@ void GridData::CopyRegionsToChunk(int rx, int rz) {
     uint8_t* sun = chunk_.data() + ry * 0x3000;
     std::memset(chunk_.data(), 0, (size_t)ChunkDataSize());
 
-    // Grid is indexed as x + y*sizeX + z*sizeX*sizeY (CoordToIndex style)
-    // Column covers local cells [rx*16, rx*16+16) x all Y x [rz*16, rz*16+16)
-    const int x0 = rx * 16;
-    const int z0 = rz * 16;
-    for (int y = 0; y < sizeY; ++y) {
-        for (int lz = 0; lz < 16; ++lz) {
+    const int wx0 = originX + rx * 16;
+    const int wz0 = originZ + rz * 16;
+    // Order matches 3rd-party: outer Z, then Y, row of 16 X
+    for (int lz = 0; lz < 16; ++lz) {
+        for (int ly = 0; ly < sizeY; ++ly) {
+            const int row = lz * sizeY + ly;
             for (int lx = 0; lx < 16; ++lx) {
-                const int gx = x0 + lx;
-                const int gz = z0 + lz;
-                if (gx < 0 || gx >= sizeX || gz < 0 || gz >= sizeZ) continue;
-                const int idx = CoordToIndex(gx, y, gz);
+                const int idx = CoordToIndex(wx0 + lx, originY + ly, wz0 + lz);
                 if (idx < 0 || idx >= (int)cellTypes.size()) continue;
-                // types layout: for each (y,z-slice) row of 16 x
-                const int tOff = (y * 16 + lz) * 16 + lx;
+                const int tOff = row * 16 + lx;
                 types[tOff] = cellTypes[(size_t)idx];
                 uint16_t st = cellStates[(size_t)idx];
                 std::memcpy(states + tOff * 2, &st, 2);
             }
         }
     }
-    // sunTop/sunUsed not fully tracked yet — leave 0x210 zeroed
     (void)sun;
     chunkFlags_ = 0;
 }
@@ -2758,17 +2758,15 @@ void GridData::CopyChunkToRegions(int rx, int rz) {
     const int ry = sizeY > 0 ? (sizeY + 15) / 16 : 0;
     const uint8_t* types = chunk_.data();
     const uint8_t* states = chunk_.data() + ry * 0x1000;
-    const int x0 = rx * 16;
-    const int z0 = rz * 16;
-    for (int y = 0; y < sizeY; ++y) {
-        for (int lz = 0; lz < 16; ++lz) {
+    const int wx0 = originX + rx * 16;
+    const int wz0 = originZ + rz * 16;
+    for (int lz = 0; lz < 16; ++lz) {
+        for (int ly = 0; ly < sizeY; ++ly) {
+            const int row = lz * sizeY + ly;
             for (int lx = 0; lx < 16; ++lx) {
-                const int gx = x0 + lx;
-                const int gz = z0 + lz;
-                if (gx < 0 || gx >= sizeX || gz < 0 || gz >= sizeZ) continue;
-                const int idx = CoordToIndex(gx, y, gz);
+                const int idx = CoordToIndex(wx0 + lx, originY + ly, wz0 + lz);
                 if (idx < 0 || idx >= (int)cellTypes.size()) continue;
-                const int tOff = (y * 16 + lz) * 16 + lx;
+                const int tOff = row * 16 + lx;
                 cellTypes[(size_t)idx] = types[tOff];
                 uint16_t st = 0;
                 std::memcpy(&st, states + tOff * 2, 2);
@@ -2959,11 +2957,15 @@ bool GridData::LoadWorld(const char* path) {
     if (maxX <= minX) maxX = minX + 128;
     if (maxZ <= minZ) maxZ = minZ + 128;
 
+    // Play() creates worlds with ymin=-64, ymax=-64+sizeY. Chunk pack uses
+    // originY + ly — load must use the same origin or columns land in the wrong
+    // vertical band (air layers / floating slabs).
+    const int oy = -64;
     logicalMinX_ = minX;
-    logicalMinY_ = 0; // binary world Y is [0, sizeY)
+    logicalMinY_ = oy;
     logicalMinZ_ = minZ;
     logicalMaxX_ = maxX;
-    logicalMaxY_ = sizeY;
+    logicalMaxY_ = oy + sizeY;
     logicalMaxZ_ = maxZ;
     streamingWorld_ = true;
     worldMin = Vector((float)logicalMinX_, (float)logicalMinY_, (float)logicalMinZ_);
@@ -2981,7 +2983,7 @@ bool GridData::LoadWorld(const char* path) {
     int centerZ = (int)std::floor(posZ);
     int ox = (centerX - rsx / 2) & ~15;
     int oz = (centerZ - rsz / 2) & ~15;
-    AllocateResident(rsx, rsy, rsz, ox, 0, oz);
+    AllocateResident(rsx, rsy, rsz, ox, oy, oz);
 
     const int rxCount = (sizeX + 15) / 16;
     const int rzCount = (sizeZ + 15) / 16;

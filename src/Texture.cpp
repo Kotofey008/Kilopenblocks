@@ -19,16 +19,15 @@ Texture::~Texture() {
 }
 
 void Texture::TileUV(int tileU, int tileV, float& u0, float& v0, float& u1, float& v1) {
+    // Atlas 16×16 on 256×256. blocks.txt (U,V)=(0,0) = top-left tile.
+    // PNG decoder: file-top → pixels_ row 0. glTexImage2D: first row → GL V=0.
+    // So tileV=0 samples near V=0 (top of PNG / bottom of conventional GL).
+    // Do NOT flip V — flip made all samples white (bottom of atlas).
     const float inv = 1.f / (float)kAtlasTiles;
-    // Atlas is 16×16 tiles on 256×256 PNG. Decoder keeps file row0 = top of image.
-    // Upload without vertical flip → GL V=0 is file top. Tile (u,v) indices in
-    // blocks.txt count from top-left of the atlas (tileV=0 = grass/dirt row).
     u0 = (float)tileU * inv;
     u1 = u0 + inv;
-    // v grows downward in file/atlas indices; GL V grows upward from bottom —
-    // map tileV=0 to the top of the GL texture (V near 1).
-    v1 = 1.f - (float)tileV * inv;
-    v0 = v1 - inv;
+    v0 = (float)tileV * inv;
+    v1 = v0 + inv;
 }
 
 void GetFaceUV(const BlockDef& def, int face, float& u0, float& v0, float& u1, float& v1) {
