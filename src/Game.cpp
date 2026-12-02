@@ -1054,22 +1054,25 @@ void Game::UpdateTestGroundLevel() {
 
 // Game::Create @ 0x6a850 — DSL "Game CreateElement"
 void Game::Create() {
-    // Pick first free slot (0..63) so Select Terrain can list multiple worlds
-    int freeSlot = 0;
-    for (; freeSlot < 64; ++freeSlot) {
-        char path[512];
-        GetSaveName(path, "save%02d.dat", freeSlot);
-        FILE* f = std::fopen(path, "rb");
-        if (!f) break;
-        std::fclose(f);
+    // 3rd-party: freeSlot_ from last EnterGameList scan, else first free 0..99
+    int freeSlot = freeSlot_;
+    if (freeSlot >= kNumSaveSlots) {
+        freeSlot = 0;
+        for (; freeSlot < kNumSaveSlots; ++freeSlot) {
+            char path[512];
+            GetSaveName(path, "save%02d.dat", freeSlot);
+            FILE* f = std::fopen(path, "rb");
+            if (!f) break;
+            std::fclose(f);
+        }
+        if (freeSlot >= kNumSaveSlots) freeSlot = 0;
     }
-    if (freeSlot >= 64) freeSlot = 0;
     activeSaveSlot_ = freeSlot;
+    forceWorldSelect_ = false;
     RemoveSaveFiles(activeSaveSlot_);
     GAME_LOGI("Create slot=%d terrainSizeIndex=%d files=%s",
               activeSaveSlot_, terrainSizeIndex_, Assets::FilesPath());
     Play(activeSaveSlot_);
-    // Persist game.dat + header + EXP1 so Select Terrain lists the slot
     UpdateAndSaveGameHeader();
     UpdateAndSaveGameSettings(state_);
     if (!SaveWorld(activeSaveSlot_))
@@ -1080,33 +1083,85 @@ void Game::Create() {
 
 void Game::CreateElement() { Create(); }
 
+bool Game::SkipStorageHeader(FileStream& fs) {
+    // 3rd-party Game::SkipStorageHeader — after this, stream is at EXPS GameHeader
+    if (!fs.IsOpen()) return false;
+    int pos = fs.Tell();
+    uint32_t magic = 0;
+    fs.Ser(magic);
+    if (magic == (uint32_t)GameHeader::kMagic) {
+        fs.Seek(pos); // raw 1.x EXPS at file start
+        return true;
+    }
+    if (magic != kStorageMagicEXP1) {
+        fs.Seek(pos);
+        return false;
+    }
+    // EXP1 page-0 header is 0x1c bytes total; we already read 4
+    int32_t rest[6] = {};
+    fs.Read(rest, (int)sizeof(rest));
+    // header[6] at file +0x18 must be non-zero (object present)
+    return rest[5] != 0;
+}
+
+bool Game::LoadGameHeaderFromSaveFile(const char* path, GameHeader& out, int* outSize) {
+    out = GameHeader();
+    FileStream fs;
+    if (!fs.Open(path, FileStream::Mode::Read)) return false;
+    if (outSize) *outSize = fs.Size();
+    if (!SkipStorageHeader(fs)) {
+        // Try StorageFile B-tree header object (our write path)
+        fs.Close();
+        StorageFile st;
+        if (!st.Open(path, 0x400)) return false;
+        if (!st.BeginTransaction()) { st.Close(); return false; }
+        uint8_t raw[512];
+        int sz = (int)sizeof(raw);
+        bool ok = st.GetHeaderObject(raw, sz) && sz > 12;
+        st.CancelTransaction();
+        st.Close();
+        if (!ok) return false;
+        std::vector<uint8_t> blob(raw, raw + sz);
+        MemStream ms(blob, false);
+        LoadGameHeader(out, ms);
+        return out.magic == GameHeader::kMagic;
+    }
+    LoadGameHeader(out, fs);
+    fs.Close();
+    return out.magic == GameHeader::kMagic;
+}
+
 int Game::ScanSaveSlots() {
+    // Lightweight existence scan (no header parse) — used by InitUI force-select
     gameListSlots_.clear();
-    for (int slot = 0; slot < 64; ++slot) {
+    for (int slot = 0; slot < kNumSaveSlots; ++slot) {
         char path[512];
         GetSaveName(path, "save%02d.dat", slot);
         FILE* f = std::fopen(path, "rb");
-        if (!f) {
-            GetSaveName(path, "world_%d.elw", slot);
-            f = std::fopen(path, "rb");
-        }
         if (f) {
             std::fclose(f);
             gameListSlots_.push_back(slot);
         }
     }
     gameListCount_ = (int)gameListSlots_.size();
-    if (gameListIndex_ < 0) gameListIndex_ = 0;
-    if (gameListCount_ > 0 && gameListIndex_ >= gameListCount_)
-        gameListIndex_ = gameListCount_ - 1;
-    if (gameListCount_ == 0) gameListIndex_ = 0;
     return gameListCount_;
 }
 
 void Game::LeaveGameList() {
-    // Binary LeaveGameList — if forced modal select, refuse (must Play a world)
-    if (forceWorldSelect_ && state_ != GameState::Playing)
+    // 3rd-party LeaveGameList: clear list; if forced modal, stay on select_terrain
+    if (forceWorldSelect_ && state_ != GameState::Playing) {
+        // Re-show select (frame* would otherwise return to main menu → void)
+        SetPanelVisiblePattern("menu_*", false);
+        SetPanelVisiblePattern("select_terrain_*", true);
+        SetPanelVisiblePattern("terrain_info_*", false);
+        SetPanelVisiblePattern("delete_terrain_*", false);
+        menuOpen_ = true;
+        UpdateGameListUI();
         return;
+    }
+    gameList_.clear();
+    gameListSlots_.clear();
+    gameListCount_ = 0;
     SetPanelVisiblePattern("select_terrain_*", false);
     SetPanelVisiblePattern("terrain_info_*", false);
     SetPanelVisiblePattern("delete_terrain_*", false);
@@ -1118,8 +1173,59 @@ void Game::LeaveGameList() {
 }
 
 void Game::EnterGameList() {
-    // Game::EnterGameList @ 0x7a110 — scan + show select_terrain (matches start.scene DSL)
-    ScanSaveSlots();
+    // 3rd-party EnterGameList — full GameItem scan + sort by modificationTime
+    gameList_.clear();
+    gameListSlots_.clear();
+    freeSlot_ = kNumSaveSlots;
+    gameListIndex_ = 0;
+    bool used[kNumSaveSlots] = {};
+
+    for (int slot = 0; slot < kNumSaveSlots; ++slot) {
+        char path[512];
+        GetSaveName(path, "save%02d.dat", slot);
+        FILE* probe = std::fopen(path, "rb");
+        if (!probe) continue;
+        std::fclose(probe);
+
+        GameItem item;
+        item.slot = slot;
+        int fsz = 0;
+        if (!LoadGameHeaderFromSaveFile(path, item.header, &fsz)) {
+            item.header = GameHeader();
+            // filetime fallback
+            item.header.creationTime = item.header.modificationTime = (int)std::time(nullptr);
+        }
+        item.size = fsz;
+        gameList_.push_back(item);
+        gameListSlots_.push_back(slot);
+        used[slot] = true;
+    }
+
+    std::stable_sort(gameList_.begin(), gameList_.end(),
+                     [](const GameItem& a, const GameItem& b) {
+                         return a.header.modificationTime > b.header.modificationTime;
+                     });
+    gameListSlots_.clear();
+    for (const auto& it : gameList_) gameListSlots_.push_back(it.slot);
+    gameListCount_ = (int)gameList_.size();
+
+    // Prefer active / current slot
+    for (int i = 0; i < gameListCount_; ++i) {
+        if (gameList_[(size_t)i].slot == activeSaveSlot_) {
+            gameListIndex_ = i;
+            break;
+        }
+    }
+    if (gameListIndex_ < 0) gameListIndex_ = 0;
+    if (gameListCount_ > 0 && gameListIndex_ >= gameListCount_)
+        gameListIndex_ = gameListCount_ - 1;
+
+    freeSlot_ = kNumSaveSlots;
+    for (int s = 0; s < kNumSaveSlots; ++s) {
+        if (!used[s]) { freeSlot_ = s; break; }
+    }
+
+    // Visibility matches start.scene menu_select_terrain message
     SetPanelVisiblePattern("hud_*", false);
     SetPanelVisiblePattern("menu_*", false);
     SetPanelVisiblePattern("new_terrain_*", false);
@@ -1128,12 +1234,13 @@ void Game::EnterGameList() {
     SetPanelVisiblePattern("controls_options_*", false);
     SetPanelVisiblePattern("graphics_options_*", false);
     SetPanelVisiblePattern("game_options_*", false);
+    SetPanelVisiblePattern("delete_terrain_*", false);
     SetPanelVisiblePattern("select_terrain_*", true);
-    SetPanelVisiblePattern("terrain_info_*", true);
+    SetPanelVisiblePattern("terrain_info_*", false); // info opens via "file" button
     menuOpen_ = true;
     UpdateGameListUI();
-    GAME_LOGI("EnterGameList count=%d force=%d index=%d", gameListCount_,
-              forceWorldSelect_ ? 1 : 0, gameListIndex_);
+    GAME_LOGI("EnterGameList count=%d free=%d index=%d force=%d",
+              gameListCount_, freeSlot_, gameListIndex_, forceWorldSelect_ ? 1 : 0);
 }
 
 static void TimeStrLocal(char* out, int outSz, int unixTime) {
@@ -1156,98 +1263,114 @@ static void TimeStrLocal(char* out, int outSz, int unixTime) {
 }
 
 void Game::UpdateGameListUI() {
-    // Game::UpdateGameListUI — SetText/SetVisible/SetEnabled on select_terrain + terrain_info
-    // When header magic == 'EXPS' (0x53505845): show size/pos/times via TimeStr
-    char buf[256];
-    char t0[64], t1[64];
-    const int n = gameListCount_;
-    const int idx = (n > 0) ? gameListIndex_ : 0;
-    int slot = (n > 0 && idx >= 0 && idx < n) ? gameListSlots_[(size_t)idx] : -1;
-
-    auto setOnPanels = [&](const char* elem, const std::string& text) {
+    // 3rd-party UpdateGameListUI — elements on select_terrain_ui + terrain_info_ui
+    auto findEl = [&](const char* panelKey, const char* elem) -> UIElement* {
         for (auto& p : uiPanels_) {
             if (!p.loaded) continue;
-            if (p.sceneName.find("select_terrain") == std::string::npos &&
-                p.sceneName.find("terrain_info") == std::string::npos)
-                continue;
-            if (UIElement* e = p.doc.Find(elem))
-                e->text = text;
+            if (p.sceneName.find(panelKey) == std::string::npos) continue;
+            if (UIElement* e = p.doc.Find(elem)) return e;
         }
+        return nullptr;
     };
-    auto setVisible = [&](const char* elem, bool vis) {
-        for (auto& p : uiPanels_) {
-            if (!p.loaded) continue;
-            if (p.sceneName.find("select_terrain") == std::string::npos &&
-                p.sceneName.find("terrain_info") == std::string::npos)
-                continue;
-            if (UIElement* e = p.doc.Find(elem))
-                e->visible = vis;
-        }
+    auto setText = [&](const char* panelKey, const char* elem, const std::string& text) {
+        if (UIElement* e = findEl(panelKey, elem)) e->text = text;
+    };
+    auto setVis = [&](const char* panelKey, const char* elem, bool vis) {
+        if (UIElement* e = findEl(panelKey, elem)) e->visible = vis;
     };
 
-    if (n <= 0 || slot < 0) {
-        std::string empty = Localization::Instance().Localize("/NoSavedGames/No saved games.");
-        setOnPanels("file", empty);
-        std::snprintf(buf, sizeof(buf), "0/0");
-        setOnPanels("index", buf);
-        setVisible("play", false);
-        setVisible("delete", false);
-        setVisible("prev", false);
-        setVisible("next", false);
+    UIElement* frame = findEl("select_terrain", "frame");
+    UIElement* play = findEl("select_terrain", "play");
+    UIElement* file = findEl("select_terrain", "file");
+    UIElement* prev = findEl("select_terrain", "prev");
+    UIElement* next = findEl("select_terrain", "next");
+    UIElement* screenshot = findEl("select_terrain", "screenshot");
+    UIElement* values = findEl("terrain_info", "values");
+    UIElement* delBtn = findEl("terrain_info", "delete");
+    UIElement* labels = findEl("terrain_info", "labels");
+
+    if (gameList_.empty()) {
+        if (frame)
+            frame->text = Localization::Instance().Localize(
+                "/NoSavedGames/There are no saved games.");
+        if (play) { play->visible = false; play->text.clear(); }
+        if (file) file->visible = false;
+        if (prev) prev->visible = false;
+        if (next) next->visible = false;
+        if (screenshot) screenshot->visible = false;
+        if (values) { values->visible = false; values->text.clear(); }
+        if (delBtn) delBtn->visible = false;
+        if (labels) labels->visible = false;
         return;
     }
 
-    GameHeader hdr;
-    bool hasHdr = false;
-    {
-        char path[512];
-        GetSaveName(path, "save%02d.dat", slot);
-        StorageFile st;
-        if (st.Open(path, 0x400)) {
-            if (st.BeginTransaction()) {
-                uint8_t raw[256];
-                int sz = (int)sizeof(raw);
-                if (st.GetHeaderObject(raw, sz) && sz > 12) {
-                    std::vector<uint8_t> blob(raw, raw + sz);
-                    MemStream ms(blob, false);
-                    LoadGameHeader(hdr, ms);
-                    hasHdr = (hdr.magic == GameHeader::kMagic);
-                }
-                st.CancelTransaction();
-            }
-            st.Close();
+    if (gameListIndex_ < 0) gameListIndex_ = 0;
+    if (gameListIndex_ >= (int)gameList_.size())
+        gameListIndex_ = (int)gameList_.size() - 1;
+    const GameItem& item = gameList_[(size_t)gameListIndex_];
+    const GameHeader& hdr = item.header;
+    const bool hasHdr = (hdr.magic == GameHeader::kMagic);
+
+    if (frame) frame->text.clear(); // title empty when list non-empty (3rd-party)
+    if (screenshot) {
+        // No DDS thumbnails yet — solid fallback colour via visibility
+        screenshot->visible = true;
+    }
+    if (file) {
+        file->visible = true;
+        char nm[32];
+        std::snprintf(nm, sizeof(nm), "save%02d.dat", item.slot);
+        file->text = nm;
+    }
+    if (play) {
+        play->visible = true;
+        char tmod[64];
+        TimeStrLocal(tmod, (int)sizeof(tmod), hdr.modificationTime);
+        char text[128];
+        std::snprintf(text, sizeof(text), "%s (%d/%d)", tmod,
+                      gameListIndex_ + 1, (int)gameList_.size());
+        play->text = text;
+    }
+    if (prev) prev->visible = (gameListIndex_ > 0);
+    if (next) next->visible = (gameListIndex_ + 1 < (int)gameList_.size());
+
+    // terrain_info values block (creation / modification / size / position / file / size)
+    if (values) {
+        values->visible = true;
+        if (labels) labels->visible = true;
+        std::string text;
+        if (hasHdr) {
+            char t0[64], t1[64], line[128];
+            TimeStrLocal(t0, (int)sizeof(t0), hdr.creationTime);
+            TimeStrLocal(t1, (int)sizeof(t1), hdr.modificationTime);
+            text += t0; text += '\n';
+            text += t1; text += '\n';
+            std::snprintf(line, sizeof(line), "%dx%dx%d",
+                          hdr.maxX - hdr.minX, hdr.sizeY, hdr.maxZ - hdr.minZ);
+            text += line; text += '\n';
+            std::snprintf(line, sizeof(line), "%d, %d, %d",
+                          (int)std::floor(hdr.position[0]),
+                          (int)std::floor(hdr.position[1]),
+                          (int)std::floor(hdr.position[2]));
+            text += line; text += '\n';
+        } else {
+            text = "---\n---\n---\n---\n";
         }
+        char nm[32];
+        std::snprintf(nm, sizeof(nm), "save%02d.dat", item.slot);
+        text += nm; text += '\n';
+        // human size
+        if (item.size >= 1024 * 1024)
+            text += std::to_string(item.size / (1024 * 1024)) + " MB";
+        else if (item.size >= 1024)
+            text += std::to_string(item.size / 1024) + " KB";
+        else
+            text += std::to_string(item.size) + " B";
+        values->text = text;
     }
-
-    std::snprintf(buf, sizeof(buf), "save%02d.dat", slot);
-    setOnPanels("file", buf);
-    std::snprintf(buf, sizeof(buf), "%d/%d", idx + 1, n);
-    setOnPanels("index", buf);
-
-    if (hasHdr) {
-        TimeStrLocal(t0, (int)sizeof(t0), hdr.creationTime);
-        TimeStrLocal(t1, (int)sizeof(t1), hdr.modificationTime);
-        std::string info;
-        info += t0; info.push_back('\n');
-        info += t1; info.push_back('\n');
-        char dim[64];
-        int sx = hdr.maxX - hdr.minX;
-        int sy = hdr.sizeY;
-        int sz = hdr.maxZ - hdr.minZ;
-        std::snprintf(dim, sizeof(dim), "%dx%dx%d", sx, sy, sz);
-        info += dim; info.push_back('\n');
-        char pos[64];
-        std::snprintf(pos, sizeof(pos), "%.0f %.0f %.0f",
-                      (double)hdr.position[0], (double)hdr.position[1], (double)hdr.position[2]);
-        info += pos;
-        setOnPanels("info", info);
-        setOnPanels("properties", info);
-    }
-
-    setVisible("play", true);
-    setVisible("delete", true);
-    setVisible("prev", idx > 0);
-    setVisible("next", idx + 1 < n);
+    if (delBtn) delBtn->visible = true;
+    (void)setText;
+    (void)setVis;
 }
 
 void Game::InsertGame(int, int) {}
@@ -1776,16 +1899,16 @@ void Game::UpdatePaletteUI() {
 }
 
 void Game::SelectNext() {
-    int next = gameListIndex_ + 1;
-    if (next < gameListCount_) {
-        gameListIndex_ = next;
+    // 3rd-party SelectNext — advance selectedGame_
+    if (gameListIndex_ + 1 < (int)gameList_.size()) {
+        ++gameListIndex_;
         UpdateGameListUI();
     }
 }
 
 void Game::SelectPrev() {
     if (gameListIndex_ > 0) {
-        gameListIndex_ -= 1;
+        --gameListIndex_;
         UpdateGameListUI();
     }
 }
@@ -2160,29 +2283,24 @@ void Game::ParseAndRunCommand(const std::string& cmd) {
         return;
     }
 
-    // "Game Play" — load selected save slot (EnterGameList index → gameListSlots_)
+    // "Game Play" — 3rd-party: Play(gameList_[selected].slot)
     if (s == "Game Play") {
         int slot = 0;
-        if (gameListCount_ > 0 && gameListIndex_ >= 0 && gameListIndex_ < gameListCount_)
+        if (!gameList_.empty() && gameListIndex_ >= 0 &&
+            gameListIndex_ < (int)gameList_.size())
+            slot = gameList_[(size_t)gameListIndex_].slot;
+        else if (gameListCount_ > 0 && gameListIndex_ >= 0 &&
+                 gameListIndex_ < gameListCount_)
             slot = gameListSlots_[(size_t)gameListIndex_];
-        activeSaveSlot_ = slot;
-        if (!LoadWorld(slot)) {
-            // empty/missing world → still enter play with generated terrain
-            Play(slot);
-        } else {
-            SpawnPlayer();
-            state_ = GameState::Playing;
+        forceWorldSelect_ = false;
+        Play(slot);
+        // Close list panels into HUD (DSL also sets visibility; ensure state)
+        if (state_ == GameState::Playing) {
+            SetPanelVisiblePattern("select_terrain_*", false);
+            SetPanelVisiblePattern("terrain_info_*", false);
+            SetPanelVisiblePattern("menu_*", false);
+            SetPanelVisiblePattern("hud_*", true);
             menuOpen_ = false;
-            for (auto& p : uiPanels_) {
-                if (!p.loaded) continue;
-                if (p.sceneName == "hud_ui") {
-                    p.visible = true;
-                    p.doc.SetAllVisible(true);
-                } else {
-                    p.visible = false;
-                    p.doc.SetAllVisible(false);
-                }
-            }
         }
         return;
     }

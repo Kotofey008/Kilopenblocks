@@ -9,11 +9,11 @@
 #include "UIElement.h"
 #include "GameUIMetrics.h"
 #include "Font.h"
+#include "Stream.h"
 #include <string>
 #include <vector>
 #include <functional>
 #include <map>
-class Stream;
 
 // Central Game class — methods recovered from symbols + UI message strings in start.scene / ui/*.txt
 // Message DSL examples:
@@ -49,6 +49,16 @@ struct GameHeader {
     int flags = 0;
     float cloudsOffset[2] = {0, 0};
 };
+
+// Select Terrain list entry (3rd-party GameItem)
+struct GameItem {
+    int slot = -1;
+    int size = 0;
+    GameHeader header;
+};
+
+static constexpr int kNumSaveSlots = 100; // freeSlot_ == 100 → none
+static constexpr uint32_t kStorageMagicEXP1 = 0x31505845u; // 'EXP1'
 
 // game.dat (magic EXPG)
 struct GameSettings {
@@ -278,10 +288,14 @@ private:
     static const int s_DrawDistanceSize[4][3];
     int paletteItem_ = 0;   // binary +0xdac (absolute S-index)
     int palettePage_ = 0;   // binary +0xdb0 (page base, multiples of 9)
-    int gameListIndex_ = 0; // binary +0x1ec — SelectNext/Prev
-    int gameListCount_ = 0; // derived from vector size at +0x1f4/+0x1f8
-    std::vector<int> gameListSlots_; // slot indices found on disk (binary vector at +0x1f4)
+    int gameListIndex_ = 0; // binary +0x1ec — selectedGame_ alias
+    int gameListCount_ = 0; // gameList_.size()
+    std::vector<int> gameListSlots_; // legacy slot-only list (kept in sync)
+    std::vector<GameItem> gameList_; // full 3rd-party list with headers
+    int freeSlot_ = kNumSaveSlots; // first unused 0..99
     int activeSaveSlot_ = 0; // binary +0x1f0 used by Create/Play
+    bool SkipStorageHeader(FileStream& fs);
+    bool LoadGameHeaderFromSaveFile(const char* path, GameHeader& out, int* outSize);
     int screenW_ = 800;
     int screenH_ = 480;
     float timeOfDay_ = 0.5f;
