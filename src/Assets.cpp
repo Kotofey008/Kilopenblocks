@@ -30,11 +30,16 @@ void Assets::Init(android_app* app) {
 #if defined(__ANDROID__)
     g_mgr = (app && app->activity) ? app->activity->assetManager : nullptr;
     g_filesPath.clear();
-    if (app && app->activity && app->activity->internalDataPath)
-        g_filesPath = app->activity->internalDataPath;
-    else if (app && app->activity && app->activity->externalDataPath)
+    // Prefer /sdcard/Android/data/<pkg>/files/ (externalDataPath) — original save location.
+    if (app && app->activity && app->activity->externalDataPath &&
+        app->activity->externalDataPath[0])
         g_filesPath = app->activity->externalDataPath;
-    LOGI("Assets::Init mgr=%p files=%s", (void*)g_mgr, g_filesPath.c_str());
+    else if (app && app->activity && app->activity->internalDataPath &&
+             app->activity->internalDataPath[0])
+        g_filesPath = app->activity->internalDataPath;
+    LOGI("Assets::Init mgr=%p files=%s ext=%s int=%s", (void*)g_mgr, g_filesPath.c_str(),
+         (app && app->activity && app->activity->externalDataPath) ? app->activity->externalDataPath : "-",
+         (app && app->activity && app->activity->internalDataPath) ? app->activity->internalDataPath : "-");
 #else
     (void)app;
     if (g_filesPath.empty())

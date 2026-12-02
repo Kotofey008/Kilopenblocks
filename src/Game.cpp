@@ -79,35 +79,44 @@ void Game::InitUI() {
     // Panels own the UIDocument; GetHud()/GetMenu() return panel docs.
     hudLoaded_ = false;
     menuLoaded_ = false;
+    state_ = GameState::Menu;
+    menuOpen_ = true;
     for (auto& p : uiPanels_) {
-        if (p.sceneName == "hud_ui" && p.loaded) {
-            hudLoaded_ = true;
-            p.visible = true; // HUD visible at start
-            p.doc.SetAllVisible(true);
-        }
-        if (p.sceneName == "menu_ui" && p.loaded) {
-            menuLoaded_ = true;
+        if (!p.loaded) continue;
+        // Default: only main menu visible; hide HUD / full_version / subpanels
+        bool isMenu = (p.sceneName == "menu_ui");
+        bool isHud = (p.sceneName == "hud_ui");
+        bool isFull = (p.sceneName.find("full_version") != std::string::npos);
+        p.visible = isMenu;
+        p.doc.SetAllVisible(isMenu);
+        if (isHud) hudLoaded_ = true;
+        if (isMenu) menuLoaded_ = true;
+        if (isFull) {
             p.visible = false;
             p.doc.SetAllVisible(false);
         }
     }
-    // If panel load missed, fall back to direct asset load into legacy members
-    if (!hudLoaded_) {
+    SetPanelVisiblePattern("full_version_*", false);
+    SetPanelVisiblePattern("hud_*", false);
+    SetPanelVisiblePattern("select_terrain_*", false);
+    SetPanelVisiblePattern("new_terrain_*", false);
+    SetPanelVisiblePattern("options_*", false);
+    SetPanelVisiblePattern("menu_*", true);
+
+    if (!hudLoaded_)
         hudLoaded_ = hud_.LoadAsset("ui/hud.txt");
-    }
     if (!menuLoaded_) {
         menuLoaded_ = menu_.LoadAsset("ui/menu.txt");
-        if (menuLoaded_) menu_.SetAllVisible(false);
+        if (menuLoaded_) menu_.SetAllVisible(true);
     }
-    // Game::LoadFont — Sans sizes used by UI (font/font_N.txt)
-    // Metrics base ~22 at 800-wide; preload nearby sizes for scale variants.
     fonts_.FindOrLoad("Sans", 16);
     fonts_.FindOrLoad("Sans", 18);
     fonts_.FindOrLoad("Sans", 20);
     fonts_.FindOrLoad("Sans", 22);
     fonts_.FindOrLoad("Sans", 24);
     fonts_.FindOrLoad("Sans", 28);
-    menuOpen_ = false;
+    menuOpen_ = true;
+    state_ = GameState::Menu;
 }
 
 // ---------------------------------------------------------------------------
@@ -636,64 +645,58 @@ void Game::Play(int slot) {
     }
 
     // —— New world ——
-    // Logical size from terrain_size slider (up to 4096); no mobile 64 clamp.
+    // Always generate the *resident window* first so the player never spawns in a void.
+    // Logical size (slider) is stored in EXPS header; columns beyond the window stream later.
     const int (*table)[3] = ActiveWorldSizeTable();
     int tidx = terrainSizeIndex_;
     if (tidx < 0) tidx = 0;
     if (tidx >= kWorldSizeCount) tidx = kWorldSizeCount - 1;
     int worldXZ = table[tidx][0];
     int worldY = table[tidx][1];
+    if (worldY < 64) worldY = 128;
     int half = worldXZ / 2;
     int ymin = -64;
     int ymax = ymin + worldY;
-    // Prefer scene Y span when available
-    scene_.ApplyGlobalsToGrid(grid_, /*mobileClamp=*/false);
-    if ((int)(grid_.worldMax.y - grid_.worldMin.y) >= 64) {
-        ymin = (int)grid_.worldMin.y;
-        ymax = (int)grid_.worldMax.y;
-        worldY = ymax - ymin;
-    }
     grid_.SetLogicalWorldBounds(-half, ymin, -half, half, ymax, half);
 
-    GAME_LOGI("Play new world slot=%d sizeXZ=%d sizeY=%d res=%dx%dx%d path=%s",
-              slot, worldXZ, worldY, resX, worldY, resZ, savePath);
-    if (!grid_.OpenStorage(savePath, true)) {
-        GAME_LOGE("OpenStorage FAILED path=%s — in-memory window only", savePath);
-        // No storage: only the resident window around spawn (never full 1k+ in RAM).
-        int ox = (-resX / 2) & ~15;
-        int oz = (-resZ / 2) & ~15;
-        grid_.AllocateResident(resX, worldY, resZ, ox, ymin, oz);
-        grid_.SetBatchFlag(1);
-        if (terrainType_ == TerrainType::Earth) {
-            genEarth_.Init(grid_, (int64_t)slot * 0x1234ABCD);
-            genEarth_.Generate(grid_, ox, oz, ox + resX, oz + resZ);
-        } else if (terrainType_ == TerrainType::Flat) {
-            genFlat_.Init(grid_, 0);
-            genFlat_.Generate(grid_, ox, oz, ox + resX, oz + resZ);
-        }
-        grid_.SetBatchFlag(0);
-        grid_.SyncHierarchyFromStates();
+    int ox = (-resX / 2) & ~15;
+    int oz = (-resZ / 2) & ~15;
+    grid_.AllocateResident(resX, worldY, resZ, ox, ymin, oz);
+    // Keep worldMin/Max as logical for terrain height sampling
+    grid_.worldMin = Vector((float)(-half), (float)ymin, (float)(-half));
+    grid_.worldMax = Vector((float)half, (float)ymax, (float)half);
+
+    GAME_LOGI("Play NEW slot=%d logicalXZ=%d Y=%d window=%dx%dx%d@(%d,%d) path=%s",
+              slot, worldXZ, worldY, resX, worldY, resZ, ox, oz, savePath);
+
+    int64_t seed = (int64_t)slot * 0x1234ABCDLL + (int64_t)tidx * 0x9E3779B1LL;
+    genEarth_.Init(grid_, seed);
+    genFlat_.Init(grid_, seed);
+    grid_.SetBatchFlag(1);
+    if (terrainType_ == TerrainType::Flat) {
+        genFlat_.Generate(grid_, ox, oz, ox + resX, oz + resZ);
+    } else if (terrainType_ == TerrainType::Test) {
+        // Simple flat-ish test fill
+        genFlat_.Generate(grid_, ox, oz, ox + resX, oz + resZ);
     } else {
-        // Stream-generate columns into EXP1 — RAM stays at one column then window
-        genEarth_.Init(grid_, (int64_t)slot * 0x1234ABCD);
-        genFlat_.Init(grid_, 0);
-        struct GenCtx {
-            Game* game;
-            int slot;
-        } ctx = {this, slot};
-        auto genFn = [](void* user, GridData& g, int x0, int z0, int x1, int z1) {
-            GenCtx* c = (GenCtx*)user;
-            c->game->GenerateColumnRange(g, x0, z0, x1, z1, c->slot);
-        };
-        grid_.GenerateWorldStreamingFn(genFn, &ctx, 0, 0, resX, worldY, resZ);
+        genEarth_.Generate(grid_, ox, oz, ox + resX, oz + resZ);
+    }
+    grid_.SetBatchFlag(0);
+    grid_.SyncHierarchyFromStates();
+
+    if (grid_.OpenStorage(savePath, true)) {
+        // Persist window columns + EXPS header into save%02d.dat
         grid_.SaveWorld(savePath);
+        UpdateAndSaveGameHeader();
+        GAME_LOGI("SaveWorld OK → %s", savePath);
+    } else {
+        GAME_LOGE("OpenStorage FAILED → %s (world stays in RAM only)", savePath);
     }
 
     worldTimeMs_ = 8LL * 50304LL;
     timeOfDay_ = (float)worldTimeMs_ / 1209600.f;
     SpawnPlayer();
     state_ = GameState::Playing;
-    UpdateAndSaveGameHeader();
     UpdateAndSaveGameSettings(GameState::Playing);
     // Create/play paths in start.scene often omit "hud_* SetVisible 1"; binary shows HUD
     // when entering Playing. Close menus and reveal on-screen controls.
@@ -1110,42 +1113,44 @@ void Game::UpdateGameListUI() {
     bool hasHdr = false;
     {
         char path[512];
-        GetSaveName(path, "header_%02d.dat", slot);
-        FileStream fs;
-        if (fs.Open(path, FileStream::Mode::Read)) {
-            LoadGameHeader(hdr, fs);
-            hasHdr = true;
-        } else {
-            GetSaveName(path, "header_%d.dat", slot);
-            if (fs.Open(path, FileStream::Mode::Read)) {
-                LoadGameHeader(hdr, fs);
-                hasHdr = true;
-            } else {
-                hasHdr = false;
+        GetSaveName(path, "save%02d.dat", slot);
+        StorageFile st;
+        if (st.Open(path, 0x400)) {
+            if (st.BeginTransaction()) {
+                uint8_t raw[256];
+                int sz = (int)sizeof(raw);
+                if (st.GetHeaderObject(raw, sz) && sz > 12) {
+                    std::vector<uint8_t> blob(raw, raw + sz);
+                    MemStream ms(blob, false);
+                    LoadGameHeader(hdr, ms);
+                    hasHdr = (hdr.magic == GameHeader::kMagic);
+                }
+                st.CancelTransaction();
             }
+            st.Close();
         }
     }
 
-    std::snprintf(buf, sizeof(buf), "save_%d", slot);
+    std::snprintf(buf, sizeof(buf), "save%02d.dat", slot);
     setOnPanels("file", buf);
     std::snprintf(buf, sizeof(buf), "%d/%d", idx + 1, n);
     setOnPanels("index", buf);
 
-    if (hasHdr && (hdr.magic == 0x53505845 || hdr.version > 0)) {
-        TimeStrLocal(t0, (int)sizeof(t0), hdr.createTime);
-        TimeStrLocal(t1, (int)sizeof(t1), hdr.modifyTime);
+    if (hasHdr) {
+        TimeStrLocal(t0, (int)sizeof(t0), hdr.creationTime);
+        TimeStrLocal(t1, (int)sizeof(t1), hdr.modificationTime);
         std::string info;
         info += t0; info.push_back('\n');
         info += t1; info.push_back('\n');
         char dim[64];
-        int sx = hdr.worldSizeX ? hdr.worldSizeX : (hdr.worldMaxX - hdr.worldMinX);
-        int sy = hdr.worldSizeY ? hdr.worldSizeY : (hdr.worldMaxY - hdr.worldMinY);
-        int sz = hdr.worldSizeZ ? hdr.worldSizeZ : (hdr.worldMaxZ - hdr.worldMinZ);
+        int sx = hdr.maxX - hdr.minX;
+        int sy = hdr.sizeY;
+        int sz = hdr.maxZ - hdr.minZ;
         std::snprintf(dim, sizeof(dim), "%dx%dx%d", sx, sy, sz);
         info += dim; info.push_back('\n');
         char pos[64];
         std::snprintf(pos, sizeof(pos), "%.0f %.0f %.0f",
-                      (double)hdr.spawnX, (double)hdr.spawnY, (double)hdr.spawnZ);
+                      (double)hdr.position[0], (double)hdr.position[1], (double)hdr.position[2]);
         info += pos;
         setOnPanels("info", info);
         setOnPanels("properties", info);
@@ -2159,125 +2164,189 @@ void Game::RemoveSaveFiles(int slot) {
     std::remove(name);
     GetSaveName(name, "save%02d.dat-journal", slot);
     std::remove(name);
-    GetSaveName(name, "header_%02d.dat", slot);
-    std::remove(name);
-    GetSaveName(name, "header_%d.dat", slot);
-    std::remove(name);
+    // Original has no header_*.dat — EXPS is inside save%02d.dat
 }
 
+namespace {
+class MemStream : public Stream {
+public:
+    explicit MemStream(std::vector<uint8_t>& buf, bool writing)
+        : buf_(buf), writing_(writing), pos_(0) {
+        if (writing) buf_.clear();
+    }
+    bool IsOpen() const override { return true; }
+    void Serialize(void* data, int size) override {
+        if (size <= 0) return;
+        if (writing_) {
+            size_t n = buf_.size();
+            buf_.resize(n + (size_t)size);
+            std::memcpy(buf_.data() + n, data, (size_t)size);
+            pos_ = (int)buf_.size();
+        } else {
+            if (pos_ + size > (int)buf_.size()) size = (int)buf_.size() - pos_;
+            if (size > 0) std::memcpy(data, buf_.data() + pos_, (size_t)size);
+            pos_ += size;
+        }
+    }
+private:
+    std::vector<uint8_t>& buf_;
+    bool writing_;
+    int pos_;
+};
+}  // namespace
+
 void Game::SaveGameHeader(GameHeader& hdr, Stream& stream) {
-    // Sequential 4-byte LE fields; expanded for list UI (magic/times/spawn)
+    int version = GameHeader::kVersion;
+    hdr.magic = GameHeader::kMagic;
+    hdr.reserved = 0;
+    hdr.version = version;
     stream.Ser(hdr.magic);
-    stream.Ser(hdr.version);
-    stream.Ser(hdr.worldMinX); stream.Ser(hdr.worldMinY); stream.Ser(hdr.worldMinZ);
-    stream.Ser(hdr.worldMaxX); stream.Ser(hdr.worldMaxY); stream.Ser(hdr.worldMaxZ);
+    stream.Ser(hdr.reserved);
+    stream.Ser(version);
+    stream.Ser(hdr.creationTime);
+    stream.Ser(hdr.modificationTime);
+    stream.Ser(hdr.sizeY);
+    stream.Ser(hdr.minX);
+    stream.Ser(hdr.minZ);
+    stream.Ser(hdr.maxX);
+    stream.Ser(hdr.maxZ);
     stream.Ser(hdr.terrainType);
+    stream.Ser(hdr.groundLevel);
+    stream.Ser(hdr.flyingBlocks);
     stream.Ser(hdr.seed);
+    stream.Ser(hdr.timeOfDay);
+    stream.Ser(hdr.timeShift);
+    stream.Ser(hdr.position[0]);
+    stream.Ser(hdr.position[1]);
+    stream.Ser(hdr.position[2]);
+    stream.Ser(hdr.xRotation);
+    stream.Ser(hdr.yRotation);
     stream.Ser(hdr.flags);
-    stream.Ser(hdr.createTime);
-    stream.Ser(hdr.modifyTime);
-    stream.Ser(hdr.spawnX); stream.Ser(hdr.spawnY); stream.Ser(hdr.spawnZ);
-    stream.Ser(hdr.worldSizeX); stream.Ser(hdr.worldSizeY); stream.Ser(hdr.worldSizeZ);
+    stream.Ser(hdr.cloudsOffset[0]);
+    stream.Ser(hdr.cloudsOffset[1]);
 }
 
 void Game::LoadGameHeader(GameHeader& hdr, Stream& stream) {
+    hdr = GameHeader();
     stream.Ser(hdr.magic);
+    stream.Ser(hdr.reserved);
     stream.Ser(hdr.version);
-    stream.Ser(hdr.worldMinX); stream.Ser(hdr.worldMinY); stream.Ser(hdr.worldMinZ);
-    stream.Ser(hdr.worldMaxX); stream.Ser(hdr.worldMaxY); stream.Ser(hdr.worldMaxZ);
+    if (hdr.magic != GameHeader::kMagic) return;
+    stream.Ser(hdr.creationTime);
+    stream.Ser(hdr.modificationTime);
+    stream.Ser(hdr.sizeY);
+    stream.Ser(hdr.minX);
+    stream.Ser(hdr.minZ);
+    stream.Ser(hdr.maxX);
+    stream.Ser(hdr.maxZ);
     stream.Ser(hdr.terrainType);
+    stream.Ser(hdr.groundLevel);
+    stream.Ser(hdr.flyingBlocks);
     stream.Ser(hdr.seed);
+    stream.Ser(hdr.timeOfDay);
+    stream.Ser(hdr.timeShift);
+    stream.Ser(hdr.position[0]);
+    stream.Ser(hdr.position[1]);
+    stream.Ser(hdr.position[2]);
+    stream.Ser(hdr.xRotation);
+    stream.Ser(hdr.yRotation);
     stream.Ser(hdr.flags);
-    stream.Ser(hdr.createTime);
-    stream.Ser(hdr.modifyTime);
-    stream.Ser(hdr.spawnX); stream.Ser(hdr.spawnY); stream.Ser(hdr.spawnZ);
-    stream.Ser(hdr.worldSizeX); stream.Ser(hdr.worldSizeY); stream.Ser(hdr.worldSizeZ);
+    stream.Ser(hdr.cloudsOffset[0]);
+    stream.Ser(hdr.cloudsOffset[1]);
 }
 
 void Game::SaveGameSettings(GameSettings& settings, Stream& stream) {
     settings.magic = GameSettings::kMagic;
+    settings.reserved = 0;
     settings.version = GameSettings::kVersion;
     stream.Ser(settings.magic);
+    stream.Ser(settings.reserved);
     stream.Ser(settings.version);
+    stream.Ser(settings.currentGame);
+    stream.Ser(settings.gameState);
     stream.Ser(settings.drawDistance);
     stream.Ser(settings.leavesQuality);
     stream.Ser(settings.clouds);
     stream.Ser(settings.animatedWater);
-    stream.Ser(settings.sensitivity);
-    stream.Ser(settings.timeOfDay);
-    stream.Ser(settings.currentGame);
-    stream.Ser(settings.gameState);
     stream.Ser(settings.screenSize);
+    stream.Ser(settings.sensitivity);
 }
 
 void Game::LoadGameSettings(GameSettings& settings, Stream& stream) {
     stream.Ser(settings.magic);
+    stream.Ser(settings.reserved);
     stream.Ser(settings.version);
+    stream.Ser(settings.currentGame);
+    stream.Ser(settings.gameState);
     stream.Ser(settings.drawDistance);
     stream.Ser(settings.leavesQuality);
     stream.Ser(settings.clouds);
     stream.Ser(settings.animatedWater);
-    stream.Ser(settings.sensitivity);
-    stream.Ser(settings.timeOfDay);
-    stream.Ser(settings.currentGame);
-    stream.Ser(settings.gameState);
     stream.Ser(settings.screenSize);
+    stream.Ser(settings.sensitivity);
 }
 
 void Game::UpdateAndSaveGameHeader() {
+    // EXPS only inside save%02d.dat StorageFile header object — never a separate file.
+    StorageFile* st = grid_.GetStorage();
+    if (!st || !st->IsOpen()) return;
     GameHeader hdr;
     hdr.magic = GameHeader::kMagic;
     hdr.version = GameHeader::kVersion;
+    hdr.creationTime = (int)std::time(nullptr);
+    hdr.modificationTime = hdr.creationTime;
+    hdr.sizeY = grid_.sizeY > 0 ? grid_.sizeY : 128;
     if (grid_.IsStreamingWorld()) {
-        hdr.worldMinX = grid_.LogicalMinX();
-        hdr.worldMinY = (int)grid_.worldMin.y;
-        hdr.worldMinZ = grid_.LogicalMinZ();
-        hdr.worldMaxX = grid_.LogicalMaxX();
-        hdr.worldMaxY = (int)grid_.worldMax.y;
-        hdr.worldMaxZ = grid_.LogicalMaxZ();
+        hdr.minX = grid_.LogicalMinX();
+        hdr.minZ = grid_.LogicalMinZ();
+        hdr.maxX = grid_.LogicalMaxX();
+        hdr.maxZ = grid_.LogicalMaxZ();
+        int sy = grid_.LogicalMaxY() - grid_.LogicalMinY();
+        if (sy > 0) hdr.sizeY = sy;
     } else {
-        hdr.worldMinX = (int)grid_.worldMin.x;
-        hdr.worldMinY = (int)grid_.worldMin.y;
-        hdr.worldMinZ = (int)grid_.worldMin.z;
-        hdr.worldMaxX = (int)grid_.worldMax.x;
-        hdr.worldMaxY = (int)grid_.worldMax.y;
-        hdr.worldMaxZ = (int)grid_.worldMax.z;
+        hdr.minX = grid_.originX;
+        hdr.minZ = grid_.originZ;
+        hdr.maxX = grid_.originX + grid_.sizeX;
+        hdr.maxZ = grid_.originZ + grid_.sizeZ;
     }
-    hdr.worldSizeX = hdr.worldMaxX - hdr.worldMinX;
-    hdr.worldSizeY = hdr.worldMaxY - hdr.worldMinY;
-    hdr.worldSizeZ = hdr.worldMaxZ - hdr.worldMinZ;
     hdr.terrainType = (int)terrainType_;
+    hdr.timeOfDay = worldTimeMs_;
+    hdr.timeShift = worldTimeMs_;
     if (player_) {
         const Vector& sp = player_->GetPosition();
-        hdr.spawnX = sp.x;
-        hdr.spawnY = sp.y;
-        hdr.spawnZ = sp.z;
+        hdr.position[0] = sp.x;
+        hdr.position[1] = sp.y;
+        hdr.position[2] = sp.z;
     }
-    // Binary stores EXPS header inside the save stream; also keep a sidecar for list UI
-    char path[512];
-    GetSaveName(path, "header_%02d.dat", activeSaveSlot_);
-    FileStream fs;
-    if (fs.Open(path, FileStream::Mode::Write))
-        SaveGameHeader(hdr, fs);
+    std::vector<uint8_t> blob;
+    MemStream ms(blob, true);
+    SaveGameHeader(hdr, ms);
+    if (!st->BeginTransaction()) return;
+    if (!st->SetHeaderObject(blob.data(), (int)blob.size())) {
+        st->CancelTransaction();
+        return;
+    }
+    st->CommitTransaction();
 }
 
 void Game::UpdateAndSaveGameSettings(GameState st) {
     GameSettings s;
-    s.magic = GameSettings::kMagic;
-    s.version = GameSettings::kVersion;
     s.drawDistance = (int)drawDistance_;
     s.leavesQuality = 2;
     s.clouds = cloudsEnabled_ ? 1 : 0;
     s.animatedWater = animatedWater_ ? 1 : 0;
     s.sensitivity = sensitivity_;
-    s.timeOfDay = timeOfDay_;
     s.currentGame = activeSaveSlot_;
     s.gameState = (st == GameState::Playing) ? 1 : 0;
     char path[512];
-    GetSaveName(path, "game.dat");  // binary name
+    GetSaveName(path, "game.dat");
     FileStream fs;
-    if (fs.Open(path, FileStream::Mode::Write))
+    if (fs.Open(path, FileStream::Mode::Write)) {
         SaveGameSettings(s, fs);
+        GAME_LOGI("Wrote game.dat → %s", path);
+    } else {
+        GAME_LOGE("FAILED write game.dat → %s", path);
+    }
 }
 
 void Game::SaveScreenshot() {
@@ -2331,7 +2400,10 @@ void Game::LoadGameSettingsFile() {
     char path[512];
     GetSaveName(path, "game.dat");
     FileStream fs;
-    if (!fs.Open(path, FileStream::Mode::Read)) return;
+    if (!fs.Open(path, FileStream::Mode::Read)) {
+        GAME_LOGI("No game.dat yet at %s", path);
+        return;
+    }
     GameSettings s;
     LoadGameSettings(s, fs);
     if (s.magic != 0 && s.magic != GameSettings::kMagic) return;
@@ -2340,8 +2412,8 @@ void Game::LoadGameSettingsFile() {
     cloudsEnabled_ = s.clouds != 0;
     animatedWater_ = s.animatedWater != 0;
     sensitivity_ = s.sensitivity;
-    timeOfDay_ = s.timeOfDay;
-    if (s.currentGame >= 0) activeSaveSlot_ = s.currentGame;
+    if (s.currentGame >= 0 && s.currentGame < 64)
+        activeSaveSlot_ = s.currentGame;
 }
 
 bool Game::SaveWorld(int slot) {

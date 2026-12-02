@@ -183,7 +183,7 @@ void TerrainGeneratorEarth::GetStartPosition(int& x, int& y, int& z) {
 int TerrainGeneratorEarth::GetPositionCost(int, int, int) { return 0; }
 
 void TerrainGeneratorFlat::Init(GridData& grid, int64_t) {
-    grid.InitDimensionsFromWorldBounds();
+    (void)grid; // resident dims owned by Play
 }
 
 void TerrainGeneratorFlat::Generate(GridData& grid, int x0, int z0, int x1, int z1) {

@@ -25,38 +25,46 @@ class Stream;
 
 // GameHeader layout recovered from SaveGameHeader sequential ByteOrderSerialize of 4-byte fields
 // Offsets 0,4,8,0xc,0x10,0x14,0x18,... — exact field names still partial
+// save%02d.dat StorageFile header object (magic EXPS). NOT a separate header_*.dat file.
 struct GameHeader {
-    // EXPS — binary SaveGameHeader / LoadGameHeader
     static constexpr int kMagic = 0x53505845;  // 'EXPS'
     static constexpr int kVersion = 0x132;
-    int magic = kMagic;
-    int version = kVersion;
-    int worldMinX = 0, worldMinY = 0, worldMinZ = 0;
-    int worldMaxX = 0, worldMaxY = 0, worldMaxZ = 0;
+    int magic = 0;
+    int reserved = 0;
+    int version = 0;
+    int creationTime = 0;
+    int modificationTime = 0;
+    int sizeY = 128;
+    int minX = 0, minZ = 0;
+    int maxX = 0, maxZ = 0;
     int terrainType = 0;
-    int seed = 0;
+    float groundLevel = 0.5f;
+    float flyingBlocks = 0.5f;
+    uint64_t seed = 0;
+    int64_t timeOfDay = 0;
+    int64_t timeShift = 0;
+    float position[3] = {0, 0, 0};
+    float xRotation = 0;
+    float yRotation = 0;
     int flags = 0;
-    int createTime = 0;
-    int modifyTime = 0;
-    float spawnX = 0, spawnY = 0, spawnZ = 0;
-    int worldSizeX = 0, worldSizeY = 0, worldSizeZ = 0;
+    float cloudsOffset[2] = {0, 0};
 };
 
+// game.dat (magic EXPG)
 struct GameSettings {
-    // EXPG — binary game.dat
     static constexpr int kMagic = 0x47505845;  // 'EXPG'
     static constexpr int kVersion = 0x133;
     int magic = kMagic;
+    int reserved = 0;
     int version = kVersion;
+    int currentGame = 100;  // 100 = none (binary)
+    int gameState = 0;
     int drawDistance = 1;
     int leavesQuality = 2;
     int clouds = 1;
     int animatedWater = 1;
-    float sensitivity = 1.f;
-    float timeOfDay = 0.5f;
-    int currentGame = -1;
-    int gameState = 0;
     int screenSize = 0;
+    float sensitivity = 1.f;
 };
 
 class Game {
