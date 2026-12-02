@@ -480,6 +480,41 @@ void Game::HandleTouchMove(int x, int y) {
 
 void Game::FireElementClicked(UIPanel* panel, const std::string& elementName) {
     if (!panel || elementName.empty()) return;
+
+    // Select Terrain prev/next — handle by name first so flipping works even if
+    // DSL pattern match fails or play overlaps hit-tests.
+    if (panel->sceneName.find("select_terrain") != std::string::npos) {
+        if (elementName == "prev" || elementName == "Prev") {
+            SelectPrev();
+            GAME_LOGI("SelectTerrain prev → index=%d/%d", gameListIndex_,
+                      (int)gameList_.size());
+            return;
+        }
+        if (elementName == "next" || elementName == "Next") {
+            SelectNext();
+            GAME_LOGI("SelectTerrain next → index=%d/%d", gameListIndex_,
+                      (int)gameList_.size());
+            return;
+        }
+        if (elementName == "play" || elementName == "Play") {
+            // Same as "Game Play" DSL
+            int slot = 0;
+            if (!gameList_.empty() && gameListIndex_ >= 0 &&
+                gameListIndex_ < (int)gameList_.size())
+                slot = gameList_[(size_t)gameListIndex_].slot;
+            forceWorldSelect_ = false;
+            Play(slot);
+            if (state_ == GameState::Playing) {
+                SetPanelVisiblePattern("select_terrain_*", false);
+                SetPanelVisiblePattern("terrain_info_*", false);
+                SetPanelVisiblePattern("menu_*", false);
+                SetPanelVisiblePattern("hud_*", true);
+                menuOpen_ = false;
+            }
+            return;
+        }
+    }
+
     for (const auto& msg : panel->clickMsgs) {
         size_t semi = msg.find(';');
         std::string pat = (semi == std::string::npos) ? msg : msg.substr(0, semi);
@@ -1239,6 +1274,13 @@ void Game::EnterGameList() {
     SetPanelVisiblePattern("terrain_info_*", false); // info opens via "file" button
     menuOpen_ = true;
     UpdateGameListUI();
+    // Layout hit-rects now so prev/next are clickable immediately
+    for (auto& p : uiPanels_) {
+        if (!p.visible || !p.loaded) continue;
+        if (p.sceneName.find("select_terrain") != std::string::npos ||
+            p.sceneName.find("terrain_info") != std::string::npos)
+            p.doc.ResolveAll((float)screenW_, (float)screenH_);
+    }
     GAME_LOGI("EnterGameList count=%d free=%d index=%d force=%d",
               gameListCount_, freeSlot_, gameListIndex_, forceWorldSelect_ ? 1 : 0);
 }
@@ -1324,15 +1366,34 @@ void Game::UpdateGameListUI() {
     }
     if (play) {
         play->visible = true;
+        play->hitTest = true;
+        // Binary: text sits under the screenshot area (bottom of play button).
+        // textAlignY=0.5 + textPosY ≈ h/2 + extra → near bottom. Use bottom align
+        // so the date is not vertically centred over the image.
+        play->textAlignX = 0.5f;
+        play->textAlignY = 1.0f; // bottom of element
+        // Small upward inset so glyphs aren't flush with the frame edge
+        float inset = play->sizeH > 0.f ? play->sizeH * 0.06f : 12.f;
+        if (play->screenRect.h > 0.f) inset = play->screenRect.h * 0.06f;
+        play->textPosX = 0.f;
+        play->textPosY = -inset;
         char tmod[64];
         TimeStrLocal(tmod, (int)sizeof(tmod), hdr.modificationTime);
         char text[128];
-        std::snprintf(text, sizeof(text), "%s (%d/%d)", tmod,
+        std::snprintf(text, sizeof(text), "%s  (%d/%d)", tmod,
                       gameListIndex_ + 1, (int)gameList_.size());
         play->text = text;
     }
-    if (prev) prev->visible = (gameListIndex_ > 0);
-    if (next) next->visible = (gameListIndex_ + 1 < (int)gameList_.size());
+    // Always keep prev/next hittable when the list has more than one entry.
+    // Hide only when there is no neighbour (3rd-party SetVisible).
+    if (prev) {
+        prev->visible = (gameListIndex_ > 0);
+        prev->hitTest = true;
+    }
+    if (next) {
+        next->visible = (gameListIndex_ + 1 < (int)gameList_.size());
+        next->hitTest = true;
+    }
 
     // terrain_info values block (creation / modification / size / position / file / size)
     if (values) {
@@ -1899,17 +1960,30 @@ void Game::UpdatePaletteUI() {
 }
 
 void Game::SelectNext() {
-    // 3rd-party SelectNext — advance selectedGame_
+    // 3rd-party SelectNext — advance selectedGame_ with wrap disabled
+    if (gameList_.empty()) return;
     if (gameListIndex_ + 1 < (int)gameList_.size()) {
         ++gameListIndex_;
         UpdateGameListUI();
+        // Re-resolve so hit-rects for prev/next match new visibility
+        for (auto& p : uiPanels_) {
+            if (!p.visible || !p.loaded) continue;
+            if (p.sceneName.find("select_terrain") != std::string::npos)
+                p.doc.ResolveAll((float)screenW_, (float)screenH_);
+        }
     }
 }
 
 void Game::SelectPrev() {
+    if (gameList_.empty()) return;
     if (gameListIndex_ > 0) {
         --gameListIndex_;
         UpdateGameListUI();
+        for (auto& p : uiPanels_) {
+            if (!p.visible || !p.loaded) continue;
+            if (p.sceneName.find("select_terrain") != std::string::npos)
+                p.doc.ResolveAll((float)screenW_, (float)screenH_);
+        }
     }
 }
 void Game::FlyModeToggle() {
@@ -2312,9 +2386,18 @@ void Game::ParseAndRunCommand(const std::string& cmd) {
     }
     if (s == "Game CopyElement") { Copy(); return; }
     if (s == "Game DeleteElement") { Delete(); return; }
-    if (s.compare(0, 18, "Game SelectElement ") == 0) {
-        // start.scene: prev → SelectElement 0, next → SelectElement 1
-        int dir = std::atoi(s.c_str() + 18);
+    // "Game SelectElement 0|1" — prefix length is 19 ("Game SelectElement ")
+    if (s.compare(0, 19, "Game SelectElement ") == 0) {
+        int dir = std::atoi(s.c_str() + 19);
+        if (dir == 0) SelectPrev();
+        else SelectNext();
+        return;
+    }
+    // Tolerate missing trailing space / alternate forms
+    if (s.compare(0, 18, "Game SelectElement") == 0) {
+        const char* p = s.c_str() + 18;
+        while (*p == ' ') ++p;
+        int dir = std::atoi(p);
         if (dir == 0) SelectPrev();
         else SelectNext();
         return;
