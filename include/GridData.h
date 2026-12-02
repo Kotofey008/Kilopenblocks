@@ -470,6 +470,8 @@ public:
     void SetLogicalWorldBounds(int minX, int minY, int minZ, int maxX, int maxY, int maxZ);
     int LogicalMinX() const { return logicalMinX_; }
     int LogicalMaxX() const { return logicalMaxX_; }
+    int LogicalMinY() const { return logicalMinY_; }
+    int LogicalMaxY() const { return logicalMaxY_; }
     int LogicalMinZ() const { return logicalMinZ_; }
     int LogicalMaxZ() const { return logicalMaxZ_; }
     bool IsStreamingWorld() const { return streamingWorld_; }

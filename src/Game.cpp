@@ -21,6 +21,35 @@
 #include <vector>
 #include <strings.h> // strcasecmp
 
+// Memory buffer stream for EXPS header pack/unpack (used by list UI + save)
+namespace {
+class MemStream : public Stream {
+public:
+    explicit MemStream(std::vector<uint8_t>& buf, bool writing)
+        : buf_(buf), writing_(writing), pos_(0) {
+        if (writing) buf_.clear();
+    }
+    bool IsOpen() const override { return true; }
+    void Serialize(void* data, int size) override {
+        if (size <= 0) return;
+        if (writing_) {
+            size_t n = buf_.size();
+            buf_.resize(n + (size_t)size);
+            std::memcpy(buf_.data() + n, data, (size_t)size);
+            pos_ = (int)buf_.size();
+        } else {
+            if (pos_ + size > (int)buf_.size()) size = (int)buf_.size() - pos_;
+            if (size > 0) std::memcpy(data, buf_.data() + pos_, (size_t)size);
+            pos_ += size;
+        }
+    }
+private:
+    std::vector<uint8_t>& buf_;
+    bool writing_;
+    int pos_;
+};
+}  // namespace
+
 // Observed static world-size table (values still approximate; symbol s_WorldSizesHi size 72)
 int Game::s_WorldSizesHi[] = { 128, 256, 384, 512, 640, 768, 896, 1024, 0 };
 // Binary table @ VA 0x109e60 (GOT @ 0x12ce04), stride 12, levels 0..3
@@ -2166,34 +2195,6 @@ void Game::RemoveSaveFiles(int slot) {
     std::remove(name);
     // Original has no header_*.dat — EXPS is inside save%02d.dat
 }
-
-namespace {
-class MemStream : public Stream {
-public:
-    explicit MemStream(std::vector<uint8_t>& buf, bool writing)
-        : buf_(buf), writing_(writing), pos_(0) {
-        if (writing) buf_.clear();
-    }
-    bool IsOpen() const override { return true; }
-    void Serialize(void* data, int size) override {
-        if (size <= 0) return;
-        if (writing_) {
-            size_t n = buf_.size();
-            buf_.resize(n + (size_t)size);
-            std::memcpy(buf_.data() + n, data, (size_t)size);
-            pos_ = (int)buf_.size();
-        } else {
-            if (pos_ + size > (int)buf_.size()) size = (int)buf_.size() - pos_;
-            if (size > 0) std::memcpy(data, buf_.data() + pos_, (size_t)size);
-            pos_ += size;
-        }
-    }
-private:
-    std::vector<uint8_t>& buf_;
-    bool writing_;
-    int pos_;
-};
-}  // namespace
 
 void Game::SaveGameHeader(GameHeader& hdr, Stream& stream) {
     int version = GameHeader::kVersion;
