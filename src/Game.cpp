@@ -748,9 +748,9 @@ void Game::Play(int slot) {
     grid_.SyncHierarchyFromStates();
 
     if (grid_.OpenStorage(savePath, true)) {
-        // Persist window columns + EXPS header into save%02d.dat
-        grid_.SaveWorld(savePath);
+        // EXPS header first, then column objects (3rd-party order)
         UpdateAndSaveGameHeader();
+        grid_.SaveWorld(savePath);
         GAME_LOGI("SaveWorld OK → %s", savePath);
     } else {
         GAME_LOGE("OpenStorage FAILED → %s (world stays in RAM only)", savePath);
@@ -1104,26 +1104,36 @@ int Game::ScanSaveSlots() {
 }
 
 void Game::LeaveGameList() {
-    // Binary LeaveGameList — if forced select, refuse leave (no void world)
+    // Binary LeaveGameList — if forced modal select, refuse (must Play a world)
     if (forceWorldSelect_ && state_ != GameState::Playing)
         return;
-    (void)0;
+    SetPanelVisiblePattern("select_terrain_*", false);
+    SetPanelVisiblePattern("terrain_info_*", false);
+    SetPanelVisiblePattern("delete_terrain_*", false);
+    if (state_ != GameState::Playing) {
+        SetPanelVisiblePattern("menu_*", true);
+        SetPanelVisiblePattern("hud_*", false);
+        menuOpen_ = true;
+    }
 }
 
 void Game::EnterGameList() {
-    // Game::EnterGameList @ 0x7a110 — Dir::FindFile scan + show select_terrain
+    // Game::EnterGameList @ 0x7a110 — scan + show select_terrain (matches start.scene DSL)
     ScanSaveSlots();
-    // Modal list UI: hide main menu / HUD, show select + info
     SetPanelVisiblePattern("hud_*", false);
     SetPanelVisiblePattern("menu_*", false);
     SetPanelVisiblePattern("new_terrain_*", false);
     SetPanelVisiblePattern("full_version_*", false);
     SetPanelVisiblePattern("options_*", false);
+    SetPanelVisiblePattern("controls_options_*", false);
+    SetPanelVisiblePattern("graphics_options_*", false);
+    SetPanelVisiblePattern("game_options_*", false);
     SetPanelVisiblePattern("select_terrain_*", true);
     SetPanelVisiblePattern("terrain_info_*", true);
     menuOpen_ = true;
     UpdateGameListUI();
-    GAME_LOGI("EnterGameList count=%d force=%d", gameListCount_, forceWorldSelect_ ? 1 : 0);
+    GAME_LOGI("EnterGameList count=%d force=%d index=%d", gameListCount_,
+              forceWorldSelect_ ? 1 : 0, gameListIndex_);
 }
 
 static void TimeStrLocal(char* out, int outSz, int unixTime) {

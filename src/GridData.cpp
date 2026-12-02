@@ -2861,28 +2861,14 @@ void GridData::CloseStorage() {
 }
 
 bool GridData::SaveWorld(const char* path) {
-    // Flush resident columns into EXP1. Logical bounds describe the full world on disk.
+    // Flush resident columns into EXP1 only.
+    // Header object must remain EXPS GameHeader (set by Game::UpdateAndSaveGameHeader).
+    // Never overwrite it with raw int bounds — that broke list UI and load.
     if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) return false;
     if (!storage_ || !storage_->IsOpen()) {
         if (!OpenStorage(path, true)) return false;
     }
 
-    // Header: logical world min + extent (or resident if logical unset)
-    const int lminX = streamingWorld_ ? logicalMinX_ : originX;
-    const int lminY = streamingWorld_ ? logicalMinY_ : originY;
-    const int lminZ = streamingWorld_ ? logicalMinZ_ : originZ;
-    const int lsx = streamingWorld_ ? (logicalMaxX_ - logicalMinX_) : sizeX;
-    const int lsy = streamingWorld_ ? (logicalMaxY_ - logicalMinY_) : sizeY;
-    const int lsz = streamingWorld_ ? (logicalMaxZ_ - logicalMinZ_) : sizeZ;
-    int hdr[8] = {lminX, lminY, lminZ, lsx, lsy, lsz, originX, originZ};
-    if (!storage_->BeginTransaction()) return false;
-    if (!storage_->SetHeaderObject(hdr, (int)sizeof(hdr))) {
-        storage_->CancelTransaction();
-        return false;
-    }
-    if (!storage_->CommitTransaction()) return false;
-
-    // Save currently resident columns only (rest already on disk from streaming gen)
     const int rxCount = (sizeX + 15) / 16;
     const int rzCount = (sizeZ + 15) / 16;
     for (int rz = 0; rz < rzCount; ++rz) {
@@ -2930,37 +2916,72 @@ bool GridData::LoadWorld(const char* path) {
         return true;
     }
 
-    int hdr[8] = {0};
-    int hdrSize = (int)sizeof(hdr);
+    // Header object is EXPS GameHeader blob (magic 0x53505845).
+    // Layout matches Game::SaveGameHeader / 3rd-party GameHeader.
+    uint8_t raw[256];
+    int hdrSize = (int)sizeof(raw);
     if (!storage_->BeginTransaction()) return false;
-    bool got = storage_->GetHeaderObject(hdr, hdrSize) && hdrSize >= 24;
+    bool got = storage_->GetHeaderObject(raw, hdrSize) && hdrSize >= 28;
     storage_->CancelTransaction();
     if (!got) return false;
 
-    logicalMinX_ = hdr[0];
-    logicalMinY_ = hdr[1];
-    logicalMinZ_ = hdr[2];
-    logicalMaxX_ = hdr[0] + hdr[3];
-    logicalMaxY_ = hdr[1] + hdr[4];
-    logicalMaxZ_ = hdr[2] + hdr[5];
+    uint32_t magic = 0;
+    std::memcpy(&magic, raw, 4);
+    int sizeY = 128, minX = 0, minZ = 0, maxX = 128, maxZ = 128;
+    float posX = 0.f, posY = 64.f, posZ = 0.f;
+    if (magic == 0x53505845u && hdrSize >= 0x50) {
+        // EXPS: +0x14 sizeY, +0x18 minX, +0x1c minZ, +0x20 maxX, +0x24 maxZ
+        // +0x4c position[3]
+        std::memcpy(&sizeY, raw + 0x14, 4);
+        std::memcpy(&minX, raw + 0x18, 4);
+        std::memcpy(&minZ, raw + 0x1c, 4);
+        std::memcpy(&maxX, raw + 0x20, 4);
+        std::memcpy(&maxZ, raw + 0x24, 4);
+        if (hdrSize >= 0x58) {
+            std::memcpy(&posX, raw + 0x4c, 4);
+            std::memcpy(&posY, raw + 0x50, 4);
+            std::memcpy(&posZ, raw + 0x54, 4);
+        }
+    } else if (hdrSize >= 24) {
+        // Legacy host int[6/8] bounds (older RE builds)
+        int* hdr = (int*)raw;
+        minX = hdr[0]; sizeY = hdr[4] > 0 ? hdr[4] : 128;
+        minZ = hdr[2];
+        maxX = hdr[0] + hdr[3];
+        maxZ = hdr[2] + hdr[5];
+        posX = (float)((minX + maxX) / 2);
+        posZ = (float)((minZ + maxZ) / 2);
+        posY = (float)sizeY * 0.5f;
+    } else {
+        return false;
+    }
+    if (sizeY < 16) sizeY = 128;
+    if (maxX <= minX) maxX = minX + 128;
+    if (maxZ <= minZ) maxZ = minZ + 128;
+
+    logicalMinX_ = minX;
+    logicalMinY_ = 0; // binary world Y is [0, sizeY)
+    logicalMinZ_ = minZ;
+    logicalMaxX_ = maxX;
+    logicalMaxY_ = sizeY;
+    logicalMaxZ_ = maxZ;
     streamingWorld_ = true;
     worldMin = Vector((float)logicalMinX_, (float)logicalMinY_, (float)logicalMinZ_);
     worldMax = Vector((float)logicalMaxX_, (float)logicalMaxY_, (float)logicalMaxZ_);
 
-    // Resident window size: prefer current size if set, else logical (small worlds) or 128
-    int rsx = sizeX > 0 ? sizeX : (hdr[3] <= 192 ? hdr[3] : 128);
-    int rsy = sizeY > 0 ? sizeY : hdr[4];
-    int rsz = sizeZ > 0 ? sizeZ : (hdr[5] <= 192 ? hdr[5] : 128);
-    if (rsy < 16) rsy = hdr[4] > 0 ? hdr[4] : 128;
+    int rsx = sizeX > 0 ? sizeX : 128;
+    int rsy = sizeY;
+    int rsz = sizeZ > 0 ? sizeZ : 128;
+    if (rsx > 192) rsx = 128;
+    if (rsz > 192) rsz = 128;
+    if (rsx < 16) rsx = 128;
+    if (rsz < 16) rsz = 128;
 
-    int centerX = hdrSize >= 32 ? hdr[6] + rsx / 2 : (logicalMinX_ + logicalMaxX_) / 2;
-    int centerZ = hdrSize >= 32 ? hdr[7] + rsz / 2 : (logicalMinZ_ + logicalMaxZ_) / 2;
-    int ox = centerX - rsx / 2;
-    int oz = centerZ - rsz / 2;
-    // Align to 16
-    ox &= ~15;
-    oz &= ~15;
-    AllocateResident(rsx, rsy, rsz, ox, logicalMinY_, oz);
+    int centerX = (int)std::floor(posX);
+    int centerZ = (int)std::floor(posZ);
+    int ox = (centerX - rsx / 2) & ~15;
+    int oz = (centerZ - rsz / 2) & ~15;
+    AllocateResident(rsx, rsy, rsz, ox, 0, oz);
 
     const int rxCount = (sizeX + 15) / 16;
     const int rzCount = (sizeZ + 15) / 16;
