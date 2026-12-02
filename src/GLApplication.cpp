@@ -472,6 +472,8 @@ void GLApplication::RenderWorld() {
     }
 
     glEnable(GL_TEXTURE_2D);
+    glDisable(GL_BLEND);
+    blocksAtlas_.EnsureUploaded();
     blocksAtlas_.Bind();
     glTexEnvf(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
     glColor4f(1.f, 1.f, 1.f, 1.f);
@@ -813,6 +815,20 @@ void GLApplication::Frame() {
     }
     // After Create/Play the resident window may change — rebuild lightmap once
     if (game_.GetState() == Game::GameState::Playing) {
+        // Ensure block atlas is on GPU every frame we might have lost context / first enter
+        if (blocksAtlas_.Width() == 0) {
+            const SceneGridModelConfig& gm = game_.GetGridModelConfig();
+            const char* blocksTex = gm.present && !gm.blocksTextureFileName.empty()
+                ? gm.blocksTextureFileName.c_str() : "textures/blocks.png";
+            if (blocksAtlas_.LoadPNGAsset(blocksTex))
+                LOGI("blocks atlas reloaded %ux%u", blocksAtlas_.Width(), blocksAtlas_.Height());
+            else
+                LOGE("blocks atlas reload FAILED %s", blocksTex);
+        }
+        blocksAtlas_.EnsureUploaded();
+        waterTex_.EnsureUploaded();
+        lavaTex_.EnsureUploaded();
+
         GridData& g = game_.GetGrid();
         if (g.sizeX > 0 && (lightMap_.Empty() || lightMap_.SizeX() != g.sizeX ||
                             lightMap_.SizeY() != g.sizeY || lightMap_.SizeZ() != g.sizeZ ||

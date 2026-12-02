@@ -211,8 +211,12 @@ public:
     bool HudLoaded() const { return hudLoaded_; }
     bool MenuLoaded() const { return menuLoaded_; }
     bool IsMenuOpen() const { return menuOpen_; }
+    // True when player must pick a save (cannot dismiss to empty world).
+    bool IsForcedWorldSelect() const { return forceWorldSelect_; }
     void OpenMenu();
     void CloseMenu();
+    // Scan files dir for save%02d.dat; updates gameListSlots_/Count.
+    int ScanSaveSlots();
     // Called from input path after InputMgr::TouchPressEvent
     void HandleTouchPress(int x, int y);
     void HandleTouchMove(int x, int y);
@@ -305,6 +309,8 @@ private:
     bool hudLoaded_ = false;
     bool menuLoaded_ = false;
     bool menuOpen_ = false;
+    // When true: select_terrain is modal — CloseMenu/LeaveGameList cannot enter void world.
+    bool forceWorldSelect_ = false;
     std::vector<UIPanel> uiPanels_;
     // Touch press→release click path (binary CheckElementState 0x8000 on release)
     UIPanel* pressedPanel_ = nullptr;

@@ -146,6 +146,25 @@ void Game::InitUI() {
     fonts_.FindOrLoad("Sans", 28);
     menuOpen_ = true;
     state_ = GameState::Menu;
+
+    // Binary startup: if saves exist but no valid "current" world → modal select_terrain
+    // (cannot dismiss to empty intermediate world). currentGame==100 means "none".
+    int nSaves = ScanSaveSlots();
+    bool currentValid = false;
+    if (activeSaveSlot_ >= 0 && activeSaveSlot_ < 64 && activeSaveSlot_ != 100) {
+        char path[512];
+        GetSaveName(path, "save%02d.dat", activeSaveSlot_);
+        FILE* f = std::fopen(path, "rb");
+        if (f) { std::fclose(f); currentValid = true; }
+    }
+    if (nSaves > 0 && !currentValid) {
+        forceWorldSelect_ = true;
+        EnterGameList();
+        GAME_LOGI("InitUI: forced select_terrain (%d saves, no valid current)", nSaves);
+    } else {
+        forceWorldSelect_ = false;
+        GAME_LOGI("InitUI: main menu (saves=%d currentValid=%d)", nSaves, currentValid ? 1 : 0);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -370,14 +389,27 @@ void Game::OpenMenu() {
     SetPanelVisiblePattern("new_terrain_*", false);
     SetPanelVisiblePattern("full_version_*", false);
     SetPanelVisiblePattern("select_terrain_*", false);
+    SetPanelVisiblePattern("terrain_info_*", false);
     SetPanelVisiblePattern("options_*", false);
     SetPanelVisiblePattern("controls_options_*", false);
     SetPanelVisiblePattern("graphics_options_*", false);
     SetPanelVisiblePattern("game_options_*", false);
+    menuOpen_ = true;
 }
 
 void Game::CloseMenu() {
-    // start.scene frame* on menu_ui: hud_* 1; hide all menu panels
+    // Cannot enter an empty intermediate world — only close into HUD when Playing.
+    if (state_ != GameState::Playing) {
+        if (forceWorldSelect_ || ScanSaveSlots() > 0) {
+            // Binary: stuck on select_terrain until a world is chosen
+            forceWorldSelect_ = true;
+            EnterGameList();
+            return;
+        }
+        // No saves: stay on main menu (New Terrain / Options), not void world
+        OpenMenu();
+        return;
+    }
     SetPanelVisiblePattern("hud_*", true);
     SetPanelVisiblePattern("menu_*", false);
     SetPanelVisiblePattern("new_terrain_*", false);
@@ -391,6 +423,7 @@ void Game::CloseMenu() {
     SetPanelVisiblePattern("delete_terrain_*", false);
     SetPanelVisiblePattern("message_frame_*", false);
     SetPanelVisiblePattern("terrain_options_*", false);
+    menuOpen_ = false;
 }
 
 
@@ -631,6 +664,7 @@ void Game::Play(int slot) {
     // Original @ 0x6c720 — load/create world, spawn player
     state_ = GameState::Loading;
     activeSaveSlot_ = slot;
+    forceWorldSelect_ = false; // selecting a world ends the modal list
 
     // Draw-distance → resident window size (binary kGridDataSizes)
     int level = (int)drawDistancePending_;
@@ -1046,16 +1080,8 @@ void Game::Create() {
 
 void Game::CreateElement() { Create(); }
 
-void Game::LeaveGameList() {
-    // Game::LeaveGameList @ 0x7a040 — clear list cursor side-effects; keep vector for re-enter
-    (void)0;
-}
-
-void Game::EnterGameList() {
-    // Game::EnterGameList @ 0x7a110 — Dir::FindFile scan of save slots, then UpdateGameListUI
-    LeaveGameList();
+int Game::ScanSaveSlots() {
     gameListSlots_.clear();
-    // Binary walks save directory; probe save%02d.dat (EXP1) then legacy ELW1
     for (int slot = 0; slot < 64; ++slot) {
         char path[512];
         GetSaveName(path, "save%02d.dat", slot);
@@ -1074,7 +1100,30 @@ void Game::EnterGameList() {
     if (gameListCount_ > 0 && gameListIndex_ >= gameListCount_)
         gameListIndex_ = gameListCount_ - 1;
     if (gameListCount_ == 0) gameListIndex_ = 0;
+    return gameListCount_;
+}
+
+void Game::LeaveGameList() {
+    // Binary LeaveGameList — if forced select, refuse leave (no void world)
+    if (forceWorldSelect_ && state_ != GameState::Playing)
+        return;
+    (void)0;
+}
+
+void Game::EnterGameList() {
+    // Game::EnterGameList @ 0x7a110 — Dir::FindFile scan + show select_terrain
+    ScanSaveSlots();
+    // Modal list UI: hide main menu / HUD, show select + info
+    SetPanelVisiblePattern("hud_*", false);
+    SetPanelVisiblePattern("menu_*", false);
+    SetPanelVisiblePattern("new_terrain_*", false);
+    SetPanelVisiblePattern("full_version_*", false);
+    SetPanelVisiblePattern("options_*", false);
+    SetPanelVisiblePattern("select_terrain_*", true);
+    SetPanelVisiblePattern("terrain_info_*", true);
+    menuOpen_ = true;
     UpdateGameListUI();
+    GAME_LOGI("EnterGameList count=%d force=%d", gameListCount_, forceWorldSelect_ ? 1 : 0);
 }
 
 static void TimeStrLocal(char* out, int outSz, int unixTime) {
@@ -2337,14 +2386,16 @@ void Game::UpdateAndSaveGameSettings(GameState st) {
     s.clouds = cloudsEnabled_ ? 1 : 0;
     s.animatedWater = animatedWater_ ? 1 : 0;
     s.sensitivity = sensitivity_;
-    s.currentGame = activeSaveSlot_;
+    // Binary: 100 = no current game; only write real slot while Playing
+    s.currentGame = (st == GameState::Playing && activeSaveSlot_ >= 0 && activeSaveSlot_ < 64)
+                        ? activeSaveSlot_ : 100;
     s.gameState = (st == GameState::Playing) ? 1 : 0;
     char path[512];
     GetSaveName(path, "game.dat");
     FileStream fs;
     if (fs.Open(path, FileStream::Mode::Write)) {
         SaveGameSettings(s, fs);
-        GAME_LOGI("Wrote game.dat → %s", path);
+        GAME_LOGI("Wrote game.dat → %s current=%d", path, s.currentGame);
     } else {
         GAME_LOGE("FAILED write game.dat → %s", path);
     }
@@ -2413,8 +2464,11 @@ void Game::LoadGameSettingsFile() {
     cloudsEnabled_ = s.clouds != 0;
     animatedWater_ = s.animatedWater != 0;
     sensitivity_ = s.sensitivity;
+    // Binary: currentGame == 100 means "no current world"
     if (s.currentGame >= 0 && s.currentGame < 64)
         activeSaveSlot_ = s.currentGame;
+    else
+        activeSaveSlot_ = 100; // none
 }
 
 bool Game::SaveWorld(int slot) {
