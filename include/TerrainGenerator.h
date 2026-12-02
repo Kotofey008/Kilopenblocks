@@ -74,7 +74,7 @@ public:
     void Generate(GridRegion& grid, int chunkX, int chunkZ, int worldX, int worldZ) override;
     bool GetStartPosition(int& x, int& y, int& z) override;
     int GetGroundLevel(int x, int z) override;
-    bool AddLiquidSource(GridRegion& grid, int x, int y, int z, int liquidType);
+    bool AddLiquidSource(GridRegion& grid, int x, int y, int z, GridData::LiquidType type);
     void Slice(float* out, int x, int layer, int z);
     void Init(GridData& grid, int64_t seed);
     void Generate(GridData& grid, int x0, int z0, int x1, int z1);

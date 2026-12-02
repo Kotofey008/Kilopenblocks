@@ -961,7 +961,7 @@ bool TerrainGeneratorEarth::AddLiquidSource(GridRegion& grid, int x, int y, int 
   if (open != 1 || solid != 3) return false;
   *cell = kAir;
   const int index = (z + cacheZ_) * grid.zStride + y * grid.sizeX + x + cacheX_;
-  grid.states[index] = type == GridData::LIQUID_WATER ? 0xe000 : 0xc3c0;
+  grid.states[index] = type == GridData::LiquidWater ? 0xe000 : 0xc3c0;
   return true;
 }
 
