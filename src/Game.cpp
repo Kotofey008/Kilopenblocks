@@ -768,14 +768,17 @@ void Game::Play(int slot) {
               slot, worldXZ, worldY, resX, worldY, resZ, ox, oz, savePath);
 
     int64_t seed = (int64_t)slot * 0x1234ABCDLL + (int64_t)tidx * 0x9E3779B1LL;
+    genTest_.Init(grid_, seed, testGroundLevel_, testFlyingBlocks_);
+    genFlat_.Init(grid_, seed, flatGroundLevel_);
     genEarth_.Init(grid_, seed);
-    genFlat_.Init(grid_, seed);
+    genShore_.Init(grid_, seed);
     grid_.SetBatchFlag(1);
     if (terrainType_ == TerrainType::Flat) {
         genFlat_.Generate(grid_, ox, oz, ox + resX, oz + resZ);
     } else if (terrainType_ == TerrainType::Test) {
-        // Simple flat-ish test fill
-        genFlat_.Generate(grid_, ox, oz, ox + resX, oz + resZ);
+        genTest_.Generate(grid_, ox, oz, ox + resX, oz + resZ);
+    } else if (terrainType_ == TerrainType::Shore) {
+        genShore_.Generate(grid_, ox, oz, ox + resX, oz + resZ);
     } else {
         genEarth_.Generate(grid_, ox, oz, ox + resX, oz + resZ);
     }
@@ -879,11 +882,19 @@ void Game::Update() {
 }
 
 void Game::SpawnPlayer() {
-    int x, y, z;
-    if (terrainType_ == TerrainType::Earth)
-        genEarth_.GetStartPosition(x, y, z);
-    else
-        genFlat_.GetStartPosition(x, y, z);
+    int x = 0, y = 64, z = 0;
+    bool got = false;
+    if (terrainType_ == TerrainType::Earth) got = genEarth_.GetStartPosition(x, y, z);
+    else if (terrainType_ == TerrainType::Shore) got = genShore_.GetStartPosition(x, y, z);
+    else if (terrainType_ == TerrainType::Test) got = genTest_.GetStartPosition(x, y, z);
+    else got = genFlat_.GetStartPosition(x, y, z);
+    if (!got) {
+        x = 0; z = 0;
+        y = grid_.originY + grid_.sizeY / 2;
+    }
+    // Local start Y is relative to region Y0; convert to world
+    if (y < grid_.originY || y >= grid_.originY + grid_.sizeY)
+        y = grid_.originY + y; // generators use 0..sizeY-1 local
 
     // Scan upward for feet in air above solid — never spawn inside terrain
     auto isSolid = [&](int bx, int by, int bz) -> bool {
@@ -943,6 +954,8 @@ void Game::SelectTerrainType(TerrainType t) {
     switch (t) {
         case TerrainType::Flat: key = "/TerrainTypeFlat/Flat"; break;
         case TerrainType::Test: key = "/TerrainTypeTest/Test"; break;
+        case TerrainType::Shore: key = "/TerrainTypeShore/Shore"; break;
+        case TerrainType::Earth: key = "/TerrainTypeEarth/Earth"; break;
         default: break;
     }
     std::string typeName = Localization::Instance().Localize(key);
@@ -1566,8 +1579,20 @@ void Game::UpdateParameter(const char* name) {
         return;
     }
     if (::strcasecmp(name, "UpdateTerrainType") == 0) {
+        // Cycle Test → Flat → Earth → Shore → Test (3rd-party includes Shore)
         int t = (int)terrainType_;
-        // Binary branches at 0x67249: terrain type at +0x234
+        if (t == (int)TerrainType::Test)
+            SelectTerrainType(TerrainType::Flat);
+        else if (t == (int)TerrainType::Flat)
+            SelectTerrainType(TerrainType::Earth);
+        else if (t == (int)TerrainType::Earth)
+            SelectTerrainType(TerrainType::Shore);
+        else
+            SelectTerrainType(TerrainType::Test);
+        return;
+    }
+    if (false && ::strcasecmp(name, "UpdateTerrainType_DISABLED") == 0) {
+        int t = (int)terrainType_;
         if (t == 1)
             SelectTerrainType(TerrainType::Test);
         else if (t == 2)
@@ -2657,6 +2682,10 @@ void Game::GenerateColumnRange(GridData& g, int x0, int z0, int x1, int z1, int 
         genEarth_.Generate(g, x0, z0, x1, z1);
     else if (terrainType_ == TerrainType::Flat)
         genFlat_.Generate(g, x0, z0, x1, z1);
+    else if (terrainType_ == TerrainType::Test)
+        genTest_.Generate(g, x0, z0, x1, z1);
+    else if (terrainType_ == TerrainType::Shore)
+        genShore_.Generate(g, x0, z0, x1, z1);
 }
 
 void Game::LoadGameSettingsFile() {

@@ -79,7 +79,8 @@ struct GameSettings {
 
 class Game {
 public:
-    enum class TerrainType { Earth = 0, Flat = 1, Test = 2, Count };
+    // Binary / 3rd-party: Test=0 Flat=1 Earth=2 Shore=3
+    enum class TerrainType { Test = 0, Flat = 1, Earth = 2, Shore = 3, Count };
     enum class DrawDistance { Tiny = 0, Short = 1, Normal = 2, Far = 3, Count }; // binary 0..3 labels Tiny/Short/Normal/Far
     // LeavesQuality values: Off=0 Fast=1 Fancy=2 (use GridData::LeavesQuality)
     enum class GameState { Menu = 0, Playing = 1, Loading = 2, Paused = 3 };
@@ -268,10 +269,15 @@ public:
 private:
     GridData grid_;
     Scene scene_;
-    TerrainGeneratorEarth genEarth_;
+    TerrainGeneratorTest genTest_;
     TerrainGeneratorFlat genFlat_;
+    TerrainGeneratorEarth genEarth_;
+    TerrainGeneratorShore genShore_;
     GameState state_ = GameState::Menu;
     TerrainType terrainType_ = TerrainType::Earth;
+    float flatGroundLevel_ = 0.5f;
+    float testGroundLevel_ = 0.5f;
+    float testFlyingBlocks_ = 0.5f;
     int terrainSizeIndex_ = 3; // binary +0x238 — index into world-size table
     // Applied settings (binary +0x84 / +0x88 / +0x8c / +0x8d)
     DrawDistance drawDistance_ = DrawDistance::Normal;

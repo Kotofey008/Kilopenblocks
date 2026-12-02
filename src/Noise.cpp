@@ -1,4 +1,14 @@
 #include "Noise.h"
+void Random::SetSeed(long long value) {
+    const unsigned int lo = (unsigned int)(unsigned long long)value;
+    const unsigned int hi = (unsigned int)((unsigned long long)value >> 32);
+    const unsigned int mix[6] = {lo, hi, 1u, lo, hi, 1u};
+    unsigned int s = 1;
+    for (int i = 0; i < 6; ++i) s = RandomStep(s + mix[i]);
+    seed = (int)s;
+    state = 1;
+}
+
 #include <cstring>
 #include <algorithm>
 
@@ -28,19 +38,24 @@ Noise::Noise() {
     std::memcpy(s_DataPattern, kDefaultPerm, 256);
 }
 
-void Noise::Init(Random& rng, int octaves, float frequency, float amplitude, float persistence) {
-    octaves_ = std::max(1, octaves);
-    frequency_ = frequency;
-    amplitude_ = amplitude;
+void Noise::Init(Random& random, int octaves, float persistence, float lacunarity, float scale) {
+    octaves_ = octaves < 1 ? 1 : octaves;
     persistence_ = persistence;
-    // Shuffle permutation with Random (matching Init taking Random&)
-    for (int i = 0; i < 256; ++i) perm_[i] = (uint8_t)i;
-    for (int i = 255; i > 0; --i) {
-        int j = rng.NextInt(i + 1);
-        std::swap(perm_[i], perm_[j]);
+    lacunarity_ = lacunarity;
+    scale_ = scale;
+    std::memcpy(perm_, kDefaultPerm, 256);
+    for (int i = 0; i < 512; ++i) {
+        const unsigned int a = (random.Next() >> 16) & 0xff;
+        const unsigned int b = (random.Next() >> 16) & 0xff;
+        if (a != b) {
+            unsigned char tmp = perm_[a];
+            perm_[a] = perm_[b];
+            perm_[b] = tmp;
+        }
     }
     std::memcpy(perm_ + 256, perm_, 256);
-    std::memcpy(s_DataPattern, perm_, 256);
+    for (int i = 0; i < 3; ++i)
+        offset_[i] = ((float)random.Next15() / 32767.0f - 0.5f) * 100.0f;
 }
 
 float Noise::Grad(int hash, float x, float y, float z) const {
@@ -67,17 +82,27 @@ float Noise::Noise3(float x, float y, float z) const {
 }
 
 float Noise::GetValue(float x, float y, float z) const {
-    float sum = 0, amp = amplitude_, freq = frequency_;
+    float sum = 0.f, frequency = 1.f, amplitude = 1.f;
     for (int i = 0; i < octaves_; ++i) {
-        sum += Noise3(x * freq, y * freq, z * freq) * amp;
-        freq *= 2.f;
-        amp *= persistence_;
+        sum += Noise3((x * scale_ + offset_[0]) * frequency,
+                      (y * scale_ + offset_[1]) * frequency,
+                      (z * scale_ + offset_[2]) * frequency) * amplitude;
+        frequency *= lacunarity_;
+        amplitude *= persistence_;
     }
     return sum;
 }
 
 float Noise::GetValue(float x, float y) const {
-    return GetValue(x, y, 0.f);
+    float sum = 0.f, frequency = 1.f, amplitude = 1.f;
+    for (int i = 0; i < octaves_; ++i) {
+        // 2D via Noise3 with z=0
+        sum += Noise3((x * scale_ + offset_[0]) * frequency,
+                      (y * scale_ + offset_[1]) * frequency, 0.f) * amplitude;
+        frequency *= lacunarity_;
+        amplitude *= persistence_;
+    }
+    return sum;
 }
 
 float Noise::GetValue(int x, int y) const {
