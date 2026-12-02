@@ -2,6 +2,15 @@
 #include "Stream.h"
 #include "Loc.h"
 #include "GameUIMetrics.h"
+#include "Assets.h"
+#if defined(__ANDROID__)
+#include <android/log.h>
+#define GAME_LOGI(...) ((void)__android_log_print(ANDROID_LOG_INFO, "ExplorationLite", __VA_ARGS__))
+#define GAME_LOGE(...) ((void)__android_log_print(ANDROID_LOG_ERROR, "ExplorationLite", __VA_ARGS__))
+#else
+#define GAME_LOGI(...) ((void)0)
+#define GAME_LOGE(...) ((void)0)
+#endif
 #include <cmath>
 #include <chrono>
 #include <iostream>
@@ -646,7 +655,10 @@ void Game::Play(int slot) {
     }
     grid_.SetLogicalWorldBounds(-half, ymin, -half, half, ymax, half);
 
+    GAME_LOGI("Play new world slot=%d sizeXZ=%d sizeY=%d res=%dx%dx%d path=%s",
+              slot, worldXZ, worldY, resX, worldY, resZ, savePath);
     if (!grid_.OpenStorage(savePath, true)) {
+        GAME_LOGE("OpenStorage FAILED path=%s — in-memory window only", savePath);
         // No storage: only the resident window around spawn (never full 1k+ in RAM).
         int ox = (-resX / 2) & ~15;
         int oz = (-resZ / 2) & ~15;
@@ -976,9 +988,28 @@ void Game::UpdateTestGroundLevel() {
 
 // Game::Create @ 0x6a850 — DSL "Game CreateElement"
 void Game::Create() {
-    activeSaveSlot_ = 0; // this+0x1f0 = 0
+    // Pick first free slot (0..63) so Select Terrain can list multiple worlds
+    int freeSlot = 0;
+    for (; freeSlot < 64; ++freeSlot) {
+        char path[512];
+        GetSaveName(path, "save%02d.dat", freeSlot);
+        FILE* f = std::fopen(path, "rb");
+        if (!f) break;
+        std::fclose(f);
+    }
+    if (freeSlot >= 64) freeSlot = 0;
+    activeSaveSlot_ = freeSlot;
     RemoveSaveFiles(activeSaveSlot_);
+    GAME_LOGI("Create slot=%d terrainSizeIndex=%d files=%s",
+              activeSaveSlot_, terrainSizeIndex_, Assets::FilesPath());
     Play(activeSaveSlot_);
+    // Persist game.dat + header + EXP1 so Select Terrain lists the slot
+    UpdateAndSaveGameHeader();
+    UpdateAndSaveGameSettings(state_);
+    if (!SaveWorld(activeSaveSlot_))
+        GAME_LOGE("SaveWorld FAILED slot=%d", activeSaveSlot_);
+    else
+        GAME_LOGI("SaveWorld OK slot=%d", activeSaveSlot_);
 }
 
 void Game::CreateElement() { Create(); }
@@ -1079,14 +1110,19 @@ void Game::UpdateGameListUI() {
     bool hasHdr = false;
     {
         char path[512];
-        GetSaveName(path, "header_%d.dat", slot);
+        GetSaveName(path, "header_%02d.dat", slot);
         FileStream fs;
         if (fs.Open(path, FileStream::Mode::Read)) {
             LoadGameHeader(hdr, fs);
             hasHdr = true;
         } else {
-            // world file alone still counts as a save entry
-            hasHdr = false;
+            GetSaveName(path, "header_%d.dat", slot);
+            if (fs.Open(path, FileStream::Mode::Read)) {
+                LoadGameHeader(hdr, fs);
+                hasHdr = true;
+            } else {
+                hasHdr = false;
+            }
         }
     }
 
@@ -2106,18 +2142,26 @@ void Game::DispatchMessageList(const std::vector<std::string>& msgs) {
 #include <ctime>
 
 void Game::GetSaveName(char* out, const char* fmt, ...) {
-    // Observed @ 0x65590 — builds path starting with "/Hom..." (likely app files dir)
-    // Uses varargs format. Simplified portable version:
+    // Binary @ 0x65590 — files dir + formatted name (Home/… → internalDataPath)
     if (!out) return;
+    char name[256];
     va_list ap;
     va_start(ap, fmt);
-    std::vsnprintf(out, 512, fmt ? fmt : "save_%d.dat", ap);
+    std::vsnprintf(name, sizeof(name), fmt ? fmt : "save%02d.dat", ap);
     va_end(ap);
+    std::string full = Assets::ResolveWritePath(name);
+    std::snprintf(out, 512, "%s", full.c_str());
 }
 
 void Game::RemoveSaveFiles(int slot) {
     char name[512];
-    GetSaveName(name, "save_%d.dat", slot);
+    GetSaveName(name, "save%02d.dat", slot);
+    std::remove(name);
+    GetSaveName(name, "save%02d.dat-journal", slot);
+    std::remove(name);
+    GetSaveName(name, "header_%02d.dat", slot);
+    std::remove(name);
+    GetSaveName(name, "header_%d.dat", slot);
     std::remove(name);
 }
 

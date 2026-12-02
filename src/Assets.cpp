@@ -24,14 +24,40 @@ static inline int __android_log_print(int, const char*, const char* fmt, ...) {
 #if defined(__ANDROID__)
 static AAssetManager* g_mgr = nullptr;
 #endif
+static std::string g_filesPath;
 
 void Assets::Init(android_app* app) {
 #if defined(__ANDROID__)
     g_mgr = (app && app->activity) ? app->activity->assetManager : nullptr;
-    LOGI("Assets::Init mgr=%p", (void*)g_mgr);
+    g_filesPath.clear();
+    if (app && app->activity && app->activity->internalDataPath)
+        g_filesPath = app->activity->internalDataPath;
+    else if (app && app->activity && app->activity->externalDataPath)
+        g_filesPath = app->activity->externalDataPath;
+    LOGI("Assets::Init mgr=%p files=%s", (void*)g_mgr, g_filesPath.c_str());
 #else
     (void)app;
+    if (g_filesPath.empty())
+        g_filesPath = ".";
 #endif
+}
+
+const char* Assets::FilesPath() {
+    return g_filesPath.c_str();
+}
+
+std::string Assets::ResolveWritePath(const char* relativeOrAbsolute) {
+    if (!relativeOrAbsolute || !relativeOrAbsolute[0])
+        return g_filesPath.empty() ? std::string(".") : g_filesPath;
+    if (relativeOrAbsolute[0] == '/' || relativeOrAbsolute[0] == '\\' ||
+        (relativeOrAbsolute[0] && relativeOrAbsolute[1] == ':'))
+        return std::string(relativeOrAbsolute);
+    if (g_filesPath.empty())
+        return std::string(relativeOrAbsolute);
+    char last = g_filesPath.back();
+    if (last == '/' || last == '\\')
+        return g_filesPath + relativeOrAbsolute;
+    return g_filesPath + "/" + relativeOrAbsolute;
 }
 
 bool Assets::Ready() {

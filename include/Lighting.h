@@ -80,6 +80,12 @@ public:
 
     void Invalidate() { dirty_ = true; }
     bool Empty() const { return data_.empty(); }
+    int SizeX() const { return sizeX_; }
+    int SizeY() const { return sizeY_; }
+    int SizeZ() const { return sizeZ_; }
+    int OriginX() const { return ox_; }
+    int OriginY() const { return oy_; }
+    int OriginZ() const { return oz_; }
 
     void SetBrightness(float b);
     float GetBrightness() const { return brightness_; }

@@ -118,9 +118,9 @@ void GLApplication::OnCreateGLContext() {
             }
         }
 
+        // Start at main menu — Create/Play are explicit user actions (not auto-Play).
         game_.SelectTerrainType(Game::TerrainType::Earth);
-        game_.Play(0);
-        // Clouds scene defaults from start.scene (Position.y=129.5, Scale=12 5 12, Radius=20)
+        game_.GetGrid().AllocateResident(96, 128, 96, 0, -64, 0);
         if (game_.GetScene().clouds.present)
             clouds_.ApplyConfig(game_.GetScene().clouds);
         else
@@ -133,6 +133,7 @@ void GLApplication::OnCreateGLContext() {
         hudFont_.Load(nullptr, nullptr);
         lightMap_.Init(game_.GetGrid());
         gameContentInited_ = true;
+        LOGI("Menu ready (no auto-Play); files=%s", Assets::FilesPath());
     }
 
     // ---- every context create (first + resume) ----
@@ -809,6 +810,19 @@ void GLApplication::Frame() {
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         eglSwapBuffers(mDisplay, mSurface);
         return;
+    }
+    // After Create/Play the resident window may change — rebuild lightmap once
+    if (game_.GetState() == Game::GameState::Playing) {
+        GridData& g = game_.GetGrid();
+        if (g.sizeX > 0 && (lightMap_.Empty() || lightMap_.SizeX() != g.sizeX ||
+                            lightMap_.SizeY() != g.sizeY || lightMap_.SizeZ() != g.sizeZ ||
+                            lightMap_.OriginX() != g.originX || lightMap_.OriginZ() != g.originZ)) {
+            lightMap_.Init(g);
+            regionMeshes_.clear();
+            EnsureRegionMeshes();
+            LOGI("LightMap reinit after Play size=%dx%dx%d origin=%d,%d",
+                 g.sizeX, g.sizeY, g.sizeZ, g.originX, g.originZ);
+        }
     }
     {
         int sw = 800, sh = 480;
