@@ -569,8 +569,9 @@ TerrainGeneratorEarth::TerrainGeneratorEarth()
 }
 
 void TerrainGeneratorEarth::Init(GridRegion& grid, long long seed) {
+  // Ghidra TerrainGeneratorEarth::Init @ 0x... — shape scale 0.04995 (not 0.0999 Shore-era)
   random_.SetSeed(seed);
-  shapeNoise_.Init(random_, 6, 0.5f, 2.0f, 0.0999f);
+  shapeNoise_.Init(random_, 6, 0.5f, 2.0f, 0.04995f);
   lowNoise_.Init(random_, 6, 0.5f, 2.0f, 0.021f);
   highNoise_.Init(random_, 6, 0.5f, 2.0f, 0.021f);
   sandNoise_.Init(random_, 4, 0.5f, 2.0f, 0.0187f);
@@ -848,17 +849,156 @@ void TerrainGeneratorEarth::FindStartPosition(int worldX, int worldZ) {
   }
 }
 
+
+// ---------------------------------------------------------------------------
+// Original 1.3.3 Earth trees (Ghidra CheckTreePosition @ 0xea290 / BuildTree @ 0xea610)
+// 4×5×5 canopy, height=(rng>>16&3)+5, mask 0x180781, sparse leaf code 20.
+// Shore keeps the 2.0 7×7 treeType=7 tables above.
+// ---------------------------------------------------------------------------
+static const unsigned char kEarthTreePattern[4][5][5] = {
+    {
+        {0, 10, 10, 10, 0},
+        {10, 10, 10, 10, 10},
+        {10, 10, 4, 10, 10},
+        {10, 10, 10, 10, 10},
+        {0, 10, 10, 10, 0},
+    },
+    {
+        {0, 10, 10, 10, 0},
+        {10, 10, 10, 10, 10},
+        {10, 10, 4, 10, 10},
+        {10, 10, 10, 10, 10},
+        {0, 10, 10, 10, 0},
+    },
+    {
+        {0, 20, 10, 20, 0},
+        {20, 10, 10, 10, 20},
+        {10, 10, 4, 10, 10},
+        {20, 10, 10, 10, 20},
+        {0, 20, 10, 20, 0},
+    },
+    {
+        {0, 0, 0, 0, 0},
+        {0, 0, 10, 0, 0},
+        {0, 10, 10, 10, 0},
+        {0, 0, 10, 0, 0},
+        {0, 0, 0, 0, 0},
+    },
+};
+
+static bool EarthCellBlocksTree(GridDataEdit& edit, int x, int y, int z) {
+  if ((unsigned)x >= 16 || (unsigned)z >= 16) return false;
+  if (y < 0 || y >= edit.sizeY) return true;
+  edit.SetY(y);
+  const int index = edit.Index(x, z);
+  const unsigned char type = edit.types[index];
+  if (type > 0x14) return true;
+  if (((1u << (type & 0x1f)) & 0x180781u) == 0) return true;
+  if (edit.states[index] & 0x2000) return true;
+  return false;
+}
+
+static bool CheckTreePositionEarth(GridDataEdit& edit, int x, int y, int z, int height) {
+  // Binary @ 0xea290 — ground Dirt/Grass, 3×3 trunk column clear, canopy clear
+  if (height < 5) height = 5;
+  if (y < 0 || y + 1 + height >= edit.sizeY) return false;
+  if ((unsigned)x >= 16 || (unsigned)z >= 16) return false;
+  edit.SetY(y);
+  const unsigned char ground = edit.types[edit.Index(x, z)];
+  if (ground != 7 && ground != 8) return false; // Dirt / Grass
+  // Trunk column 3×3 from y+1 .. y+height-4
+  const int trunkTop = y + height - 3; // first canopy layer
+  for (int yy = y + 1; yy < trunkTop; ++yy) {
+    for (int dz = -1; dz <= 1; ++dz)
+      for (int dx = -1; dx <= 1; ++dx)
+        if (EarthCellBlocksTree(edit, x + dx, yy, z + dz)) return false;
+  }
+  // Canopy 5×5 × 4 layers
+  for (int layer = 0; layer < 4; ++layer) {
+    const int yy = trunkTop + layer;
+    for (int row = 0; row < 5; ++row) {
+      for (int col = 0; col < 5; ++col) {
+        if (kEarthTreePattern[layer][row][col] == 0) continue;
+        if (EarthCellBlocksTree(edit, x - 2 + col, yy, z - 2 + row)) return false;
+      }
+    }
+  }
+  return true;
+}
+
+static bool BuildTreeEarth(GridDataEdit& edit, int x, int y, int z, int height, int seedBits,
+                           bool birch) {
+  // Binary @ 0xea610
+  if (height < 5) height = 5;
+  if (y + 1 + height >= edit.sizeY) return false;
+  const unsigned char wood = birch ? 16 : 4;
+  const unsigned char leaves = 10;
+  edit.SetY(y);
+  if ((unsigned)x < 16 && (unsigned)z < 16) {
+    edit.types[edit.Index(x, z)] = 7; // Dirt under trunk
+    edit.states[edit.Index(x, z)] = 0;
+  }
+  const int trunkEnd = y + height - 3; // exclusive
+  for (int yy = y + 1; yy < trunkEnd; ++yy) {
+    edit.SetY(yy);
+    if ((unsigned)x < 16 && (unsigned)z < 16) {
+      edit.types[edit.Index(x, z)] = wood;
+      edit.states[edit.Index(x, z)] = 0;
+    }
+  }
+  unsigned bits = (unsigned)seedBits;
+  const int layerY0 = y + height - 3;
+  for (int layer = 0; layer < 4; ++layer) {
+    const int yy = layerY0 + layer;
+    edit.SetY(yy);
+    for (int row = 0; row < 5; ++row) {
+      const int zz = z - 2 + row;
+      for (int col = 0; col < 5; ++col) {
+        const int xx = x - 2 + col;
+        const unsigned char pat = kEarthTreePattern[layer][row][col];
+        if (pat == 0) continue;
+        if ((unsigned)xx >= 16 || (unsigned)zz >= 16) continue;
+        const int index = edit.Index(xx, zz);
+        if (pat == 4) {
+          edit.types[index] = wood;
+          edit.states[index] = 0;
+          continue;
+        }
+        if (pat == 20) {
+          if ((bits & 3u) == 0) {
+            bits >>= 2;
+            if (edit.types[index] == 0) {
+              edit.types[index] = leaves;
+              edit.states[index] = 0;
+            }
+          } else {
+            bits >>= 1;
+          }
+          continue;
+        }
+        // 10 and any other non-zero → leaves if air
+        if (edit.types[index] == 0) {
+          edit.types[index] = leaves;
+          edit.states[index] = 0;
+        }
+      }
+    }
+  }
+  return true;
+}
+
 bool TerrainGeneratorEarth::AddTree(int x, int z) {
+  // Original 1.3.3 Earth trees — height (rng>>16&3)+5, 5×5×4 canopy (Ghidra 0xea290/0xea610)
   const int level = GetGroundLevel(x, z);
   if (level == 0xff) return false;
   const unsigned int r1 = random_.Next();
-  const int height = (int)(((r1 >> 16) & 0x7fff) % 5) + 5;
+  const int height = (int)((r1 >> 16) & 3) + 5;
   const unsigned int r2 = random_.Next();
+  const int bits = (int)(r2 >> 16);
+  if (!CheckTreePositionEarth(edit_, x, level, z, height)) return false;
   const unsigned int r3 = random_.Next();
-  const int bits = (int)(((r3 >> 1) & 0x3fff8000) | ((r2 >> 16) & 0x7fff));
-  if (!CheckTreePosition(edit_, x, level, z, 5, height, bits)) return false;
-  const unsigned int r = random_.Next();
-  return BuildTree(edit_, x, level, z, 5, height, bits, ((r >> 16) & 3) == 0 ? 16 : 4);
+  const bool birch = ((r3 >> 16) & 3) == 0;
+  return BuildTreeEarth(edit_, x, level, z, height, bits, birch);
 }
 
 void TerrainGeneratorEarth::AddFlowers(int x, int z, unsigned char type) {
