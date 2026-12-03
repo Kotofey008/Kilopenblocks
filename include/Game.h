@@ -290,6 +290,7 @@ private:
     GameState state_ = GameState::Menu;
     TerrainType terrainType_ = TerrainType::Earth;
     bool screenshotPending_ = false;
+    int screenshotSlot_ = -1; // slot the pending/last capture belongs to
     int screenshotWidth_ = 330;
     int screenshotHeight_ = 198;
     ScreenshotImage screenshot_;

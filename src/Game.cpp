@@ -791,8 +791,18 @@ void Game::InitSceneConnections() {
 
 void Game::Play(int slot) {
     // Original @ 0x6c720 — load/create world, spawn player
+    // Flush previous world's thumbnail to disk before switching slots
+    if (screenshot_.width > 0 && !screenshot_.pixels.empty()) {
+        int prev = screenshotSlot_;
+        if (prev < 0 || prev > 9) prev = activeSaveSlot_;
+        if (prev >= 0 && prev <= 9 && prev != slot) {
+            screenshotSlot_ = prev;
+            SaveScreenshot();
+        }
+    }
     state_ = GameState::Loading;
     activeSaveSlot_ = slot;
+    screenshotSlot_ = slot;
     forceWorldSelect_ = false; // selecting a world ends the modal list
 
     // Draw-distance → resident window size (binary kGridDataSizes)
@@ -1329,6 +1339,9 @@ void Game::LeaveGameList() {
 }
 
 void Game::EnterGameList() {
+    // Keep/request thumb for the world we are leaving/pausing
+    RequestScreenshotCapture();
+
     // 3rd-party EnterGameList — full GameItem scan + sort by modificationTime
     gameList_.clear();
     gameListSlots_.clear();
@@ -1486,15 +1499,17 @@ void Game::UpdateGameListUI() {
         char ddsPath[512];
         GetSaveName(ddsPath, "save%02d.dds", item.slot);
         bool loaded = false;
-        if (state_ == GameState::Playing && item.slot == activeSaveSlot_
-            && screenshot_.width > 0 && !screenshot_.pixels.empty()) {
+        // Prefer on-disk DDS so thumbs survive world switches
+        {
+            ScreenshotImage img;
+            if (LoadDDS(ddsPath, img) && img.width > 0)
+                loaded = listThumbTex_.LoadFromARGB(img.width, img.height, img.pixels.data());
+        }
+        // Fallback: live buffer only for the slot it was captured for
+        if (!loaded && screenshot_.width > 0 && !screenshot_.pixels.empty()
+            && screenshotSlot_ == item.slot) {
             loaded = listThumbTex_.LoadFromARGB(screenshot_.width, screenshot_.height,
                                                 screenshot_.pixels.data());
-        }
-        if (!loaded) {
-            ScreenshotImage img;
-            if (LoadDDS(ddsPath, img))
-                loaded = listThumbTex_.LoadFromARGB(img.width, img.height, img.pixels.data());
         }
         if (loaded) {
             listThumbTex_.EnsureUploaded();
@@ -2371,19 +2386,17 @@ void Game::SetUINeedFastResponse() {
 
 // Scene::FinishScreenshot @ 0xd3e20 (16 B) — completes async screenshot capture
 void Game::FinishScreenshot() {
-    // Scene::FinishScreenshot @ 0xe3e20 — clears pending (capture already done in Frame)
-    screenshotPending_ = false;
+    // Scene::FinishScreenshot @ 0xe3e20 is a tiny clear of a scene flag.
+    // Scene messages call this when opening Select Terrain / New Terrain — MUST NOT
+    // cancel screenshotPending_, or the next Frame never glReadPixels / never writes DDS.
 }
 
 void Game::RequestScreenshotCapture() {
-    // Called when opening menu while a world is active (binary Pause path)
-    if (state_ != GameState::Playing) {
-        screenshotPending_ = false;
-        return;
-    }
+    // Binary Pause path: mark pending while still Playing so next Frame captures 3D FBO
+    if (state_ != GameState::Playing) return;
+    if (activeSaveSlot_ < 0 || activeSaveSlot_ > 9) return;
     screenshotWidth_ = 330;
     screenshotHeight_ = 198;
-    // Prefer select_terrain screenshot element size if resolved
     for (auto& p : uiPanels_) {
         if (!p.loaded) continue;
         if (p.sceneName.find("select_terrain") == std::string::npos) continue;
@@ -2397,22 +2410,43 @@ void Game::RequestScreenshotCapture() {
             break;
         }
     }
+    screenshotSlot_ = activeSaveSlot_;
     screenshotPending_ = true;
+    GAME_LOGI("Screenshot pending slot=%d size=%dx%d", screenshotSlot_,
+              screenshotWidth_, screenshotHeight_);
 }
 
 void Game::CaptureScreenshotIfPending(int screenW, int screenH) {
-    // 3rd-party Game::Render: after scene 3D, before UI — glReadPixels + box filter
+    // After RenderWorld, before HUD — glReadPixels + box-filter downscale → save%02d.dds
     if (!screenshotPending_) return;
     screenshotPending_ = false;
+    const int slot = (screenshotSlot_ >= 0 && screenshotSlot_ <= 9)
+                         ? screenshotSlot_ : activeSaveSlot_;
 #if !defined(__ANDROID__)
-    (void)screenW; (void)screenH;
+    (void)screenW; (void)screenH; (void)slot;
     return;
 #else
     if (screenW <= 0 || screenH <= 0 || screenshotWidth_ <= 0 || screenshotHeight_ <= 0)
         return;
+    if (slot < 0 || slot > 9) return;
+
     std::vector<unsigned char> pixels((size_t)screenW * (size_t)screenH * 4);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(0, 0, screenW, screenH, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+
+    // Sanity: reject fully black/empty buffers (context not ready)
+    unsigned long long sum = 0;
+    const size_t sampleN = (size_t)screenW * (size_t)screenH;
+    for (size_t i = 0; i < sampleN; i += 16) {
+        const unsigned char* p = &pixels[i * 4];
+        sum += (unsigned)p[0] + p[1] + p[2];
+    }
+    if (sum == 0) {
+        GAME_LOGE("Screenshot glReadPixels all-black — not saving slot=%d", slot);
+        screenshotPending_ = true; // retry next frame
+        return;
+    }
+
     screenshot_.width = screenshotWidth_;
     screenshot_.height = screenshotHeight_;
     screenshot_.pixels.assign((size_t)screenshotWidth_ * (size_t)screenshotHeight_, 0);
@@ -2435,7 +2469,6 @@ void Game::CaptureScreenshotIfPending(int screenW, int screenH) {
             unsigned r = 0, g = 0, b = 0, n = 0;
             for (int sy = sy0; sy < sy1 && sy < screenH; ++sy) {
                 for (int sx = sx0; sx < sx1 && sx < screenW; ++sx) {
-                    // GL read is bottom-up
                     const unsigned char* p =
                         &pixels[((size_t)(screenH - 1 - sy) * (size_t)screenW + (size_t)sx) * 4];
                     r += p[0]; g += p[1]; b += p[2];
@@ -2447,8 +2480,15 @@ void Game::CaptureScreenshotIfPending(int screenW, int screenH) {
                 0xff000000u | ((r / n) << 16) | ((g / n) << 8) | (b / n);
         }
     }
-    // Persist immediately (binary also writes on Stop)
-    SaveScreenshot();
+    screenshotSlot_ = slot;
+    // Always write DDS for this slot (binary Stop + Pause path)
+    char path[512];
+    GetSaveName(path, "save%02d.dds", slot);
+    if (SaveDDS(path, screenshot_))
+        GAME_LOGI("SaveScreenshot → %s (%dx%d) slot=%d", path,
+                  screenshot_.width, screenshot_.height, slot);
+    else
+        GAME_LOGE("SaveScreenshot FAILED → %s", path);
 #endif
 }
 
@@ -2878,15 +2918,17 @@ void Game::UpdateAndSaveGameSettings(GameState st) {
 }
 
 void Game::SaveScreenshot() {
-    // Binary Game::SaveScreenshot @ 0x7c4a0 — DDSFile::Save(save%02d.dds, current slot)
+    // Binary Game::SaveScreenshot @ 0x7c4a0 — DDSFile::Save(save%02d.dds)
     if (screenshot_.width <= 0 || screenshot_.height <= 0 || screenshot_.pixels.empty())
         return;
-    int slot = activeSaveSlot_;
+    int slot = screenshotSlot_;
+    if (slot < 0 || slot > 9) slot = activeSaveSlot_;
     if (slot < 0 || slot > 9) return;
     char path[512];
     GetSaveName(path, "save%02d.dds", slot);
     if (SaveDDS(path, screenshot_))
-        GAME_LOGI("SaveScreenshot → %s (%dx%d)", path, screenshot_.width, screenshot_.height);
+        GAME_LOGI("SaveScreenshot → %s (%dx%d) slot=%d", path,
+                  screenshot_.width, screenshot_.height, slot);
     else
         GAME_LOGE("SaveScreenshot FAILED → %s", path);
 }
