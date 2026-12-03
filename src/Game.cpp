@@ -119,7 +119,14 @@ void Game::InitUI() {
         p.visible = isMenu;
         p.doc.SetAllVisible(isMenu);
         if (isHud) hudLoaded_ = true;
-        if (isMenu) menuLoaded_ = true;
+        if (isMenu) {
+            menuLoaded_ = true;
+            // Same screen position as Select Terrain — must stay hidden (Visible=0 in menu.txt)
+            if (UIElement* fv = p.doc.Find("menu_full_version")) {
+                fv->visible = false;
+                fv->hitTest = false;
+            }
+        }
         if (isFull) {
             p.visible = false;
             p.doc.SetAllVisible(false);
@@ -131,6 +138,14 @@ void Game::InitUI() {
     SetPanelVisiblePattern("new_terrain_*", false);
     SetPanelVisiblePattern("options_*", false);
     SetPanelVisiblePattern("menu_*", true);
+    // SetPanelVisiblePattern(menu) re-applies SetAllVisible — hide full version again
+    for (auto& p : uiPanels_) {
+        if (!p.loaded) continue;
+        if (UIElement* fv = p.doc.Find("menu_full_version")) {
+            fv->visible = false;
+            fv->hitTest = false;
+        }
+    }
 
     if (!hudLoaded_)
         hudLoaded_ = hud_.LoadAsset("ui/hud.txt");
@@ -284,6 +299,24 @@ void Game::SetPanelVisiblePattern(const std::string& pattern, bool visible) {
             p.visible = visible;
             // Element visibility so Draw skips hidden trees
             p.doc.SetAllVisible(visible);
+            // menu_full_version sits on the same rect as menu_select_terrain
+            // (Visible=0 in menu.txt). SetAllVisible(true) re-shows it — force off.
+            if (visible && p.sceneName.find("menu") != std::string::npos) {
+                if (UIElement* fv = p.doc.Find("menu_full_version")) {
+                    fv->visible = false;
+                    fv->hitTest = false;
+                }
+            }
+        }
+    }
+    // Full-version *panel* (full_version_ui) stays hidden unless user opens it
+    if (visible && (pattern.find("menu") != std::string::npos)) {
+        for (auto& p : uiPanels_) {
+            if (!p.loaded) continue;
+            if (p.sceneName.find("full_version") != std::string::npos) {
+                p.visible = false;
+                p.doc.SetAllVisible(false);
+            }
         }
     }
     // Binary Enter*Settings / open panel paths call Update* to fill *_v labels
@@ -719,9 +752,23 @@ void Game::Play(int slot) {
     FILE* probe = std::fopen(savePath, "rb");
     if (probe) {
         std::fclose(probe);
+        // Restore generator type from EXPS header before any UI refresh
+        {
+            GameHeader hdr;
+            int fsz = 0;
+            if (LoadGameHeaderFromSaveFile(savePath, hdr, &fsz) &&
+                hdr.magic == GameHeader::kMagic) {
+                int tt = hdr.terrainType;
+                if (tt < 0 || tt >= (int)TerrainType::Count) tt = (int)TerrainType::Earth;
+                SelectTerrainType((TerrainType)tt);
+                if (hdr.timeOfDay > 0)
+                    worldTimeMs_ = hdr.timeOfDay;
+            }
+        }
         grid_.AllocateResident(resX, resY, resZ, 0, 0, 0);  // size hint before LoadWorld
         if (grid_.LoadWorld(savePath)) {
-            worldTimeMs_ = 8LL * 50304LL;
+            if (worldTimeMs_ <= 0)
+                worldTimeMs_ = 8LL * 50304LL;
             timeOfDay_ = (float)worldTimeMs_ / 1209600.f;
             SpawnPlayer();
             state_ = GameState::Playing;
@@ -1408,10 +1455,30 @@ void Game::UpdateGameListUI() {
         next->hitTest = true;
     }
 
-    // terrain_info values block (creation / modification / size / position / file / size)
+    // terrain_info: labels + values (creation / mod / size / pos / generator / file / size)
+    // EXPS GameHeader.terrainType: 0=Test 1=Flat 2=Earth 3=Shore
+    auto terrainTypeLabel = [](int t) -> const char* {
+        switch (t) {
+            case 0: return "Test";
+            case 1: return "Flat";
+            case 2: return "Earth";
+            case 3: return "Shore";
+            default: return "—";
+        }
+    };
+    if (labels) {
+        labels->visible = true;
+        labels->text =
+            "Created:\n"
+            "Modified:\n"
+            "Size:\n"
+            "Position:\n"
+            "Generator:\n"
+            "File:\n"
+            "On disk:";
+    }
     if (values) {
         values->visible = true;
-        if (labels) labels->visible = true;
         std::string text;
         if (hasHdr) {
             char t0[64], t1[64], line[128];
@@ -1427,13 +1494,14 @@ void Game::UpdateGameListUI() {
                           (int)std::floor(hdr.position[1]),
                           (int)std::floor(hdr.position[2]));
             text += line; text += '\n';
+            text += terrainTypeLabel(hdr.terrainType);
+            text += '\n';
         } else {
-            text = "---\n---\n---\n---\n";
+            text = "---\n---\n---\n---\n---\n";
         }
         char nm[32];
         std::snprintf(nm, sizeof(nm), "save%02d.dat", item.slot);
         text += nm; text += '\n';
-        // human size
         if (item.size >= 1024 * 1024)
             text += std::to_string(item.size / (1024 * 1024)) + " MB";
         else if (item.size >= 1024)
@@ -2095,19 +2163,22 @@ void Game::RefreshDynamicUILabels() {
                 e->text = full;
         }
     }
-    // terrain_type: "Terrain Type: " + Earth|Flat|Test
+    // terrain_type: "Terrain Type: " + Test|Flat|Earth|Shore
     {
         const char* typeKey = "/TerrainTypeEarth/Earth";
         switch (terrainType_) {
             case TerrainType::Flat: typeKey = "/TerrainTypeFlat/Flat"; break;
             case TerrainType::Test: typeKey = "/TerrainTypeTest/Test"; break;
+            case TerrainType::Shore: typeKey = "/TerrainTypeShore/Shore"; break;
+            case TerrainType::Earth: typeKey = "/TerrainTypeEarth/Earth"; break;
             default: break;
         }
         std::string head = Localization::Instance().Localize("/TerrainType/Terrain Type: ");
         std::string val = Localization::Instance().Localize(typeKey);
         if (val.empty() || val[0] == '/') {
             if (terrainType_ == TerrainType::Flat) val = "Flat";
-            else if (terrainType_ == TerrainType::Test) val = "Flying blocks";
+            else if (terrainType_ == TerrainType::Test) val = "Test";
+            else if (terrainType_ == TerrainType::Shore) val = "Shore";
             else val = "Earth";
         }
         std::string full = head + val;
