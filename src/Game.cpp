@@ -1,3 +1,6 @@
+#if defined(__ANDROID__)
+#include <GLES/gl.h>
+#endif
 #include "Game.h"
 #include "Stream.h"
 #include "Loc.h"
@@ -53,6 +56,62 @@ private:
 // Observed static world-size table (values still approximate; symbol s_WorldSizesHi size 72)
 int Game::s_WorldSizesHi[] = { 128, 256, 384, 512, 640, 768, 896, 1024, 0 };
 // Binary table @ VA 0x109e60 (GOT @ 0x12ce04), stride 12, levels 0..3
+
+// ---------------------------------------------------------------------------
+// Uncompressed A8R8G8B8 DDS (binary DDSFile::Save / 3rd-party SaveDDS)
+// ---------------------------------------------------------------------------
+bool SaveDDS(const char* path, const ScreenshotImage& image) {
+    if (!path || image.width <= 0 || image.height <= 0) return false;
+    if ((int)image.pixels.size() < image.width * image.height) return false;
+    uint32_t header[32] = {};
+    header[0] = 0x20534444u; // "DDS "
+    header[1] = 124;
+    header[2] = 0x100fu;     // caps | height | width | pitch | pixelformat
+    header[3] = (uint32_t)image.height;
+    header[4] = (uint32_t)image.width;
+    header[5] = (uint32_t)image.width * 4;
+    header[19] = 32;         // pf size
+    header[20] = 0x41u;      // DDPF_RGB | DDPF_ALPHAPIXELS
+    header[22] = 32;         // bit count
+    header[23] = 0x00ff0000u;
+    header[24] = 0x0000ff00u;
+    header[25] = 0x000000ffu;
+    header[26] = 0xff000000u;
+    header[27] = 0x1000u;    // DDSCAPS_TEXTURE
+    FILE* f = std::fopen(path, "wb");
+    if (!f) return false;
+    bool ok = std::fwrite(header, 4, 32, f) == 32;
+    ok = ok && std::fwrite(image.pixels.data(), 4, (size_t)image.width * image.height, f)
+                == (size_t)image.width * (size_t)image.height;
+    std::fclose(f);
+    return ok;
+}
+
+bool LoadDDS(const char* path, ScreenshotImage& image) {
+    image.Clear();
+    if (!path) return false;
+    FILE* f = std::fopen(path, "rb");
+    if (!f) return false;
+    uint32_t header[32];
+    bool ok = std::fread(header, 4, 32, f) == 32 && header[0] == 0x20534444u && header[22] == 32;
+    if (ok) {
+        int h = (int)header[3], w = (int)header[4];
+        ok = w > 0 && h > 0 && w <= 4096 && h <= 4096;
+        if (ok) {
+            image.width = w;
+            image.height = h;
+            image.pixels.resize((size_t)w * (size_t)h);
+            ok = std::fread(image.pixels.data(), 4, image.pixels.size(), f) == image.pixels.size();
+            if (ok && header[26] == 0) {
+                for (auto& px : image.pixels) px |= 0xff000000u;
+            }
+            if (!ok) image.Clear();
+        }
+    }
+    std::fclose(f);
+    return ok && image.width > 0;
+}
+
 const int Game::s_DrawDistanceSize[4][3] = {
     {96, 128, 96},   // Tiny
     {128, 128, 128}, // Short
@@ -416,6 +475,8 @@ Game::UIPanel* Game::FindVisiblePanelHit(float x, float y, UIElement** outHit) {
 }
 
 void Game::OpenMenu() {
+    RequestScreenshotCapture(); // capture 3D before UI covers it
+
     // start.scene hud_menu message: hud_* SetVisible 0; menu_* SetVisible 1
     SetPanelVisiblePattern("hud_*", false);
     SetPanelVisiblePattern("menu_*", true);
@@ -1415,8 +1476,26 @@ void Game::UpdateGameListUI() {
 
     if (frame) frame->text.clear(); // title empty when list non-empty (3rd-party)
     if (screenshot) {
-        // No DDS thumbnails yet — solid fallback colour via visibility
         screenshot->visible = true;
+        screenshot->texture = nullptr;
+        // Prefer live capture for the currently playing slot, else load save%02d.dds
+        char ddsPath[512];
+        GetSaveName(ddsPath, "save%02d.dds", item.slot);
+        bool loaded = false;
+        if (state_ == GameState::Playing && item.slot == activeSaveSlot_
+            && screenshot_.width > 0 && !screenshot_.pixels.empty()) {
+            loaded = listThumbTex_.LoadFromARGB(screenshot_.width, screenshot_.height,
+                                                screenshot_.pixels.data());
+        }
+        if (!loaded) {
+            ScreenshotImage img;
+            if (LoadDDS(ddsPath, img))
+                loaded = listThumbTex_.LoadFromARGB(img.width, img.height, img.pixels.data());
+        }
+        if (loaded) {
+            listThumbTex_.EnsureUploaded();
+            screenshot->texture = &listThumbTex_;
+        }
     }
     if (file) {
         file->visible = true;
@@ -2283,8 +2362,87 @@ void Game::SetUINeedFastResponse() {
 
 // Scene::FinishScreenshot @ 0xd3e20 (16 B) — completes async screenshot capture
 void Game::FinishScreenshot() {
-    // Original clears screenshot-pending on Scene; no-op until capture path restored
+    // Scene::FinishScreenshot @ 0xe3e20 — clears pending (capture already done in Frame)
+    screenshotPending_ = false;
 }
+
+void Game::RequestScreenshotCapture() {
+    // Called when opening menu while a world is active (binary Pause path)
+    if (state_ != GameState::Playing) {
+        screenshotPending_ = false;
+        return;
+    }
+    screenshotWidth_ = 330;
+    screenshotHeight_ = 198;
+    // Prefer select_terrain screenshot element size if resolved
+    for (auto& p : uiPanels_) {
+        if (!p.loaded) continue;
+        if (p.sceneName.find("select_terrain") == std::string::npos) continue;
+        if (UIElement* e = p.doc.Find("screenshot")) {
+            int w = (int)(e->sizeW + 0.5f);
+            int h = (int)(e->sizeH + 0.5f);
+            if (w >= 8 && h >= 8) {
+                screenshotWidth_ = w;
+                screenshotHeight_ = h;
+            }
+            break;
+        }
+    }
+    screenshotPending_ = true;
+}
+
+void Game::CaptureScreenshotIfPending(int screenW, int screenH) {
+    // 3rd-party Game::Render: after scene 3D, before UI — glReadPixels + box filter
+    if (!screenshotPending_) return;
+    screenshotPending_ = false;
+#if !defined(__ANDROID__)
+    (void)screenW; (void)screenH;
+    return;
+#else
+    if (screenW <= 0 || screenH <= 0 || screenshotWidth_ <= 0 || screenshotHeight_ <= 0)
+        return;
+    std::vector<unsigned char> pixels((size_t)screenW * (size_t)screenH * 4);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, screenW, screenH, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+    screenshot_.width = screenshotWidth_;
+    screenshot_.height = screenshotHeight_;
+    screenshot_.pixels.assign((size_t)screenshotWidth_ * (size_t)screenshotHeight_, 0);
+    const float aspect = (float)screenshotWidth_ / (float)screenshotHeight_;
+    int cw = screenW, ch = (int)(screenW / aspect);
+    if (ch > screenH) {
+        ch = screenH;
+        cw = (int)(screenH * aspect);
+    }
+    const int ox = (screenW - cw) / 2;
+    const int oy = (screenH - ch) / 2;
+    for (int y = 0; y < screenshotHeight_; ++y) {
+        int sy0 = oy + y * ch / screenshotHeight_;
+        int sy1 = oy + (y + 1) * ch / screenshotHeight_;
+        if (sy1 <= sy0) sy1 = sy0 + 1;
+        for (int x = 0; x < screenshotWidth_; ++x) {
+            int sx0 = ox + x * cw / screenshotWidth_;
+            int sx1 = ox + (x + 1) * cw / screenshotWidth_;
+            if (sx1 <= sx0) sx1 = sx0 + 1;
+            unsigned r = 0, g = 0, b = 0, n = 0;
+            for (int sy = sy0; sy < sy1 && sy < screenH; ++sy) {
+                for (int sx = sx0; sx < sx1 && sx < screenW; ++sx) {
+                    // GL read is bottom-up
+                    const unsigned char* p =
+                        &pixels[((size_t)(screenH - 1 - sy) * (size_t)screenW + (size_t)sx) * 4];
+                    r += p[0]; g += p[1]; b += p[2];
+                    ++n;
+                }
+            }
+            if (!n) n = 1;
+            screenshot_.pixels[(size_t)y * (size_t)screenshotWidth_ + (size_t)x] =
+                0xff000000u | ((r / n) << 16) | ((g / n) << 8) | (b / n);
+        }
+    }
+    // Persist immediately (binary also writes on Stop)
+    SaveScreenshot();
+#endif
+}
+
 
 void Game::ShowProgressScreen(const char* msg) { ShowMessage(msg, MessagePriority::Normal); }
 void Game::HideProgressScreen() {}
@@ -2549,6 +2707,8 @@ void Game::RemoveSaveFiles(int slot) {
     std::remove(name);
     GetSaveName(name, "save%02d.dat-journal", slot);
     std::remove(name);
+    GetSaveName(name, "save%02d.dds", slot);
+    std::remove(name);
     // Original has no header_*.dat — EXPS is inside save%02d.dat
 }
 
@@ -2709,7 +2869,17 @@ void Game::UpdateAndSaveGameSettings(GameState st) {
 }
 
 void Game::SaveScreenshot() {
-    // Observed — captures GL framebuffer; not yet reconstructed
+    // Binary Game::SaveScreenshot @ 0x7c4a0 — DDSFile::Save(save%02d.dds, current slot)
+    if (screenshot_.width <= 0 || screenshot_.height <= 0 || screenshot_.pixels.empty())
+        return;
+    int slot = activeSaveSlot_;
+    if (slot < 0 || slot > 9) return;
+    char path[512];
+    GetSaveName(path, "save%02d.dds", slot);
+    if (SaveDDS(path, screenshot_))
+        GAME_LOGI("SaveScreenshot → %s (%dx%d)", path, screenshot_.width, screenshot_.height);
+    else
+        GAME_LOGE("SaveScreenshot FAILED → %s", path);
 }
 
 void Game::SetAnimatedWater(bool on) {

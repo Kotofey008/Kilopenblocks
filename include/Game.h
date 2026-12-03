@@ -77,6 +77,17 @@ struct GameSettings {
     float sensitivity = 1.f;
 };
 
+
+// Uncompressed A8R8G8B8 DDS thumbnail (save%02d.dds) — matches original DDSFile path
+struct ScreenshotImage {
+    int width = 0;
+    int height = 0;
+    std::vector<uint32_t> pixels; // AARRGGBB top-left first
+    void Clear() { width = height = 0; pixels.clear(); }
+};
+bool SaveDDS(const char* path, const ScreenshotImage& image);
+bool LoadDDS(const char* path, ScreenshotImage& image);
+
 class Game {
 public:
     // Binary / 3rd-party: Test=0 Flat=1 Earth=2 Shore=3
@@ -197,6 +208,9 @@ public:
     // Used by streaming world gen (one column range)
     void GenerateColumnRange(GridData& g, int x0, int z0, int x1, int z1, int slot);
     void SaveScreenshot();
+    // After RenderWorld, before HUD: glReadPixels + downsample if pending
+    void CaptureScreenshotIfPending(int screenW, int screenH);
+    void RequestScreenshotCapture(); // open menu while playing
     bool SaveWorld(int slot);
     bool LoadWorld(int slot);
 
@@ -275,6 +289,12 @@ private:
     TerrainGeneratorShore genShore_;
     GameState state_ = GameState::Menu;
     TerrainType terrainType_ = TerrainType::Earth;
+    bool screenshotPending_ = false;
+    int screenshotWidth_ = 330;
+    int screenshotHeight_ = 198;
+    ScreenshotImage screenshot_;
+    Texture screenshotTex_; // current slot preview
+    Texture listThumbTex_;  // DDS loaded for list
     float flatGroundLevel_ = 0.5f;
     float testGroundLevel_ = 0.5f;
     float testFlyingBlocks_ = 0.5f;

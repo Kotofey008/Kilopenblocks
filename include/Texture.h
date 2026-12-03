@@ -13,6 +13,9 @@ public:
     bool LoadPNG(const std::string& path);
     bool LoadPNGFromMemory(const uint8_t* data, size_t size);
     bool LoadPNGAsset(const char* assetPath);
+    // ARGB packed uint32 rows top-first (DDS order) → internal RGBA
+    bool LoadFromARGB(int width, int height, const uint32_t* argbPixels);
+    bool LoadFromRGBA(int width, int height, const uint8_t* rgbaPixels);
     void Bind() const;
     void Unbind() const;
     // Android: EGL context lost → glId invalid. Keep pixels_, drop id, re-upload on Bind.

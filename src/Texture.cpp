@@ -219,6 +219,38 @@ bool Texture::LoadPNGAsset(const char* assetPath) {
     return LoadPNGFromMemory(buf.data(), buf.size());
 }
 
+bool Texture::LoadFromRGBA(int width, int height, const uint8_t* rgbaPixels) {
+    if (width <= 0 || height <= 0 || !rgbaPixels) return false;
+#if defined(__ANDROID__)
+    if (glId_) { glDeleteTextures(1, &glId_); glId_ = 0; }
+#endif
+    width_ = (unsigned)width;
+    height_ = (unsigned)height;
+    size_t n = (size_t)width * (size_t)height * 4;
+    pixels_.assign(rgbaPixels, rgbaPixels + n);
+    return UploadGL();
+}
+
+bool Texture::LoadFromARGB(int width, int height, const uint32_t* argbPixels) {
+    if (width <= 0 || height <= 0 || !argbPixels) return false;
+#if defined(__ANDROID__)
+    if (glId_) { glDeleteTextures(1, &glId_); glId_ = 0; }
+#endif
+    width_ = (unsigned)width;
+    height_ = (unsigned)height;
+    size_t n = (size_t)width * (size_t)height;
+    pixels_.resize(n * 4);
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t p = argbPixels[i];
+        // AARRGGBB → RGBA bytes
+        pixels_[i * 4 + 0] = (uint8_t)((p >> 16) & 0xff);
+        pixels_[i * 4 + 1] = (uint8_t)((p >> 8) & 0xff);
+        pixels_[i * 4 + 2] = (uint8_t)(p & 0xff);
+        pixels_[i * 4 + 3] = (uint8_t)((p >> 24) & 0xff);
+    }
+    return UploadGL();
+}
+
 bool Texture::UploadGL() const {
 #if defined(__ANDROID__)
     if (pixels_.empty()) return false;

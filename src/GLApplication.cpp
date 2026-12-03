@@ -911,6 +911,8 @@ void GLApplication::Frame() {
             w = ANativeWindow_getWidth(mApp->window);
             h = ANativeWindow_getHeight(mApp->window);
         }
+        // Capture 3D framebuffer before HUD (binary / 3rd-party screenshot path)
+        game_.CaptureScreenshotIfPending(w, h);
         RenderHUD(w, h);
     }
     if (mDisplay != EGL_NO_DISPLAY && mSurface != EGL_NO_SURFACE)
