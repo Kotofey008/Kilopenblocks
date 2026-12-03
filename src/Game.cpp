@@ -1477,7 +1477,11 @@ void Game::UpdateGameListUI() {
     if (frame) frame->text.clear(); // title empty when list non-empty (3rd-party)
     if (screenshot) {
         screenshot->visible = true;
-        screenshot->texture = nullptr;
+        // Texture lives on UIStyle (DrawImage uses st.texture), not UIElement
+        screenshot->styleDefault.texture = nullptr;
+        screenshot->stylePressed.texture = nullptr;
+        screenshot->styleSelected.texture = nullptr;
+        screenshot->styleSelectedPressed.texture = nullptr;
         // Prefer live capture for the currently playing slot, else load save%02d.dds
         char ddsPath[512];
         GetSaveName(ddsPath, "save%02d.dds", item.slot);
@@ -1494,7 +1498,12 @@ void Game::UpdateGameListUI() {
         }
         if (loaded) {
             listThumbTex_.EnsureUploaded();
-            screenshot->texture = &listThumbTex_;
+            // TextureView stretches image to element rect (DrawImage path)
+            screenshot->type = UIElement::Type::TextureView;
+            screenshot->styleDefault.texture = &listThumbTex_;
+            screenshot->stylePressed.texture = &listThumbTex_;
+            screenshot->styleSelected.texture = &listThumbTex_;
+            screenshot->styleSelectedPressed.texture = &listThumbTex_;
         }
     }
     if (file) {
