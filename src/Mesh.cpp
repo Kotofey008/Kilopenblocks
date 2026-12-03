@@ -523,57 +523,176 @@ void RegionMesher::EmitAxisFace(MeshBuffer& out, float x0, float y0, float z0,
     out.PushQuad(v);
 }
 
-// AddCross @ 0x8d750 — two crossed quads.
-// BMT 1: diagonal cross (plants). BMT 4: axis-aligned cane/crop planes.
-// UV from mat Uzp/Vzp (+0x0e/+0x14). XT/YT/ZT signed 1/16 offsets. No subU/subV.
+
+// ---------------------------------------------------------------------------
+// Geometry / UV helpers — crop within atlas tile (1/16 units), never scale.
+// Binary/kiloblocks: BoxUV maps box edges in 1/8 mesh units → 0..16 tile space.
+// ---------------------------------------------------------------------------
+namespace {
+
+// Atlas tile → full UV, then crop by [cu0,cu1]x[cv0,cv1] in 0..16 tile pixels.
+inline void TileCropUV(int tileU, int tileV,
+                       float cu0, float cv0, float cu1, float cv1,
+                       float& u0, float& v0, float& u1, float& v1) {
+    float bu0, bv0, bu1, bv1;
+    Texture::TileUV(tileU, tileV, bu0, bv0, bu1, bv1);
+    const float du = (bu1 - bu0) / 16.f;
+    const float dv = (bv1 - bv0) / 16.f;
+    u0 = bu0 + cu0 * du;
+    v0 = bv0 + cv0 * dv;
+    u1 = bu0 + cu1 * du;
+    v1 = bv0 + cv1 * dv;
+}
+
+// Material face tile in binary order 0=XP..5=ZN
+inline void MatTile(const Material& m, int binFace, int& tu, int& tv) {
+    tu = (int)m.uFace(binFace);
+    tv = (int)m.vFace(binFace);
+}
+
+// Box in 1/128 mesh units relative to cell: b[0..5] = x0,y0,z0,x1,y1,z1
+// Cropped UV for one binary face of that box (kiloblocks BoxUV).
+inline void BoxCropUV(const Material& m, int binFace, const int* b,
+                      float& u0, float& v0, float& u1, float& v1,
+                      float uv[8]) {
+    int tu, tv;
+    MatTile(m, binFace, tu, tv);
+    auto d8 = [](int v) { return v / 8; };
+    int x0 = d8(b[0]), y0 = d8(b[1]), z0 = d8(b[2]);
+    int x1 = d8(b[3]), y1 = d8(b[4]), z1 = d8(b[5]);
+    int t[8];
+    switch (binFace) {
+        case 0: { int a[8] = {16-z0,16-y1, 16-z1,16-y1, 16-z1,16-y0, 16-z0,16-y0}; memcpy(t,a,sizeof t); break; }
+        case 1: { int a[8] = {16-z0,x0, 16-z1,x0, 16-z1,x1, 16-z0,x1}; memcpy(t,a,sizeof t); break; }
+        case 2: { int a[8] = {x1,16-y1, x0,16-y1, x0,16-y0, x1,16-y0}; memcpy(t,a,sizeof t); break; }
+        case 3: { int a[8] = {z1,16-y1, z0,16-y1, z0,16-y0, z1,16-y0}; memcpy(t,a,sizeof t); break; }
+        case 4: { int a[8] = {z1,x0, z0,x0, z0,x1, z1,x1}; memcpy(t,a,sizeof t); break; }
+        case 5: { int a[8] = {16-x0,16-y1, 16-x1,16-y1, 16-x1,16-y0, 16-x0,16-y0}; memcpy(t,a,sizeof t); break; }
+        default: { int a[8] = {0,0,0,16,16,16,16,0}; memcpy(t,a,sizeof t); break; }
+    }
+    // Per-corner UV in 0..16 → atlas
+    float bu0,bv0,bu1,bv1;
+    Texture::TileUV(tu, tv, bu0, bv0, bu1, bv1);
+    const float du = (bu1 - bu0) / 16.f;
+    const float dv = (bv1 - bv0) / 16.f;
+    for (int i = 0; i < 4; ++i) {
+        uv[i*2]   = bu0 + t[i*2] * du;
+        uv[i*2+1] = bv0 + t[i*2+1] * dv;
+    }
+    u0 = uv[0]; v0 = uv[1]; u1 = uv[4]; v1 = uv[5];
+}
+
+// Emit one face of a 1/128 box at cell (fx,fy,fz). ourFace selects which side.
+// Uses cropped per-corner UVs from BoxCropUV.
+inline void EmitBoxOurFace(MeshBuffer& out, float fx, float fy, float fz,
+                           const int* b, int ourFace, const float uv[8], uint32_t col) {
+    const float s = 1.f / 128.f;
+    float x0 = fx + b[0]*s, y0 = fy + b[1]*s, z0 = fz + b[2]*s;
+    float x1 = fx + b[3]*s, y1 = fy + b[4]*s, z1 = fz + b[5]*s;
+    PCT1Vertex v[4];
+    auto set = [&](int i, float px, float py, float pz, int ui) {
+        v[i].x = px; v[i].y = py; v[i].z = pz;
+        v[i].color = col;
+        v[i].u = uv[ui*2]; v[i].v = uv[ui*2+1];
+    };
+    // Corner order matches BoxFace / BoxUV pairing
+    switch (ourFace) {
+        case 0: // +X at x1 — bin face 0
+            set(0,x1,y1,z0,0); set(1,x1,y1,z1,1); set(2,x1,y0,z1,2); set(3,x1,y0,z0,3); break;
+        case 2: // +Y at y1 — bin 1
+            set(0,x0,y1,z0,0); set(1,x0,y1,z1,1); set(2,x1,y1,z1,2); set(3,x1,y1,z0,3); break;
+        case 4: // +Z at z1 — bin 2
+            set(0,x1,y1,z1,0); set(1,x0,y1,z1,1); set(2,x0,y0,z1,2); set(3,x1,y0,z1,3); break;
+        case 1: // -X at x0 — bin 3
+            set(0,x0,y1,z1,0); set(1,x0,y1,z0,1); set(2,x0,y0,z0,2); set(3,x0,y0,z1,3); break;
+        case 3: // -Y at y0 — bin 4
+            set(0,x0,y0,z1,0); set(1,x0,y0,z0,1); set(2,x1,y0,z0,2); set(3,x1,y0,z1,3); break;
+        case 5: // -Z at z0 — bin 5
+            set(0,x0,y1,z0,0); set(1,x1,y1,z0,1); set(2,x1,y0,z0,2); set(3,x0,y0,z0,3); break;
+        default: return;
+    }
+    out.PushQuad(v);
+}
+
+inline int OurToBin(int ourFace) {
+    static const int m[6] = {0,3,1,4,2,5};
+    return (ourFace >= 0 && ourFace < 6) ? m[ourFace] : 0;
+}
+
+// Lamp attach box in 1/128 (kiloblocks LampBox). w,h in 1/16.
+inline void LampBox128(int* b, int attach, int w, int h) {
+    if (w <= 0) w = 6;
+    if (h <= 0) h = 6;
+    if (w > 16) w = 16;
+    if (h > 16) h = 16;
+    const int lo = 0x40 - w * 4, hi = 0x40 + w * 4;
+    for (int i = 0; i < 6; ++i) b[i] = 0;
+    switch (attach) {
+        case 0: b[0]=0; b[1]=lo; b[2]=lo; b[3]=h*8; b[4]=hi; b[5]=hi; break;
+        case 1: b[1]=0; b[0]=lo; b[2]=lo; b[3]=hi; b[5]=hi; b[4]=h*8; break;
+        case 2: b[2]=0; b[0]=lo; b[1]=lo; b[3]=hi; b[4]=hi; b[5]=h*8; break;
+        case 3: b[3]=0x80; b[0]=0x80-h*8; b[1]=lo; b[2]=lo; b[4]=hi; b[5]=hi; break;
+        case 4: b[4]=0x80; b[1]=0x80-h*8; b[0]=lo; b[2]=lo; b[3]=hi; b[5]=hi; break;
+        case 5: b[5]=0x80; b[2]=0x80-h*8; b[0]=lo; b[1]=lo; b[3]=hi; b[4]=hi; break;
+        default: b[0]=lo; b[1]=lo; b[2]=lo; b[3]=hi; b[4]=hi; b[5]=hi; break;
+    }
+}
+
+// kCrossPos / kCanePos — 1/128, two quads (kiloblocks tables)
+static const short kCrossPos[24] = {
+    128,128,64,  0,128,64,  0,0,64,  128,0,64,
+    64,128,128, 64,128,0,  64,0,0,   64,0,128
+};
+static const short kCanePos[24] = {
+    128,128,128, 0,128,0,  0,0,0,   128,0,128,
+    128,128,0,   0,128,128, 0,0,128, 128,0,0
+};
+
+// Door panel face from state&0xf (binary / kiloblocks)
+static const int kDoorFaceBin[16] = {2,3,5,0, 2,3,5,0, 3,5,0,2, 0,2,3,5};
+
+} // namespace
+
+// AddCross @ 0x8d750 — exact kCrossPos (BMT1) / kCanePos (BMT4), full tile UV upright.
 void RegionMesher::AddCross(MeshBuffer& out, int x, int y, int z,
                             const Material& mat, const LightMap* lights) {
     float u0, v0, u1, v1;
+    // ZP tile like binary (u[2], v[2])
     Texture::TileUV((int)mat.raw[0x0e], (int)mat.raw[0x14], u0, v0, u1, v1);
-    float ox = (float)x + (int8_t)mat.raw[0x09] / 16.f;
-    float oy = (float)y + (int8_t)mat.raw[0x0a] / 16.f;
-    float oz = (float)z + (int8_t)mat.raw[0x0b] / 16.f;
-    uint32_t col = FaceColor(lights, x, y, z, 2); // use +Y light
-    // Height from H field (1/16); default full cell
-    float h = (float)mat.sizeH();
-    if (h <= 0.f) h = 16.f;
-    if (h > 16.f) h = 16.f;
-    float y0 = oy;
-    float y1 = oy + h / 16.f;
+    uint32_t col = FaceColor(lights, x, y, z, 2);
+    float fx = (float)x, fy = (float)y, fz = (float)z;
+    // XT/YT/ZT signed 1/16 offsets
+    fx += (int8_t)mat.raw[0x09] / 16.f;
+    fy += (int8_t)mat.raw[0x0a] / 16.f;
+    fz += (int8_t)mat.raw[0x0b] / 16.f;
 
-    auto pushTwoSided = [&](float x0, float y0_, float z0, float x1, float y1_, float z1,
-                            float x2, float y2, float z2, float x3, float y3, float z3) {
+    const short* pos = (mat.prop01() == 4) ? kCanePos : kCrossPos;
+    const float s = 1.f / 128.f;
+
+    auto pushQuad = [&](const short* p, bool back) {
         PCT1Vertex v[4];
-        auto set = [&](int i, float px, float py, float pz, float uu, float vv) {
-            v[i].x = px; v[i].y = py; v[i].z = pz;
-            v[i].color = col; v[i].u = uu; v[i].v = vv;
-        };
-        set(0, x0, y0_, z0, u0, v1); set(1, x1, y1_, z1, u0, v0);
-        set(2, x2, y2, z2, u1, v0); set(3, x3, y3, z3, u1, v1);
-        out.PushQuad(v);
-        set(0, x3, y3, z3, u1, v1); set(1, x2, y2, z2, u1, v0);
-        set(2, x1, y1_, z1, u0, v0); set(3, x0, y0_, z0, u0, v1);
+        // Vertex order: 0 top-near, 1 top-far, 2 bot-far, 3 bot-near in table
+        // UV: V follows Y (upright): top→v0, bottom→v1
+        float uu[4] = {u0, u1, u1, u0};
+        float vv[4] = {v0, v0, v1, v1};
+        if (back) { // PushBackQuads swaps U
+            uu[0]=u1; uu[1]=u0; uu[2]=u0; uu[3]=u1;
+        }
+        for (int i = 0; i < 4; ++i) {
+            v[i].x = fx + p[i*3+0]*s;
+            v[i].y = fy + p[i*3+1]*s;
+            v[i].z = fz + p[i*3+2]*s;
+            v[i].color = col;
+            v[i].u = uu[i];
+            v[i].v = vv[i];
+        }
         out.PushQuad(v);
     };
-
-    const uint8_t cls = mat.prop01();
-    if (cls == 4) {
-        // Cane: axis-aligned planes through cell center (binary kCanePos style)
-        // Plane on X (vary Z), plane on Z (vary X) — full width
-        pushTwoSided(ox + 1.f, y1, oz + 1.f,  ox, y1, oz,
-                     ox, y0, oz,  ox + 1.f, y0, oz + 1.f);
-        pushTwoSided(ox + 1.f, y1, oz,  ox, y1, oz + 1.f,
-                     ox, y0, oz + 1.f,  ox + 1.f, y0, oz);
-    } else {
-        // Cross: diagonals (binary kCrossPos — inset to center ±)
-        // Diagonal 1: (1,y,0.5) → (0,y,0.5) wait — classic X plant:
-        // corners (1,1,0.5)-(0,1,0.5)-(0,0,0.5)-(1,0,0.5) is not diagonal.
-        // True diagonals:
-        pushTwoSided(ox + 1.f, y1, oz + 1.f,  ox, y1, oz,
-                     ox, y0, oz,  ox + 1.f, y0, oz + 1.f);
-        pushTwoSided(ox, y1, oz + 1.f,  ox + 1.f, y1, oz,
-                     ox + 1.f, y0, oz,  ox, y0, oz + 1.f);
-    }
+    // Two quads, each two-sided (front + back with mirrored U)
+    pushQuad(pos, false);
+    pushQuad(pos, true);
+    pushQuad(pos + 12, false);
+    pushQuad(pos + 12, true);
 }
 
 void RegionMesher::AddTorch(MeshBuffer& out, GridData& grid, int x, int y, int z,
@@ -676,81 +795,102 @@ void RegionMesher::AddTorch(MeshBuffer& out, GridData& grid, int x, int y, int z
     }
 }
 
-// AddLadder @ 0x8dc50 — thin plane against support face (state&7 binary face).
-// Light sampled toward open side of the cell.
+
+// AddLadder @ 0x8dc50 — full face on the support wall (binary face = state&7).
+// Geometry is the wall face of the *neighbouring* support cell, offset 1/128 into ladder cell.
+// UV upright from mat Uzp/Vzp, cropped if support is a slab.
 void RegionMesher::AddLadder(MeshBuffer& out, GridData& grid, int x, int y, int z,
                              const Material& mat, const LightMap* lights) {
     int idx = grid.CoordToIndex(x, y, z);
     unsigned short st = (idx >= 0 && idx < (int)grid.cellStates.size()) ? grid.cellStates[idx] : 0;
-    int binFace = st & 7; // 0=XP 1=YP 2=ZP 3=XN 4=YN 5=ZN
-    float u0, v0, u1, v1;
-    FaceUV(mat, BinToOurFace(binFace <= 5 ? binFace : 0), u0, v0, u1, v1, st);
-    float fx = (float)x, fy = (float)y, fz = (float)z;
-    const float th = 3.f / 16.f; // ladder thickness toward cell interior
+    int binFace = st & 7;
+    // Only wall attaches (XP/XN/ZP/ZN); Y attaches ignored like binary default return
+    if (binFace == 1 || binFace == 4 || binFace > 5) return;
 
-    // Light from open side (opposite attach)
+    // Neighbour support cell + mesh origin (kiloblocks AddLadder)
+    int nx = x, nz = z;
+    float ox = (float)x, oz = (float)z;
     int lightOur = 0;
     switch (binFace) {
-        case 0: lightOur = 1; break; // attached +X wall → light from -X
-        case 3: lightOur = 0; break;
-        case 2: lightOur = 5; break;
-        case 5: lightOur = 4; break;
-        case 1: lightOur = 3; break;
-        case 4: lightOur = 2; break;
-        default: lightOur = 0; break;
+        case 0: // XP support → ladder draws on -X of support = near x (into cell from +X wall)
+            nx = x + 1; ox = (float)x + 1.f - 1.f/128.f; lightOur = 1; break;
+        case 3: // XN support
+            nx = x - 1; ox = (float)x + 1.f/128.f; lightOur = 0; break;
+        case 2: // ZP support
+            nz = z + 1; oz = (float)z + 1.f - 1.f/128.f; lightOur = 5; break;
+        case 5: // ZN support
+            nz = z - 1; oz = (float)z + 1.f/128.f; lightOur = 4; break;
+        default: return;
     }
     uint32_t col = FaceColor(lights, x, y, z, lightOur);
 
-    // Two-sided thin quad
-    auto pushPlane = [&](float x0, float y0, float z0, float x1, float y1, float z1,
+    float u0, v0, u1, v1;
+    Texture::TileUV((int)mat.raw[0x0e], (int)mat.raw[0x14], u0, v0, u1, v1);
+
+    // Full vertical plane covering the ladder cell face toward the wall
+    float fy = (float)y;
+    // Optional: shorten UV/geometry if support is slab
+    float y0 = fy, y1 = fy + 1.f;
+    int nidx = grid.CoordToIndex(nx, y, nz);
+    if (nidx >= 0) {
+        unsigned char nt = grid.cellTypes[nidx];
+        const Material* nm = grid.GetMaterial((int)nt);
+        if (nm && nm->prop01() == 0) {
+            int ht = (int)nm->height();
+            if (ht > 0 && ht < 16) {
+                unsigned short ns = grid.cellStates[nidx];
+                bool up = (ns & 4) != 0;
+                if (!up) {
+                    y1 = fy + ht / 16.f;
+                    // crop V: keep bottom of tile
+                    float frac = ht / 16.f;
+                    v0 = v1 + (v0 - v1) * frac;
+                } else {
+                    y0 = fy + (16 - ht) / 16.f;
+                    float frac = ht / 16.f;
+                    v1 = v0 + (v1 - v0) * frac;
+                }
+            }
+        }
+    }
+
+    auto pushPlane = [&](float x0, float y0_, float z0, float x1, float y1_, float z1,
                          float x2, float y2, float z2, float x3, float y3, float z3) {
         PCT1Vertex v[4];
         auto set = [&](int i, float px, float py, float pz, float uu, float vv) {
             v[i].x = px; v[i].y = py; v[i].z = pz;
             v[i].color = col; v[i].u = uu; v[i].v = vv;
         };
-        set(0, x0, y0, z0, u0, v1); set(1, x1, y1, z1, u0, v0);
-        set(2, x2, y2, z2, u1, v0); set(3, x3, y3, z3, u1, v1);
+        // upright: top edge v0, bottom v1
+        set(0, x0, y1_, z0, u0, v0); set(1, x1, y1_, z1, u1, v0);
+        set(2, x2, y0_, z2, u1, v1); set(3, x3, y0_, z3, u0, v1);
         out.PushQuad(v);
-        set(0, x3, y3, z3, u1, v1); set(1, x2, y2, z2, u1, v0);
-        set(2, x1, y1, z1, u0, v0); set(3, x0, y0, z0, u0, v1);
+        set(0, x3, y0_, z3, u0, v1); set(1, x2, y0_, z2, u1, v1);
+        set(2, x1, y1_, z1, u1, v0); set(3, x0, y1_, z0, u0, v0);
         out.PushQuad(v);
     };
 
     switch (binFace) {
-        case 0: // XP support → plane near x+1
-            pushPlane(fx + 1.f - th, fy + 1.f, fz,  fx + 1.f - th, fy + 1.f, fz + 1.f,
-                      fx + 1.f - th, fy, fz + 1.f,  fx + 1.f - th, fy, fz);
+        case 0: // plane near +X of ladder cell (against support at x+1)
+            pushPlane(ox, y1, (float)z,  ox, y1, (float)z+1.f,
+                      ox, y0, (float)z+1.f, ox, y0, (float)z);
             break;
-        case 3: // XN support → plane near x
-            pushPlane(fx + th, fy + 1.f, fz + 1.f,  fx + th, fy + 1.f, fz,
-                      fx + th, fy, fz,  fx + th, fy, fz + 1.f);
+        case 3:
+            pushPlane(ox, y1, (float)z+1.f, ox, y1, (float)z,
+                      ox, y0, (float)z, ox, y0, (float)z+1.f);
             break;
-        case 2: // ZP support → plane near z+1
-            pushPlane(fx + 1.f, fy + 1.f, fz + 1.f - th,  fx, fy + 1.f, fz + 1.f - th,
-                      fx, fy, fz + 1.f - th,  fx + 1.f, fy, fz + 1.f - th);
+        case 2:
+            pushPlane((float)x+1.f, y1, oz,  (float)x, y1, oz,
+                      (float)x, y0, oz, (float)x+1.f, y0, oz);
             break;
-        case 5: // ZN support → plane near z
-            pushPlane(fx, fy + 1.f, fz + th,  fx + 1.f, fy + 1.f, fz + th,
-                      fx + 1.f, fy, fz + th,  fx, fy, fz + th);
-            break;
-        case 1: // YP (rare) — floor-ceiling style
-            pushPlane(fx, fy + 1.f - th, fz,  fx, fy + 1.f - th, fz + 1.f,
-                      fx + 1.f, fy + 1.f - th, fz + 1.f,  fx + 1.f, fy + 1.f - th, fz);
-            break;
-        case 4: // YN
-            pushPlane(fx, fy + th, fz + 1.f,  fx, fy + th, fz,
-                      fx + 1.f, fy + th, fz,  fx + 1.f, fy + th, fz + 1.f);
-            break;
-        default:
-            pushPlane(fx + th, fy + 1.f, fz,  fx + th, fy + 1.f, fz + 1.f,
-                      fx + th, fy, fz + 1.f,  fx + th, fy, fz);
+        case 5:
+            pushPlane((float)x, y1, oz,  (float)x+1.f, y1, oz,
+                      (float)x+1.f, y0, oz, (float)x, y0, oz);
             break;
     }
 }
 
-// AddBlockFace @ 0x877a0 — full geometry for BMT 0,5,6,7,8,9,10.
-// No subU/subV. Torch (BMT 2) handled by AddTorch. Units: world floats.
+
 static bool CanFenceConnect(const Material* m) {
     if (!m) return false;
     uint8_t bmt = m->prop01();
@@ -769,318 +909,202 @@ void RegionMesher::AddBlockFace(MeshBuffer& out, GridData& grid, int x, int y, i
     int idx = grid.CoordToIndex(x, y, z);
     unsigned short st = (idx >= 0 && idx < (int)grid.cellStates.size()) ? grid.cellStates[idx] : 0;
     uint8_t cls = mat.prop01();
-    float u0, v0, u1, v1;
-    FaceUV(mat, ourFace, u0, v0, u1, v1, st);
     uint32_t col = FaceColor(lights, x, y, z, ourFace);
     float fx = (float)x, fy = (float)y, fz = (float)z;
-    int uvRot = 0;
-    if ((mat.uvr() & 2) != 0 && (ourFace == 2 || ourFace == 3))
-        uvRot = UvrTableFacing((int)st & 3, mat.uvr()) | 4;
+    int binFace = OurToBin(ourFace);
 
-    auto emitBoxFace = [&](float x0, float y0, float z0, float x1, float y1, float z1,
-                           int face, uint32_t c) {
-        EmitAxisFace(out, x0, y0, z0, x1, y1, z1, face, u0, v0, u1, v1, c, uvRot);
+    auto emitBox = [&](const int* b) {
+        float uv[8];
+        float u0,v0,u1,v1;
+        BoxCropUV(mat, binFace, b, u0, v0, u1, v1, uv);
+        EmitBoxOurFace(out, fx, fy, fz, b, ourFace, uv, col);
     };
 
-    // ---- BMT 0: solid / slab ----
+    // ---- BMT 0 solid / slab — crop V on sides when partial ----
     if (cls == 0) {
         int ht = (int)mat.height();
         if (ht <= 0 || ht > 16) ht = 16;
         const bool upside = (st & 4) != 0;
-        if (ht >= 0x10) {
+        int b[6] = {0, 0, 0, 128, 128, 128};
+        if (ht < 16) {
+            if (!upside) {
+                b[4] = ht * 8;
+            } else {
+                b[1] = (16 - ht) * 8;
+            }
+        }
+        float u0,v0,u1,v1;
+        float uv[8];
+        if (ht >= 16) {
+            FaceUV(mat, ourFace, u0, v0, u1, v1, st);
+            int uvRot = 0;
+            if ((mat.uvr() & 2) != 0 && (ourFace == 2 || ourFace == 3))
+                uvRot = UvrTableFacing((int)st & 3, mat.uvr()) | 4;
             EmitFace(out, x, y, z, ourFace, u0, v0, u1, v1, col, uvRot);
-            return;
+        } else {
+            BoxCropUV(mat, binFace, b, u0, v0, u1, v1, uv);
+            // UVR Y-face special still via EmitFace path for full; partial uses crop
+            EmitBoxOurFace(out, fx, fy, fz, b, ourFace, uv, col);
         }
-        float y0 = fy;
-        float y1 = fy + (float)ht / 16.f;
-        if (upside) {
-            y1 = fy + 1.f;
-            y0 = y1 - (float)ht / 16.f;
-        }
-        float su0 = u0, sv0 = v0, su1 = u1, sv1 = v1;
-        if (ourFace == 0 || ourFace == 1 || ourFace == 4 || ourFace == 5) {
-            const float frac = (float)ht / 16.f;
-            if (!upside) sv0 = v1 + (v0 - v1) * frac;
-            else sv1 = v0 + (v1 - v0) * frac;
-        }
-        EmitAxisFace(out, fx, y0, fz, fx + 1.f, y1, fz + 1.f,
-                     ourFace, su0, sv0, su1, sv1, col, uvRot);
         return;
     }
 
-    // ---- BMT 5: fence — post 6..10/16 + dual rails to connectable neighbours ----
+    // ---- BMT 5 fence: post + rails with cropped UV ----
     if (cls == 5) {
-        const float p0 = 6.f / 16.f, p1 = 10.f / 16.f;
-        const float railY[2][2] = {{6.f / 16.f, 9.f / 16.f}, {12.f / 16.f, 15.f / 16.f}};
-        auto neighConnect = [&](int nx, int ny, int nz) -> bool {
+        auto neigh = [&](int nx, int ny, int nz) {
             int ni = grid.CoordToIndex(nx, ny, nz);
             if (ni < 0) return false;
             unsigned char nt = grid.cellTypes[ni];
-            if (nt == 0) return false;
-            // Live neighbour rule + state connection bits (st bits used by some gens)
-            if (CanFenceConnect(grid.GetMaterial((int)nt))) return true;
-            return false;
+            return nt != 0 && CanFenceConnect(grid.GetMaterial((int)nt));
         };
-        // Post: emit on every face pass (thin box sides)
-        if (ourFace == 0)
-            emitBoxFace(fx + p1, fy, fz + p0, fx + p1, fy + 1.f, fz + p1, ourFace, col);
-        else if (ourFace == 1)
-            emitBoxFace(fx + p0, fy, fz + p0, fx + p0, fy + 1.f, fz + p1, ourFace, col);
-        else if (ourFace == 4)
-            emitBoxFace(fx + p0, fy, fz + p1, fx + p1, fy + 1.f, fz + p1, ourFace, col);
-        else if (ourFace == 5)
-            emitBoxFace(fx + p0, fy, fz + p0, fx + p1, fy + 1.f, fz + p0, ourFace, col);
-        else if (ourFace == 2)
-            emitBoxFace(fx + p0, fy + 1.f, fz + p0, fx + p1, fy + 1.f, fz + p1, ourFace, col);
-        else if (ourFace == 3)
-            emitBoxFace(fx + p0, fy, fz + p0, fx + p1, fy, fz + p1, ourFace, col);
-
-        auto emitRail = [&](float x0, float y0, float z0, float x1, float y1, float z1) {
-            for (int f = 0; f < 6; ++f)
-                EmitAxisFace(out, x0, y0, z0, x1, y1, z1, f, u0, v0, u1, v1, col, 0);
-        };
-        // Rails owned by +X / +Z passes only
-        if (ourFace == 0) {
-            if (neighConnect(x + 1, y, z) || (st & 1)) {
-                for (int r = 0; r < 2; ++r)
-                    emitRail(fx + p1, fy + railY[r][0], fz + p0,
-                             fx + 1.f, fy + railY[r][1], fz + p1);
-            }
-            if (neighConnect(x - 1, y, z) || (st & 4)) {
-                for (int r = 0; r < 2; ++r)
-                    emitRail(fx, fy + railY[r][0], fz + p0,
-                             fx + p0, fy + railY[r][1], fz + p1);
-            }
-        } else if (ourFace == 4) {
-            if (neighConnect(x, y, z + 1) || (st & 2)) {
-                for (int r = 0; r < 2; ++r)
-                    emitRail(fx + p0, fy + railY[r][0], fz + p1,
-                             fx + p1, fy + railY[r][1], fz + 1.f);
-            }
-            if (neighConnect(x, y, z - 1) || (st & 8)) {
-                for (int r = 0; r < 2; ++r)
-                    emitRail(fx + p0, fy + railY[r][0], fz,
-                             fx + p1, fy + railY[r][1], fz + p0);
+        // Post 0x38..0x48 (6/16..10/16)
+        const int post[6] = {0x38, 0, 0x38, 0x48, 0x80, 0x48};
+        emitBox(post);
+        // Rails: only from +X/+Z ownership faces to avoid double
+        const int barY0[2] = {0x30, 0x60}; // 6/16 and 12/16 in 1/8? 0x30/8=6, 0x48/8=9
+        // kiloblocks kFenceBars: {48,64} and {112,128} in 1/128 → y 48..64 and 112..128
+        if (ourFace == 0 || ourFace == 4) {
+            bool xp = neigh(x+1,y,z) || (st & 1);
+            bool xn = neigh(x-1,y,z) || (st & 4);
+            bool zp = neigh(x,y,z+1) || (st & 2);
+            bool zn = neigh(x,y,z-1) || (st & 8);
+            for (int bar = 0; bar < 2; ++bar) {
+                int y0 = (bar == 0) ? 48 : 112;
+                int y1 = (bar == 0) ? 64 : 128;
+                if (ourFace == 0) {
+                    if (xp) { int b[6] = {0x48, y0, 0x38, 0x80, y1, 0x48}; emitBox(b); }
+                    if (xn) { int b[6] = {0, y0, 0x38, 0x38, y1, 0x48}; emitBox(b); }
+                } else {
+                    if (zp) { int b[6] = {0x38, y0, 0x48, 0x48, y1, 0x80}; emitBox(b); }
+                    if (zn) { int b[6] = {0x38, y0, 0, 0x48, y1, 0x38}; emitBox(b); }
+                }
             }
         }
         return;
     }
 
-    // ---- BMT 6: stairs — two half-slabs, dir=state&3, upper=state&4 ----
+    // ---- BMT 6 stairs ----
     if (cls == 6) {
-        int facing = st & 3;
-        bool upside = (st & 4) != 0;
-        float yLow0 = upside ? fy + 0.5f : fy;
-        float yLow1 = yLow0 + 0.5f;
-        float yHigh0 = upside ? fy : fy + 0.5f;
-        float yHigh1 = yHigh0 + 0.5f;
-        // High step occupies +Z/+X half depending on facing
-        // facing 0=+Z high, 1=-Z high, 2=+X high, 3=-X high
-        auto emitSlab = [&](float x0, float y0, float z0, float x1, float y1, float z1) {
-            EmitAxisFace(out, x0, y0, z0, x1, y1, z1, ourFace, u0, v0, u1, v1, col, uvRot);
-        };
-        if (ourFace == 2 || ourFace == 3) {
-            // Top/bottom: always emit both step tops as separate rects on Y faces
-            if (ourFace == 2) {
-                // low step top
-                if (!upside)
-                    emitSlab(fx, yLow1, fz, fx + 1.f, yLow1, fz + 1.f);
-                else
-                    emitSlab(fx, yHigh1, fz, fx + 1.f, yHigh1, fz + 1.f);
-                // high step top region only on the high half
-                if (facing == 0) emitSlab(fx, yHigh1, fz + 0.5f, fx + 1.f, yHigh1, fz + 1.f);
-                else if (facing == 1) emitSlab(fx, yHigh1, fz, fx + 1.f, yHigh1, fz + 0.5f);
-                else if (facing == 2) emitSlab(fx + 0.5f, yHigh1, fz, fx + 1.f, yHigh1, fz + 1.f);
-                else emitSlab(fx, yHigh1, fz, fx + 0.5f, yHigh1, fz + 1.f);
-            } else {
-                // bottom face
-                emitSlab(fx, yLow0, fz, fx + 1.f, yLow0, fz + 1.f);
-            }
-            return;
+        int dir = st & 3; // 0=+Z 1=-Z 2=+X 3=-X
+        bool upper = (st & 4) != 0;
+        // Two boxes: lower full-footprint half, upper half-footprint step
+        int low[6] = {0, 0, 0, 128, 64, 128};
+        int high[6] = {0, 64, 0, 128, 128, 128};
+        if (upper) {
+            low[1] = 64; low[4] = 128;
+            high[1] = 0; high[4] = 64;
         }
-        // Vertical faces: full low slab + high slab on high side
-        // Always draw low half
-        emitSlab(fx, yLow0, fz, fx + 1.f, yLow1, fz + 1.f);
-        bool highSide = false;
-        if (facing == 0 && ourFace == 4) highSide = true;
-        if (facing == 1 && ourFace == 5) highSide = true;
-        if (facing == 2 && ourFace == 0) highSide = true;
-        if (facing == 3 && ourFace == 1) highSide = true;
-        // Side faces adjacent to high half also need the upper step silhouette
-        bool sideOfHigh = false;
-        if (facing == 0 || facing == 1) {
-            // high varies Z → ±X faces see both halves
-            if (ourFace == 0 || ourFace == 1) sideOfHigh = true;
-        } else {
-            if (ourFace == 4 || ourFace == 5) sideOfHigh = true;
-        }
-        if (highSide || sideOfHigh) {
-            if (facing == 0)
-                emitSlab(fx, yHigh0, fz + 0.5f, fx + 1.f, yHigh1, fz + 1.f);
-            else if (facing == 1)
-                emitSlab(fx, yHigh0, fz, fx + 1.f, yHigh1, fz + 0.5f);
-            else if (facing == 2)
-                emitSlab(fx + 0.5f, yHigh0, fz, fx + 1.f, yHigh1, fz + 1.f);
-            else
-                emitSlab(fx, yHigh0, fz, fx + 0.5f, yHigh1, fz + 1.f);
-        }
+        // High step occupies half in dir
+        if (dir == 0) { high[2] = 64; high[5] = 128; }      // +Z
+        else if (dir == 1) { high[2] = 0; high[5] = 64; }   // -Z
+        else if (dir == 2) { high[0] = 64; high[3] = 128; }  // +X
+        else { high[0] = 0; high[3] = 64; }                  // -X
+        emitBox(low);
+        emitBox(high);
         return;
     }
 
-    // ---- BMT 7: door — thin panel; open bit 0x08 swings 90° ----
+    // ---- BMT 7 door — panel on kDoorFace[st&0xf], thin 3/16 ----
     if (cls == 7) {
-        static const int kDoorFace[16] = {
-            2, 3, 5, 0, 2, 3, 5, 0, 3, 5, 0, 2, 0, 2, 3, 5
-        };
-        int cfg = st & 0xf;
-        int panelBin = kDoorFace[cfg];
+        int panelBin = kDoorFaceBin[st & 0xf];
         int panelOur = BinToOurFace(panelBin);
-        bool open = (st & 8) != 0;
-        bool upper = (st & 4) != 0; // upper half of double door
-        (void)upper;
-        const float th = 3.f / 16.f;
-        // Closed: panel on panelOur; open: rotate to adjacent axis
-        int drawOur = panelOur;
-        if (open) {
-            // Swing: XP↔ZP style — map to perpendicular
-            static const int kSwing[6] = { 4, 5, 0, 1, 1, 0 }; // rough
-            // Use facing bits: dir = st&3, open shifts
-            int dir = st & 3;
-            if (st & 4) dir = (dir + 1) & 3;
-            else dir = (dir + 3) & 3;
-            static const int kDirOur[4] = { 4, 5, 0, 1 }; // +Z -Z +X -X
-            drawOur = kDirOur[dir];
+        // Only emit faces that belong to the thin panel AABB (avoid phantoms)
+        const int th = 24; // 3/16 * 128
+        int b[6] = {0, 0, 0, 128, 128, 128};
+        switch (panelBin) {
+            case 0: b[0] = 128 - th; b[3] = 128; break; // XP
+            case 3: b[0] = 0; b[3] = th; break;         // XN
+            case 2: b[2] = 128 - th; b[5] = 128; break; // ZP
+            case 5: b[2] = 0; b[5] = th; break;         // ZN
+            default: break;
         }
-        if (ourFace != drawOur && ourFace != (drawOur ^ 1) &&
-            !(ourFace <= 1 && drawOur <= 1) && !(ourFace >= 4 && drawOur >= 4)) {
-            // Still emit on the actual panel plane only (both sides via two-sided)
-        }
-        // Emit thin box on drawOur plane
-        if (drawOur == 0) { // +X
-            emitBoxFace(fx + 1.f - th, fy, fz, fx + 1.f, fy + 1.f, fz + 1.f, ourFace, col);
-        } else if (drawOur == 1) {
-            emitBoxFace(fx, fy, fz, fx + th, fy + 1.f, fz + 1.f, ourFace, col);
-        } else if (drawOur == 4) {
-            emitBoxFace(fx, fy, fz + 1.f - th, fx + 1.f, fy + 1.f, fz + 1.f, ourFace, col);
-        } else if (drawOur == 5) {
-            emitBoxFace(fx, fy, fz, fx + 1.f, fy + 1.f, fz + th, ourFace, col);
-        } else {
-            EmitFace(out, x, y, z, ourFace, u0, v0, u1, v1, col, uvRot);
-        }
+        // Emit all 6 sides of thin panel with crop (only non-degenerate)
+        emitBox(b);
+        (void)panelOur;
         return;
     }
 
-    // ---- BMT 8: lamp — small box attached by state&7 ----
+    // ---- BMT 8 lamp ----
     if (cls == 8) {
         int attach = st & 7;
-        float w = (float)mat.sizeW(); if (w <= 0.f) w = 6.f;
-        float h = (float)mat.sizeH(); if (h <= 0.f) h = 6.f;
-        if (w > 16.f) w = 16.f;
-        if (h > 16.f) h = 16.f;
-        float hw = w / 32.f; // half width in cells
-        float hh = h / 16.f;
-        float x0, y0, z0, x1, y1, z1;
-        // Default center hanging
-        x0 = fx + 0.5f - hw; x1 = fx + 0.5f + hw;
-        z0 = fz + 0.5f - hw; z1 = fz + 0.5f + hw;
-        y0 = fy + (1.f - hh) * 0.5f; y1 = y0 + hh;
-        switch (attach) {
-            case 0: // XP wall
-                x0 = fx + 1.f - hw * 2.f; x1 = fx + 1.f;
-                y0 = fy + (1.f - hh) * 0.5f; y1 = y0 + hh;
-                break;
-            case 3: // XN
-                x0 = fx; x1 = fx + hw * 2.f;
-                y0 = fy + (1.f - hh) * 0.5f; y1 = y0 + hh;
-                break;
-            case 2: // ZP
-                z0 = fz + 1.f - hw * 2.f; z1 = fz + 1.f;
-                y0 = fy + (1.f - hh) * 0.5f; y1 = y0 + hh;
-                break;
-            case 5: // ZN
-                z0 = fz; z1 = fz + hw * 2.f;
-                y0 = fy + (1.f - hh) * 0.5f; y1 = y0 + hh;
-                break;
-            case 1: // YP ceiling
-                y1 = fy + 1.f; y0 = y1 - hh;
-                break;
-            case 4: // YN floor
-                y0 = fy; y1 = fy + hh;
-                break;
-            default:
-                break;
-        }
-        emitBoxFace(x0, y0, z0, x1, y1, z1, ourFace, col);
+        int w = (int)mat.sizeW();
+        int h = (int)mat.sizeH();
+        int b[6];
+        LampBox128(b, attach, w, h);
+        emitBox(b);
         return;
     }
 
-    // ---- BMT 9: gate — post pair + swinging panel ----
+    // ---- BMT 9 gate — kiloblocks AddGateFace state bits ----
+    // bit0: orientation (0 = posts on X ends / bars along Z; 1 = posts on Z ends)
+    // bit1: open; bit2: open side
     if (cls == 9) {
-        const float p0 = 6.f / 16.f, p1 = 10.f / 16.f;
-        int facing = st & 3;
-        bool open = (st & 8) != 0;
-        // Posts always
-        if (ourFace == 0 || ourFace == 1 || ourFace == 2 || ourFace == 3 ||
-            ourFace == 4 || ourFace == 5) {
-            // Two posts at ends along facing axis
-            if (facing <= 1) {
-                // posts on ±X
-                emitBoxFace(fx + p0, fy, fz + p0, fx + p1, fy + 1.f, fz + p1, ourFace, col);
-                emitBoxFace(fx + 1.f - p1, fy, fz + p0, fx + 1.f - p0, fy + 1.f, fz + p1, ourFace, col);
-            } else {
-                emitBoxFace(fx + p0, fy, fz + p0, fx + p1, fy + 1.f, fz + p1, ourFace, col);
-                emitBoxFace(fx + p0, fy, fz + 1.f - p1, fx + p1, fy + 1.f, fz + 1.f - p0, ourFace, col);
-            }
+        auto box = [&](int x0, int y0, int z0, int x1, int y1, int z1) {
+            int b[6] = {x0,y0,z0,x1,y1,z1};
+            emitBox(b);
+        };
+        if (!(st & 1)) {
+            box(0x70, 0, 0x38, 0x80, 0x80, 0x48);
+            box(0, 0, 0x38, 0x10, 0x80, 0x48);
+        } else {
+            box(0x38, 0, 0x70, 0x48, 0x80, 0x80);
+            box(0x38, 0, 0, 0x48, 0x80, 0x10);
         }
-        // Panel between posts
-        const float th = 2.f / 16.f;
-        if (!open) {
-            if (facing <= 1) {
-                // panel in XZ mid along Z thickness
-                emitBoxFace(fx + p1, fy + 0.25f, fz + 0.5f - th,
-                            fx + 1.f - p1, fy + 0.875f, fz + 0.5f + th, ourFace, col);
+        if (st & 2) {
+            // open wings at posts
+            const bool lo = !(st & 4);
+            const int a0 = lo ? 0x68 : 8, a1 = lo ? 0x78 : 0x18;
+            const int r0 = lo ? 0x48 : 0x18, r1 = lo ? 0x68 : 0x38;
+            if (!(st & 1)) {
+                box(0, 0x10, a0, 0x10, 0x80, a1);
+                box(0, 0x10, r0, 0x10, 0x20, r1);
+                box(0, 0x70, r0, 0x10, 0x80, r1);
+                box(0x70, 0x10, a0, 0x80, 0x80, a1);
+                box(0x70, 0x10, r0, 0x80, 0x20, r1);
+                box(0x70, 0x70, r0, 0x80, 0x80, r1);
             } else {
-                emitBoxFace(fx + 0.5f - th, fy + 0.25f, fz + p1,
-                            fx + 0.5f + th, fy + 0.875f, fz + 1.f - p1, ourFace, col);
+                box(a0, 0x10, 0x70, a1, 0x80, 0x80);
+                box(r0, 0x10, 0x70, r1, 0x20, 0x80);
+                box(r0, 0x70, 0x70, r1, 0x80, 0x80);
+                box(a0, 0x10, 0, a1, 0x80, 0x10);
+                box(r0, 0x10, 0, r1, 0x20, 0x10);
+                box(r0, 0x70, 0, r1, 0x80, 0x10);
             }
         } else {
-            // Open: panel swings to side
-            if (facing <= 1) {
-                emitBoxFace(fx + p1, fy + 0.25f, fz + p0,
-                            fx + p1 + th, fy + 0.875f, fz + p1, ourFace, col);
+            // closed panel between posts
+            if (!(st & 1)) {
+                box(0x10, 0x10, 0x38, 0x70, 0x80, 0x48);
             } else {
-                emitBoxFace(fx + p0, fy + 0.25f, fz + p1,
-                            fx + p1, fy + 0.875f, fz + p1 + th, ourFace, col);
+                box(0x38, 0x10, 0x10, 0x48, 0x80, 0x70);
             }
         }
         return;
     }
 
-    // ---- BMT 10: trapdoor / roof window ----
+    // ---- BMT 10 trapdoor / roof window ----
     if (cls == 10) {
         int facing = st & 3;
         bool open = (st & 8) != 0;
-        bool top = (st & 4) != 0; // flush to ceiling when closed
-        const float th = 3.f / 16.f;
+        bool top = (st & 4) != 0;
+        const int th = 24; // 3/16*128
+        int b[6] = {0,0,0,128,128,128};
         if (!open) {
-            float y0 = top ? (fy + 1.f - th) : fy;
-            float y1 = y0 + th;
-            emitBoxFace(fx, y0, fz, fx + 1.f, y1, fz + 1.f, ourFace, col);
+            if (top) { b[1] = 128 - th; b[4] = 128; }
+            else { b[1] = 0; b[4] = th; }
         } else {
-            // Open: vertical panel on facing side
-            if (facing == 0)
-                emitBoxFace(fx, fy, fz + 1.f - th, fx + 1.f, fy + 1.f, fz + 1.f, ourFace, col);
-            else if (facing == 1)
-                emitBoxFace(fx, fy, fz, fx + 1.f, fy + 1.f, fz + th, ourFace, col);
-            else if (facing == 2)
-                emitBoxFace(fx + 1.f - th, fy, fz, fx + 1.f, fy + 1.f, fz + 1.f, ourFace, col);
-            else
-                emitBoxFace(fx, fy, fz, fx + th, fy + 1.f, fz + 1.f, ourFace, col);
+            // Open to side by facing (not flip top/bottom)
+            if (facing == 0) { b[2] = 128 - th; b[5] = 128; }      // +Z
+            else if (facing == 1) { b[2] = 0; b[5] = th; }          // -Z
+            else if (facing == 2) { b[0] = 128 - th; b[3] = 128; }  // +X
+            else { b[0] = 0; b[3] = th; }                            // -X
         }
+        emitBox(b);
         return;
     }
 
     // Fallback
+    float u0,v0,u1,v1;
+    FaceUV(mat, ourFace, u0, v0, u1, v1, st);
     EmitFace(out, x, y, z, ourFace, u0, v0, u1, v1, col);
 }
 

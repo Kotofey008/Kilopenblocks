@@ -158,8 +158,11 @@ void GridData::SetCell(int x, int y, int z, unsigned char type, unsigned short s
     bool bit2000Changed = ((oldState ^ newState) & STATE_BIT_2000) != 0;
     bool bit3c0Changed  = ((oldState ^ newState) & STATE_BIT_3C0) != 0;
     bool levelChanged   = ((oldState ^ newState) & STATE_LEVEL_MASK) != 0;
-    // 0x4000 is hierarchy scheduling only — geometry uses type / fluid bits / level.
-    bool meshRelevant = typeChanged || bit2000Changed || bit3c0Changed || levelChanged;
+    // Geometry-bearing state: open/facing/upper/attach (low 4 bits + bit3),
+    // door/gate/trapdoor/stairs/lamp/torch orientation. Exclude hierarchy 0x4000/0x8000.
+    bool geomStateChanged = ((oldState ^ newState) & 0x3C0F) != 0;
+    // 0x4000 is hierarchy scheduling only — geometry uses type / fluid bits / level / orient.
+    bool meshRelevant = typeChanged || bit2000Changed || bit3c0Changed || levelChanged || geomStateChanged;
 
     if (meshRelevant) {
         // region[rx,rz] + 0x1f = 1  (XZ column)
@@ -770,39 +773,78 @@ int GridData::GetCellCollisionBoxArray(int cellIndex, CellAabb* out, int maxOut)
         return n;
     }
     if (cls == 7) {
-        int facing = st & 3;
-        if (st & 4) facing = (facing + 1) & 3;
+        // Panel on kDoorFace[st&0xf] (binary face → our AABB)
+        static const int kDoorFaceBin[16] = {2,3,5,0,2,3,5,0,3,5,0,2,0,2,3,5};
+        int panelBin = kDoorFaceBin[st & 0xf];
         float th = 3.f / 16.f;
-        if (facing == 0) push(ox, oy, oz, ox+1, oy+1, oz+th);
-        else if (facing == 1) push(ox, oy, oz+1-th, ox+1, oy+1, oz+1);
-        else if (facing == 2) push(ox, oy, oz, ox+th, oy+1, oz+1);
-        else push(ox+1-th, oy, oz, ox+1, oy+1, oz+1);
+        if (panelBin == 0) push(ox+1.f-th, oy, oz, ox+1, oy+1, oz+1);      // XP
+        else if (panelBin == 3) push(ox, oy, oz, ox+th, oy+1, oz+1);         // XN
+        else if (panelBin == 2) push(ox, oy, oz+1.f-th, ox+1, oy+1, oz+1);   // ZP
+        else if (panelBin == 5) push(ox, oy, oz, ox+1, oy+1, oz+th);         // ZN
+        else push(ox, oy, oz, ox+1, oy+1, oz+th);
         return n;
     }
     if (cls == 8) {
-        push(ox+4.f/16.f, oy+4.f/16.f, oz+4.f/16.f, ox+12.f/16.f, oy+12.f/16.f, oz+12.f/16.f);
+        // LampBox in cell units (attach = state&7, w/h from material 1/16)
+        int attach = st & 7;
+        float w = (float)m->sizeW(); if (w <= 0.f) w = 6.f;
+        float h = (float)m->sizeH(); if (h <= 0.f) h = 6.f;
+        if (w > 16.f) w = 16.f;
+        if (h > 16.f) h = 16.f;
+        float hw = w / 32.f; // half-width in cells (w is full width in 1/16)
+        float hh = h / 16.f;
+        float x0 = ox + 0.5f - hw, x1 = ox + 0.5f + hw;
+        float z0 = oz + 0.5f - hw, z1 = oz + 0.5f + hw;
+        float y0 = oy + (1.f - hh) * 0.5f, y1 = y0 + hh;
+        switch (attach) {
+            case 0: x0 = ox + 1.f - hh; x1 = ox + 1.f; y0 = oy + 0.5f - hw; y1 = oy + 0.5f + hw; z0 = oz + 0.5f - hw; z1 = oz + 0.5f + hw; break;
+            case 3: x0 = ox; x1 = ox + hh; y0 = oy + 0.5f - hw; y1 = oy + 0.5f + hw; z0 = oz + 0.5f - hw; z1 = oz + 0.5f + hw; break;
+            case 2: z0 = oz + 1.f - hh; z1 = oz + 1.f; y0 = oy + 0.5f - hw; y1 = oy + 0.5f + hw; x0 = ox + 0.5f - hw; x1 = ox + 0.5f + hw; break;
+            case 5: z0 = oz; z1 = oz + hh; y0 = oy + 0.5f - hw; y1 = oy + 0.5f + hw; x0 = ox + 0.5f - hw; x1 = ox + 0.5f + hw; break;
+            case 1: y1 = oy + 1.f; y0 = y1 - hh; break;
+            case 4: y0 = oy; y1 = oy + hh; break;
+            default: break;
+        }
+        push(x0, y0, z0, x1, y1, z1);
         return n;
     }
     if (cls == 9) {
-        push(ox + 6.f/16.f, oy, oz + 6.f/16.f, ox + 10.f/16.f, oy + 1.f, oz + 10.f/16.f);
-        int facing = st & 3;
-        if (facing <= 1)
-            push(ox, oy + 5.f/16.f, oz + 6.f/16.f, ox+1, oy + 12.f/16.f, oz + 10.f/16.f);
-        else
-            push(ox + 6.f/16.f, oy + 5.f/16.f, oz, ox + 10.f/16.f, oy + 12.f/16.f, oz+1);
+        // Gate: bit0 axis, bit1 open, bit2 open side — match AddGateFace posts/panel
+        if (!(st & 1)) {
+            push(ox + 14.f/16.f, oy, oz + 6.f/16.f, ox + 1.f, oy + 1.f, oz + 10.f/16.f);
+            push(ox, oy, oz + 6.f/16.f, ox + 2.f/16.f, oy + 1.f, oz + 10.f/16.f);
+            if (st & 2) {
+                // open wings approx
+                push(ox, oy + 2.f/16.f, oz + 12.f/16.f, ox + 2.f/16.f, oy + 1.f, oz + 15.f/16.f);
+                push(ox + 14.f/16.f, oy + 2.f/16.f, oz + 12.f/16.f, ox + 1.f, oy + 1.f, oz + 15.f/16.f);
+            } else {
+                push(ox + 2.f/16.f, oy + 2.f/16.f, oz + 6.f/16.f, ox + 14.f/16.f, oy + 1.f, oz + 10.f/16.f);
+            }
+        } else {
+            push(ox + 6.f/16.f, oy, oz + 14.f/16.f, ox + 10.f/16.f, oy + 1.f, oz + 1.f);
+            push(ox + 6.f/16.f, oy, oz, ox + 10.f/16.f, oy + 1.f, oz + 2.f/16.f);
+            if (st & 2) {
+                push(ox + 12.f/16.f, oy + 2.f/16.f, oz + 14.f/16.f, ox + 15.f/16.f, oy + 1.f, oz + 1.f);
+                push(ox + 12.f/16.f, oy + 2.f/16.f, oz, ox + 15.f/16.f, oy + 1.f, oz + 2.f/16.f);
+            } else {
+                push(ox + 6.f/16.f, oy + 2.f/16.f, oz + 2.f/16.f, ox + 10.f/16.f, oy + 1.f, oz + 14.f/16.f);
+            }
+        }
         return n;
     }
     if (cls == 10) {
+        // open = bit8, top = bit4, facing = bits 0-1 (match mesh)
         int facing = st & 3;
-        bool open = (st & 4) != 0;
+        bool open = (st & 8) != 0;
+        bool top = (st & 4) != 0;
         float th = 3.f / 16.f;
         if (!open) {
-            float y0 = (st & 8) ? oy + 13.f/16.f : oy;
+            float y0 = top ? (oy + 1.f - th) : oy;
             push(ox, y0, oz, ox+1, y0 + th, oz+1);
-        } else if (facing == 0) push(ox, oy, oz, ox+1, oy+1, oz+th);
-        else if (facing == 1) push(ox, oy, oz+1-th, ox+1, oy+1, oz+1);
-        else if (facing == 2) push(ox, oy, oz, ox+th, oy+1, oz+1);
-        else push(ox+1-th, oy, oz, ox+1, oy+1, oz+1);
+        } else if (facing == 0) push(ox, oy, oz+1.f-th, ox+1, oy+1, oz+1);
+        else if (facing == 1) push(ox, oy, oz, ox+1, oy+1, oz+th);
+        else if (facing == 2) push(ox+1.f-th, oy, oz, ox+1, oy+1, oz+1);
+        else push(ox, oy, oz, ox+th, oy+1, oz+1);
         return n;
     }
     push(ox, oy, oz, ox+1, oy+1, oz+1);
@@ -843,30 +885,74 @@ bool GridData::ActivateCell(int cellIndex) {
         default: break;
     }
 
-    // Open-bit toggle (door / trapdoor / gate) @ 0xa1bc0
+    const Material* mat = GetMaterial((int)type);
+    const uint8_t bmt = mat ? mat->prop01() : 0;
+
+    // Gate BMT9: bit0 = axis, bit1 = open, bit2 = open side (kiloblocks ActivateCell)
+    if (bmt == 9) {
+        uint16_t tbit = (uint16_t)((st & 2) ? (st & ~2) : (st | 2));
+        uint16_t ns = (uint16_t)(tbit & ~4);
+        // When opening, bit2 picks side; without view dir keep previous side on close
+        if (tbit & 2) {
+            // default open side: preserve or clear — binary uses viewDir; keep bit2 as-is if was open
+            if (st & 2) ns = (uint16_t)(tbit | (st & 4));
+            else ns = tbit; // first open without forcing side
+        }
+        ns = (uint16_t)(ns | 0xC000);
+        SetCell(wx, wy, wz, type, ns);
+        // Stacked gates Y±1
+        for (int dy : {+1, -1}) {
+            for (int yy = wy + dy; ; yy += dy) {
+                int nidx = CoordToIndex(wx, yy, wz);
+                if (nidx < 0 || nidx >= (int)cellTypes.size()) break;
+                unsigned char nt = cellTypes[nidx];
+                const Material* nm = GetMaterial((int)nt);
+                if (!nm || nm->prop01() != 9) break;
+                unsigned short os = cellStates[nidx];
+                uint16_t ot = (uint16_t)((os & 2) ? (os & ~2) : (os | 2));
+                uint16_t on = (uint16_t)(ot & ~4);
+                if (ot & 2) on = (uint16_t)(ot | (ns & 4));
+                if (((on ^ ns) & 7) != 0) break;
+                SetCell(wx, yy, wz, nt, (uint16_t)(on | 0xC000));
+            }
+        }
+        return true;
+    }
+
+    // Door BMT7 / trapdoor BMT10: toggle open bit 0x08 (doorToggle)
+    if (bmt == 7 || bmt == 10) {
+        unsigned short newSt = (unsigned short)((st & 0x08) ? (st & ~0x08) : (st | 0x08));
+        newSt = (unsigned short)(newSt | 0xC000);
+        SetCell(wx, wy, wz, type, newSt);
+        if (bmt == 7) {
+            // Vertical door pair: matching panel face before toggle
+            static const int kDoorFaceBin[16] = {2,3,5,0,2,3,5,0,3,5,0,2,0,2,3,5};
+            const int f0 = kDoorFaceBin[st & 0xf];
+            const int f1 = kDoorFaceBin[newSt & 0xf];
+            auto tryPair = [&](int dy) {
+                for (int yy = wy + dy; ; yy += dy) {
+                    int nidx = CoordToIndex(wx, yy, wz);
+                    if (nidx < 0 || nidx >= (int)cellTypes.size()) break;
+                    unsigned char nt = cellTypes[nidx];
+                    const Material* nm = GetMaterial((int)nt);
+                    if (!nm || nm->prop01() != 7) break;
+                    unsigned short os = cellStates[nidx];
+                    if (kDoorFaceBin[os & 0xf] != f0) break;
+                    unsigned short nn = (unsigned short)((os & 0x08) ? (os & ~0x08) : (os | 0x08));
+                    if (kDoorFaceBin[nn & 0xf] != f1) break;
+                    SetCell(wx, yy, wz, nt, (unsigned short)(nn | 0xC000));
+                }
+            };
+            tryPair(+1);
+            tryPair(-1);
+        }
+        return true;
+    }
+
+    // Generic open-bit for any other active type still using bit8
     unsigned short newSt = (unsigned short)((st & 0x08) ? (st & ~0x08) : (st | 0x08));
     newSt = (unsigned short)(newSt | 0xC000);
     SetCell(wx, wy, wz, type, newSt);
-
-    // Vertical door pair (BMT==7): Y±1 halves with matching facing low bits
-    const Material* mat = GetMaterial((int)type);
-    if (mat && mat->prop01() == 7) {
-        auto togglePair = [&](int dy) {
-            int ny = wy + dy;
-            int nidx = CoordToIndex(wx, ny, wz);
-            if (nidx < 0 || nidx >= (int)cellTypes.size()) return;
-            unsigned char nt = cellTypes[nidx];
-            const Material* nm = GetMaterial((int)nt);
-            if (!nm || nm->prop01() != 7) return;
-            unsigned short ns = (nidx < (int)cellStates.size()) ? cellStates[nidx] : 0;
-            if ((ns & 7) != (st & 7)) return;
-            unsigned short nn = (unsigned short)((ns & 0x08) ? (ns & ~0x08) : (ns | 0x08));
-            nn = (unsigned short)(nn | 0xC000);
-            SetCell(wx, ny, wz, nt, nn);
-        };
-        togglePair(+1);
-        togglePair(-1);
-    }
     return true;
 }
 

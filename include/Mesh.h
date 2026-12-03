@@ -37,11 +37,11 @@ private:
 
 // RegionMesher mirrors Region::AddMesh @ 0x9b090.
 // Dispatch on Material[+0x01] (BMT class):
-//   1,4 → AddCross @ 0x8d750
-//   2   → AddTorch @ 0x8db10
+//   1,4 → AddCross (diagonal / cane) @ 0x8d750
+//   2   → AddTorch @ 0x8db10 (unchanged; kiloblocks torch not ported)
 //   3   → AddLadder @ 0x8dc50
-//   0,5,6,7,8,9,0xa → NeedFace* + AddBlockFace @ 0x877a0
-// liquids (state 0x2000 / type water) → WaterNeedFace* + AddWaterFace
+//   0,5,6,7,8,9,0xa → full NeedFace + AddBlockFace geometry
+// liquids (state 0x2000) → WaterNeedFace* + AddWaterFace
 //
 // Face index used by NeedFace / emitters (our convention):
 //   0=+X 1=-X 2=+Y 3=-Y 4=+Z 5=-Z
