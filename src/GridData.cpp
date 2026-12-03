@@ -833,7 +833,7 @@ int GridData::GetCellCollisionBoxArray(int cellIndex, CellAabb* out, int maxOut)
         return n;
     }
     if (cls == 10) {
-        // open = bit8, top = bit4, facing = bits 0-1 (match mesh)
+        // open=bit8, top=bit4; facing +Z=0 −X=1 −Z=2 +X=3
         int facing = st & 3;
         bool open = (st & 8) != 0;
         bool top = (st & 4) != 0;
@@ -842,9 +842,9 @@ int GridData::GetCellCollisionBoxArray(int cellIndex, CellAabb* out, int maxOut)
             float y0 = top ? (oy + 1.f - th) : oy;
             push(ox, y0, oz, ox+1, y0 + th, oz+1);
         } else if (facing == 0) push(ox, oy, oz+1.f-th, ox+1, oy+1, oz+1);
-        else if (facing == 1) push(ox, oy, oz, ox+1, oy+1, oz+th);
-        else if (facing == 2) push(ox+1.f-th, oy, oz, ox+1, oy+1, oz+1);
-        else push(ox, oy, oz, ox+th, oy+1, oz+1);
+        else if (facing == 1) push(ox, oy, oz, ox+th, oy+1, oz+1);
+        else if (facing == 2) push(ox, oy, oz, ox+1, oy+1, oz+th);
+        else push(ox+1.f-th, oy, oz, ox+1, oy+1, oz+1);
         return n;
     }
     push(ox, oy, oz, ox+1, oy+1, oz+1);
@@ -1775,11 +1775,15 @@ unsigned short GridData::ConfigureState(const GridDataTraceResult& tr,
     if (!useLookFacing) {
         // UVR==0 and not BMT 6/7/10
         if (bmt == 9) {
-            // Trapdoor: from look X/Z signs (decompile LAB_000a9913)
+            // Gate: ONLY bit0 = axis (0 posts on ±X / 1 posts on ±Z).
+            // Never write bit1/bit2 here — those are open state (ActivateCell).
+            // kiloblocks ConfigureState gate branch:
             float lx = lookDir.x, lz = lookDir.z;
-            float ax = std::fabs(lx), az = std::fabs(lz);
-            // decompile: local_12 = (lz >= lx); then refine with -lx/-lz
-            state = BinaryLookFacingXZ(lx, lz);
+            float mn = (lz < lx) ? lz : lx;
+            unsigned short axis = (lz >= lx) ? 1 : 0;
+            if (-lx < mn) { axis = 1; mn = -lx; }
+            if (-lz < mn) axis = 0;
+            state = axis; // bit0 only
         }
         // Slab / partial BMT0: marker==1 → state |= 4
         if (marker == 1 && bmt == 0 && mat.height() <= 0x0f && mat.height() != 0 &&
@@ -1792,18 +1796,34 @@ unsigned short GridData::ConfigureState(const GridDataTraceResult& tr,
         state = BinaryLookFacingXZ(lx, lz);
         // Equality of marker to the chosen cardinal (decompile bVar7)
         bool markerMatch = false;
-        // Map state→expected marker face codes used in decompile:
-        // state 2 → marker==3, state 1 → marker==2, state 3 → marker==5, state 0 → marker==0
-        int expect = 2;
-        if (state == 2) expect = 3;
-        else if (state == 1) expect = 2;
-        else if (state == 3) expect = 5;
-        else if (state == 0) expect = 0;
-        markerMatch = (marker == expect);
+        // marker from BinaryGetDirectionMarker for door is tr.face in PROJECT
+        // enum (0=+X 1=-X 2=+Y 3=-Y 4=+Z 5=-Z). Binary expect faces:
+        // state0→ZN(5), state1→ZP(2), state2→XN(3), state3→XP(0) in binary.
+        // Convert project hit face → binary for compare.
+        static const int kOurToBin[6] = {0, 3, 1, 4, 2, 5};
+        int markerBin = (marker >= 0 && marker < 6) ? kOurToBin[marker] : marker;
+        // Also accept project-space expect derived from look state:
+        // state 0→our -Z(5), 1→our -X(1), 2→our +Z(4), 3→our +X(0)
+        int expectOur = 5;
+        if (state == 1) expectOur = 1;
+        else if (state == 2) expectOur = 4;
+        else if (state == 3) expectOur = 0;
+        markerMatch = (marker == expectOur);
 
         if (bmt == 7) {
+            // Hinge / left-right: bit4 when cursor on the "preferred" side of face
             if (markerMatch)
                 state = (unsigned short)(state | 4);
+            // Additionally: if hit is on Y faces, use hit XZ vs cell center as L/R
+            if (marker == 2 || marker == 3) {
+                float hx = tr.hitPos.x - (float)tr.cellX - 0.5f;
+                float hz = tr.hitPos.z - (float)tr.cellZ - 0.5f;
+                // Sideways offset along face tangent selects hinge (bit4)
+                unsigned short facing = (unsigned short)(state & 3);
+                float side = (facing == 0 || facing == 2) ? hx : hz;
+                if (side > 0.f) state = (unsigned short)(state | 4);
+                else state = (unsigned short)(state & ~4);
+            }
         } else if (bmt == 10) {
             if (marker == 1)
                 state = (unsigned short)(state | 4);

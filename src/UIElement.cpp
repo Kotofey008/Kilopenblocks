@@ -1088,6 +1088,30 @@ void UIDocument::DrawElement(const UIElement& e, float clipX, float clipY, float
                 continue;
             }
 
+            // Stairs (BMT6): side silhouette — lower full + upper half step (icon)
+            if (bmt == 6) {
+                tu = (int)mat->uFace(0);
+                tv = (int)mat->vFace(0);
+                float u0, v0, u1, v1;
+                Texture::TileUV(tu, tv, u0, v0, u1, v1);
+                float midY = (yy0 + yy1) * 0.5f;
+                float midX = (xx0 + xx1) * 0.5f;
+                // Low step: full width bottom half
+                {
+                    const GLfloat verts[] = { xx0, midY, xx1, midY, xx1, yy1, xx0, yy1 };
+                    float vv0 = v0 + (v1 - v0) * 0.5f;
+                    drawTexQuadUV(verts, u0, vv0, u1, v1);
+                }
+                // High step: right half top (classic stair icon)
+                {
+                    const GLfloat verts[] = { midX, yy0, xx1, yy0, xx1, midY, midX, midY };
+                    float uu0 = u0 + (u1 - u0) * 0.5f;
+                    float vv1 = v0 + (v1 - v0) * 0.5f;
+                    drawTexQuadUV(verts, uu0, v0, u1, vv1);
+                }
+                continue;
+            }
+
             // Other BMT: face0 tile; still apply BH crop when height in 1..15.
             tu = (int)mat->uFace(0);
             tv = (int)mat->vFace(0);
