@@ -324,6 +324,7 @@ private:
     std::vector<GameItem> gameList_; // full 3rd-party list with headers
     int freeSlot_ = kNumSaveSlots; // first unused 0..99
     int activeSaveSlot_ = 0; // binary +0x1f0 used by Create/Play
+    int worldEpoch_ = 0; // bumps on every Play() so GL can drop old meshes
     bool SkipStorageHeader(FileStream& fs);
     bool LoadGameHeaderFromSaveFile(const char* path, GameHeader& out, int* outSize);
     int screenW_ = 800;
