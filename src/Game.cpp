@@ -1,3 +1,4 @@
+#include <cerrno>
 #if defined(__ANDROID__)
 #include <GLES/gl.h>
 #endif
@@ -79,12 +80,27 @@ bool SaveDDS(const char* path, const ScreenshotImage& image) {
     header[26] = 0xff000000u;
     header[27] = 0x1000u;    // DDSCAPS_TEXTURE
     FILE* f = std::fopen(path, "wb");
-    if (!f) return false;
+    if (!f) {
+#if defined(__ANDROID__) || defined(ANDROID)
+        GAME_LOGE("SaveDDS fopen FAILED path=%s errno=%d", path, errno);
+#else
+        (void)path;
+#endif
+        return false;
+    }
     bool ok = std::fwrite(header, 4, 32, f) == 32;
     ok = ok && std::fwrite(image.pixels.data(), 4, (size_t)image.width * image.height, f)
                 == (size_t)image.width * (size_t)image.height;
+    std::fflush(f);
     std::fclose(f);
-    return ok;
+    if (!ok) {
+#if defined(__ANDROID__) || defined(ANDROID)
+        GAME_LOGE("SaveDDS fwrite FAILED path=%s", path);
+#endif
+        std::remove(path);
+        return false;
+    }
+    return true;
 }
 
 bool LoadDDS(const char* path, ScreenshotImage& image) {
@@ -803,6 +819,7 @@ void Game::Play(int slot) {
     state_ = GameState::Loading;
     activeSaveSlot_ = slot;
     screenshotSlot_ = slot;
+    ++worldEpoch_; // signal GLApplication to drop meshes + reupload textures
     forceWorldSelect_ = false; // selecting a world ends the modal list
 
     // Draw-distance → resident window size (binary kGridDataSizes)
@@ -2422,7 +2439,7 @@ void Game::CaptureScreenshotIfPending(int screenW, int screenH) {
     screenshotPending_ = false;
     const int slot = (screenshotSlot_ >= 0 && screenshotSlot_ <= 9)
                          ? screenshotSlot_ : activeSaveSlot_;
-#if !defined(__ANDROID__)
+#if !defined(__ANDROID__) && !defined(ANDROID)
     (void)screenW; (void)screenH; (void)slot;
     return;
 #else
@@ -2441,11 +2458,14 @@ void Game::CaptureScreenshotIfPending(int screenW, int screenH) {
         const unsigned char* p = &pixels[i * 4];
         sum += (unsigned)p[0] + p[1] + p[2];
     }
-    if (sum == 0) {
-        GAME_LOGE("Screenshot glReadPixels all-black — not saving slot=%d", slot);
+    static int s_blackRetries = 0;
+    if (sum == 0 && s_blackRetries < 3) {
+        ++s_blackRetries;
+        GAME_LOGE("Screenshot glReadPixels all-black retry=%d slot=%d", s_blackRetries, slot);
         screenshotPending_ = true; // retry next frame
         return;
     }
+    s_blackRetries = 0;
 
     screenshot_.width = screenshotWidth_;
     screenshot_.height = screenshotHeight_;
@@ -3004,6 +3024,8 @@ void Game::LoadGameSettingsFile() {
 }
 
 bool Game::SaveWorld(int slot) {
+    RequestScreenshotCapture();
+
     char path[256];
     // Binary: save%02d.dat is EXP1 (StorageFile) of LZ4 columns
     GetSaveName(path, "save%02d.dat", slot);

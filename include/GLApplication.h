@@ -46,6 +46,8 @@ private:
     std::vector<RegionMesh> regionMeshes_;
     bool worldReady_ = false;
     bool gameContentInited_ = false; // true after first full OnCreate (not cleared on TERM)
+    int lastWorldEpoch_ = -1; // matches Game::worldEpoch_; -1 = never synced
+    void OnWorldChanged(); // same work as resume: reupload tex + clear meshes
     Texture blocksAtlas_;
     Texture waterTex_;   // GridModel WaterTextureFileName
     Texture lavaTex_;    // GridModel LavaTextureFileName

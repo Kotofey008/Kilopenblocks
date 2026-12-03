@@ -804,6 +804,44 @@ void GLApplication::DrawMenuMaterialSlots(int /*screenW*/, int /*screenH*/) {
 #endif
 }
 
+
+void GLApplication::OnWorldChanged() {
+    // Same recovery path as minimize→resume (OnDelete + OnCreate texture reupload),
+    // without destroying the EGL context: drop stale region meshes, reinit lightmap,
+    // force GPU re-upload of block atlas / fluids / fonts.
+    LOGI("OnWorldChanged epoch=%d slot=%d — clear meshes + reupload textures",
+         game_.GetWorldEpoch(), game_.GetActiveSaveSlot());
+    regionMeshes_.clear();
+    blocksAtlas_.InvalidateGL();
+    waterTex_.InvalidateGL();
+    lavaTex_.InvalidateGL();
+    waterPal_.InvalidateGL();
+    lavaPal_.InvalidateGL();
+    hudFont_.GetTexture().InvalidateGL();
+    game_.GetFonts().InvalidateGL();
+
+    if (blocksAtlas_.Width() == 0) {
+        const SceneGridModelConfig& gm = game_.GetGridModelConfig();
+        const char* blocksTex = gm.present && !gm.blocksTextureFileName.empty()
+            ? gm.blocksTextureFileName.c_str() : "textures/blocks.png";
+        if (!blocksAtlas_.LoadPNGAsset(blocksTex))
+            LOGE("OnWorldChanged blocks atlas load FAILED");
+    }
+    game_.GetFonts().EnsureAllUploaded();
+    blocksAtlas_.EnsureUploaded();
+    waterTex_.EnsureUploaded();
+    lavaTex_.EnsureUploaded();
+    waterPal_.EnsureUploaded();
+    lavaPal_.EnsureUploaded();
+    hudFont_.GetTexture().EnsureUploaded();
+
+    GridData& g = game_.GetGrid();
+    if (g.sizeX > 0) {
+        lightMap_.Init(g);
+        EnsureRegionMeshes();
+    }
+}
+
 void GLApplication::Frame() {
     if (mDisplay == EGL_NO_DISPLAY || mSurface == EGL_NO_SURFACE) return;
     if (!eglMakeCurrent(mDisplay, mSurface, mSurface, mContext)) return;
@@ -813,31 +851,36 @@ void GLApplication::Frame() {
         eglSwapBuffers(mDisplay, mSurface);
         return;
     }
-    // After Create/Play the resident window may change — rebuild lightmap once
+    // World switch (Play) or size/origin change — same recovery as app resume
     if (game_.GetState() == Game::GameState::Playing) {
-        // Ensure block atlas is on GPU every frame we might have lost context / first enter
-        if (blocksAtlas_.Width() == 0) {
-            const SceneGridModelConfig& gm = game_.GetGridModelConfig();
-            const char* blocksTex = gm.present && !gm.blocksTextureFileName.empty()
-                ? gm.blocksTextureFileName.c_str() : "textures/blocks.png";
-            if (blocksAtlas_.LoadPNGAsset(blocksTex))
-                LOGI("blocks atlas reloaded %ux%u", blocksAtlas_.Width(), blocksAtlas_.Height());
-            else
-                LOGE("blocks atlas reload FAILED %s", blocksTex);
-        }
-        blocksAtlas_.EnsureUploaded();
-        waterTex_.EnsureUploaded();
-        lavaTex_.EnsureUploaded();
+        const int epoch = game_.GetWorldEpoch();
+        if (epoch != lastWorldEpoch_) {
+            lastWorldEpoch_ = epoch;
+            OnWorldChanged();
+        } else {
+            if (blocksAtlas_.Width() == 0) {
+                const SceneGridModelConfig& gm = game_.GetGridModelConfig();
+                const char* blocksTex = gm.present && !gm.blocksTextureFileName.empty()
+                    ? gm.blocksTextureFileName.c_str() : "textures/blocks.png";
+                if (blocksAtlas_.LoadPNGAsset(blocksTex))
+                    LOGI("blocks atlas reloaded %ux%u", blocksAtlas_.Width(), blocksAtlas_.Height());
+                else
+                    LOGE("blocks atlas reload FAILED %s", blocksTex);
+            }
+            blocksAtlas_.EnsureUploaded();
+            waterTex_.EnsureUploaded();
+            lavaTex_.EnsureUploaded();
 
-        GridData& g = game_.GetGrid();
-        if (g.sizeX > 0 && (lightMap_.Empty() || lightMap_.SizeX() != g.sizeX ||
-                            lightMap_.SizeY() != g.sizeY || lightMap_.SizeZ() != g.sizeZ ||
-                            lightMap_.OriginX() != g.originX || lightMap_.OriginZ() != g.originZ)) {
-            lightMap_.Init(g);
-            regionMeshes_.clear();
-            EnsureRegionMeshes();
-            LOGI("LightMap reinit after Play size=%dx%dx%d origin=%d,%d",
-                 g.sizeX, g.sizeY, g.sizeZ, g.originX, g.originZ);
+            GridData& g = game_.GetGrid();
+            if (g.sizeX > 0 && (lightMap_.Empty() || lightMap_.SizeX() != g.sizeX ||
+                                lightMap_.SizeY() != g.sizeY || lightMap_.SizeZ() != g.sizeZ ||
+                                lightMap_.OriginX() != g.originX || lightMap_.OriginZ() != g.originZ)) {
+                lightMap_.Init(g);
+                regionMeshes_.clear();
+                EnsureRegionMeshes();
+                LOGI("LightMap reinit size=%dx%dx%d origin=%d,%d",
+                     g.sizeX, g.sizeY, g.sizeZ, g.originX, g.originZ);
+            }
         }
     }
     {

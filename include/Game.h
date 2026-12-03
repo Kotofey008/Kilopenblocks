@@ -275,6 +275,9 @@ public:
         r = waterPlaneR_; g = waterPlaneG_; b = waterPlaneB_; a = waterPlaneA_;
     }
     GameState GetState() const { return state_; }
+    int GetActiveSaveSlot() const { return activeSaveSlot_; }
+    int GetWorldEpoch() const { return worldEpoch_; }
+    bool IsScreenshotPending() const { return screenshotPending_; }
     TerrainType GetTerrainType() const { return terrainType_; }
 
     // Static data observed
