@@ -837,14 +837,19 @@ void RegionMesher::AddLadder(MeshBuffer& out, GridData& grid, int x, int y, int 
         {0,128,0, 128,128,0, 128,0,0, 0,0,0}                // ZN
     };
 
-    // Mesh origin: ladder cell; shift 1 unit toward support so it sits on the wall
+    // Binary/kiloblocks: face N means support is on that binary side of the
+    // *neighbour*; ladder plane sits on the near side of the ladder cell:
+    //   face 0 (XP of support at x-1) → plane at low-x of ladder cell
+    //   face 3 (XN of support at x+1) → plane at high-x
+    //   face 2 (ZP of support at z-1) → plane at low-z
+    //   face 5 (ZN of support at z+1) → plane at high-z
     float ox = (float)x, oy = (float)y, oz = (float)z;
     int lightOur = 2;
     switch (face) {
-        case 0: ox += 1.f - 1.f/128.f; lightOur = 1; break; // against +X wall
-        case 3: ox += 1.f/128.f;       lightOur = 0; break;
-        case 2: oz += 1.f - 1.f/128.f; lightOur = 5; break;
-        case 5: oz += 1.f/128.f;       lightOur = 4; break;
+        case 0: ox += 1.f/128.f;       lightOur = 0; break; // -X side of cell
+        case 3: ox += 1.f - 1.f/128.f; lightOur = 1; break; // +X side
+        case 2: oz += 1.f/128.f;       lightOur = 4; break; // -Z side
+        case 5: oz += 1.f - 1.f/128.f; lightOur = 5; break; // +Z side
     }
     uint32_t col = FaceColor(lights, x, y, z, lightOur);
 
@@ -884,33 +889,81 @@ void RegionMesher::AddLadder(MeshBuffer& out, GridData& grid, int x, int y, int 
         }
     }
 
+    // Build plane in ladder cell: full Y, spanning the face tangent, at the wall.
     const float s = 1.f / 128.f;
+    // Local 1/128 coords of the plane (4 verts), then + (x,y,z) cell origin (not ox shift).
+    short plane[12];
+    memcpy(plane, pos, sizeof plane);
+    // Rebase so the face plane sits at 0 or 128 correctly inside the ladder cell:
+    // after origin shift was wrong with kFacePos; place explicitly:
+    float px0, pz0, px1, pz1;
+    float xbase = (float)x, zbase = (float)z;
+    switch (face) {
+        case 0: // plane at x ≈ 0
+            px0 = xbase + 1.f/128.f; px1 = px0;
+            pz0 = zbase; pz1 = zbase + 1.f;
+            break;
+        case 3: // plane at x ≈ 1
+            px0 = xbase + 1.f - 1.f/128.f; px1 = px0;
+            pz0 = zbase; pz1 = zbase + 1.f;
+            break;
+        case 2: // plane at z ≈ 0
+            pz0 = zbase + 1.f/128.f; pz1 = pz0;
+            px0 = xbase; px1 = xbase + 1.f;
+            break;
+        default: // face 5, plane at z ≈ 1
+            pz0 = zbase + 1.f - 1.f/128.f; pz1 = pz0;
+            px0 = xbase; px1 = xbase + 1.f;
+            break;
+    }
+    float yTop = oy + (pos[1] * s); // usually 1
+    float yBot = oy + (pos[7] * s); // usually 0 — use actual after slab crop
+    // Recompute y from possibly cropped pos
+    float ymin = 1e9f, ymax = -1e9f;
+    for (int i = 1; i < 12; i += 3) {
+        float yy = pos[i] * s;
+        if (yy < ymin) ymin = yy;
+        if (yy > ymax) ymax = yy;
+    }
+    yBot = oy + ymin;
+    yTop = oy + ymax;
+
     auto emit = [&](bool back) {
         PCT1Vertex v[4];
-        // same PushQuads / PushBackQuads UV order
-        const float us_f[4] = { u1, u0, u0, u1 };
-        const float vs_f[4] = { v0, v0, v1, v1 };
-        const float us_b[4] = { u0, u1, u1, u0 };
-        const float vs_b[4] = { v0, v0, v1, v1 };
-        const int order_f[4] = { 0, 1, 2, 3 };
-        const int order_b[4] = { 1, 0, 3, 2 };
-        const int* ord = back ? order_b : order_f;
-        const float* us = back ? us_b : us_f;
-        const float* vs = back ? vs_b : vs_f;
+        // corners: top-left, top-right, bot-right, bot-left in face space
+        float cx[4], cy[4], cz[4];
+        if (face == 0 || face == 3) {
+            // vary Z and Y; fixed X
+            float xf = px0;
+            cx[0]=xf; cy[0]=yTop; cz[0]=pz0;
+            cx[1]=xf; cy[1]=yTop; cz[1]=pz1;
+            cx[2]=xf; cy[2]=yBot; cz[2]=pz1;
+            cx[3]=xf; cy[3]=yBot; cz[3]=pz0;
+        } else {
+            float zf = pz0;
+            cx[0]=px0; cy[0]=yTop; cz[0]=zf;
+            cx[1]=px1; cy[1]=yTop; cz[1]=zf;
+            cx[2]=px1; cy[2]=yBot; cz[2]=zf;
+            cx[3]=px0; cy[3]=yBot; cz[3]=zf;
+        }
+        int ord[4] = {0,1,2,3};
+        float us[4] = {u1,u0,u0,u1};
+        float vs[4] = {v0,v0,v1,v1};
+        if (back) {
+            ord[0]=1; ord[1]=0; ord[2]=3; ord[3]=2;
+            us[0]=u0; us[1]=u1; us[2]=u1; us[3]=u0;
+        }
         for (int i = 0; i < 4; ++i) {
             int j = ord[i];
-            v[i].x = ox + pos[j * 3 + 0] * s;
-            v[i].y = oy + pos[j * 3 + 1] * s;
-            v[i].z = oz + pos[j * 3 + 2] * s;
-            v[i].color = col;
-            v[i].u = us[i];
-            v[i].v = vs[i];
+            v[i].x = cx[j]; v[i].y = cy[j]; v[i].z = cz[j];
+            v[i].color = col; v[i].u = us[i]; v[i].v = vs[i];
         }
         out.PushQuad(v);
     };
     emit(false);
     emit(true);
 }
+
 
 static bool CanFenceConnect(const Material* m) {
     if (!m) return false;
@@ -1027,9 +1080,9 @@ void RegionMesher::AddBlockFace(MeshBuffer& out, GridData& grid, int x, int y, i
         return;
     }
 
-    // ---- BMT 7 door — panel on kDoorFace[st&0xf]; UV follows facing (UVR-style)
+    // ---- BMT 7 door — panel on kDoorFace[st&0xf]; UV rotated by facing like UVR
     if (cls == 7) {
-        if (ourFace != 0) return; // full panel once
+        if (ourFace != 0) return;
         int panelBin = kDoorFaceBin[st & 0xf];
         const int th = 24;
         int b[6] = {0, 0, 0, 128, 128, 128};
@@ -1040,21 +1093,35 @@ void RegionMesher::AddBlockFace(MeshBuffer& out, GridData& grid, int x, int y, i
             case 5: b[2] = 0; b[5] = th; break;
             default: break;
         }
-        // Emit all faces with UV from panel-facing material slot (rotated by state&3)
+        // Facing for UVR-style table: doors have UVR=0 in blocks.txt but binary
+        // still remaps tiles by panel orientation / open state.
+        int facing = st & 3;
         for (int of = 0; of < 6; ++of) {
             int bf = OurToBin(of);
-            // Use FaceUV with orient so UVR-style remap applies when uvr set;
-            // also force facing from door state low bits for panel sides
-            float uu0, vv0, uu1, vv1;
-            FaceUV(mat, of, uu0, vv0, uu1, vv1, st);
-            // Crop U along thin axis: prefer BoxCrop when not UVR
+            // Remap material face through kUvrFaceTable[facing]
+            int matBin = kUvrFaceTable[facing][bf];
             float uv[8];
-            if (mat.uvr() == 0) {
-                BoxCropUV(mat, bf, b, uu0, vv0, uu1, vv1, uv);
-            } else {
-                // Full tile corners into uv[8] for EmitBoxOurFace
-                uv[0]=uu0; uv[1]=vv0; uv[2]=uu0; uv[3]=vv1;
-                uv[4]=uu1; uv[5]=vv1; uv[6]=uu1; uv[7]=vv0;
+            int tu = (int)mat.uFace(matBin);
+            int tv = (int)mat.vFace(matBin);
+            // Crop box UV but using remapped tile
+            auto d8 = [](int v) { return v / 8; };
+            int x0 = d8(b[0]), y0 = d8(b[1]), z0 = d8(b[2]);
+            int x1 = d8(b[3]), y1 = d8(b[4]), z1 = d8(b[5]);
+            int t[8];
+            switch (bf) {
+                case 0: { int a[8] = {16-z0,16-y1,16-z1,16-y1,16-z1,16-y0,16-z0,16-y0}; memcpy(t,a,sizeof t); break; }
+                case 1: { int a[8] = {16-z0,x0,16-z1,x0,16-z1,x1,16-z0,x1}; memcpy(t,a,sizeof t); break; }
+                case 2: { int a[8] = {x1,16-y1,x0,16-y1,x0,16-y0,x1,16-y0}; memcpy(t,a,sizeof t); break; }
+                case 3: { int a[8] = {z1,16-y1,z0,16-y1,z0,16-y0,z1,16-y0}; memcpy(t,a,sizeof t); break; }
+                case 4: { int a[8] = {z1,x0,z0,x0,z0,x1,z1,x1}; memcpy(t,a,sizeof t); break; }
+                default:{ int a[8] = {16-x0,16-y1,16-x1,16-y1,16-x1,16-y0,16-x0,16-y0}; memcpy(t,a,sizeof t); break; }
+            }
+            float bu0,bv0,bu1,bv1;
+            Texture::TileUV(tu, tv, bu0, bv0, bu1, bv1);
+            float du = (bu1-bu0)/16.f, dv = (bv1-bv0)/16.f;
+            for (int i = 0; i < 4; ++i) {
+                uv[i*2]   = bu0 + t[i*2] * du;
+                uv[i*2+1] = bv0 + t[i*2+1] * dv;
             }
             uint32_t c = FaceColor(lights, x, y, z, of);
             EmitBoxOurFace(out, fx, fy, fz, b, of, uv, c);

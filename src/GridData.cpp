@@ -591,8 +591,8 @@ void GridData::GetCellSelectionBox(int cellIndex, Vector& outMin, Vector& outMax
         return;
     }
     // Other classes: union of collision AABBs (stairs/fence/door/…)
-    CellAabb boxes[4];
-    int n = GetCellCollisionBoxArray(cellIndex, boxes, 4);
+    CellAabb boxes[16];
+    int n = GetCellCollisionBoxArray(cellIndex, boxes, 16);
     if (n <= 0) return;
     outMin = boxes[0].mn;
     outMax = boxes[0].mx;
@@ -706,6 +706,31 @@ int GridData::GetCellCollisionBoxArray(int cellIndex, CellAabb* out, int maxOut)
         return n;
     }
 
+    // BMT 8 lamp — Col often 0; still need ray/break/activate AABB
+    if (cls == 8) {
+        int attach = st & 7;
+        float w = (float)m->sizeW(); if (w <= 0.f) w = 4.f;
+        float h = (float)m->sizeH(); if (h <= 0.f) h = 2.f;
+        if (w > 16.f) w = 16.f;
+        if (h > 16.f) h = 16.f;
+        float hw = w / 32.f;
+        float hh = h / 16.f;
+        float x0 = ox + 0.5f - hw, x1 = ox + 0.5f + hw;
+        float z0 = oz + 0.5f - hw, z1 = oz + 0.5f + hw;
+        float y0 = oy + (1.f - hh) * 0.5f, y1 = y0 + hh;
+        switch (attach) {
+            case 0: x0 = ox + 1.f - hh; x1 = ox + 1.f; y0 = oy + 0.5f - hw; y1 = oy + 0.5f + hw; z0 = oz + 0.5f - hw; z1 = oz + 0.5f + hw; break;
+            case 3: x0 = ox; x1 = ox + hh; y0 = oy + 0.5f - hw; y1 = oy + 0.5f + hw; z0 = oz + 0.5f - hw; z1 = oz + 0.5f + hw; break;
+            case 2: z0 = oz + 1.f - hh; z1 = oz + 1.f; y0 = oy + 0.5f - hw; y1 = oy + 0.5f + hw; x0 = ox + 0.5f - hw; x1 = ox + 0.5f + hw; break;
+            case 5: z0 = oz; z1 = oz + hh; y0 = oy + 0.5f - hw; y1 = oy + 0.5f + hw; x0 = ox + 0.5f - hw; x1 = ox + 0.5f + hw; break;
+            case 1: y1 = oy + 1.f; y0 = y1 - hh; break;
+            case 4: y0 = oy; y1 = oy + hh; break;
+            default: break;
+        }
+        push(x0, y0, z0, x1, y1, z1);
+        return n;
+    }
+
     if (!m->col()) return 0;
 
     if (cls == 0) {
@@ -757,6 +782,7 @@ int GridData::GetCellCollisionBoxArray(int cellIndex, CellAabb* out, int maxOut)
         return n;
     }
     if (cls == 6) {
+        // Match mesh: +Z=0 −X=1 −Z=2 +X=3
         int facing = st & 3;
         bool up = (st & 4) != 0;
         float yLow0 = up ? oy + 0.5f : oy;
@@ -764,11 +790,11 @@ int GridData::GetCellCollisionBoxArray(int cellIndex, CellAabb* out, int maxOut)
         float yHigh0 = up ? oy : oy + 0.5f;
         float yHigh1 = yHigh0 + 0.5f;
         push(ox, yLow0, oz, ox + 1.f, yLow1, oz + 1.f);
-        float hx0=ox, hx1=ox+1, hz0=oz, hz1=oz+1;
-        if (facing == 0) hz0 = oz + 0.5f;
-        else if (facing == 1) hz1 = oz + 0.5f;
-        else if (facing == 2) hx0 = ox + 0.5f;
-        else hx1 = ox + 0.5f;
+        float hx0=ox, hx1=ox+1.f, hz0=oz, hz1=oz+1.f;
+        if (facing == 0)      { hz0 = oz + 0.5f; hz1 = oz + 1.f; }   // +Z
+        else if (facing == 1) { hx0 = ox; hx1 = ox + 0.5f; }          // −X
+        else if (facing == 2) { hz0 = oz; hz1 = oz + 0.5f; }          // −Z
+        else                  { hx0 = ox + 0.5f; hx1 = ox + 1.f; }    // +X
         push(hx0, yHigh0, hz0, hx1, yHigh1, hz1);
         return n;
     }
@@ -782,30 +808,6 @@ int GridData::GetCellCollisionBoxArray(int cellIndex, CellAabb* out, int maxOut)
         else if (panelBin == 2) push(ox, oy, oz+1.f-th, ox+1, oy+1, oz+1);   // ZP
         else if (panelBin == 5) push(ox, oy, oz, ox+1, oy+1, oz+th);         // ZN
         else push(ox, oy, oz, ox+1, oy+1, oz+th);
-        return n;
-    }
-    if (cls == 8) {
-        // LampBox in cell units (attach = state&7, w/h from material 1/16)
-        int attach = st & 7;
-        float w = (float)m->sizeW(); if (w <= 0.f) w = 6.f;
-        float h = (float)m->sizeH(); if (h <= 0.f) h = 6.f;
-        if (w > 16.f) w = 16.f;
-        if (h > 16.f) h = 16.f;
-        float hw = w / 32.f; // half-width in cells (w is full width in 1/16)
-        float hh = h / 16.f;
-        float x0 = ox + 0.5f - hw, x1 = ox + 0.5f + hw;
-        float z0 = oz + 0.5f - hw, z1 = oz + 0.5f + hw;
-        float y0 = oy + (1.f - hh) * 0.5f, y1 = y0 + hh;
-        switch (attach) {
-            case 0: x0 = ox + 1.f - hh; x1 = ox + 1.f; y0 = oy + 0.5f - hw; y1 = oy + 0.5f + hw; z0 = oz + 0.5f - hw; z1 = oz + 0.5f + hw; break;
-            case 3: x0 = ox; x1 = ox + hh; y0 = oy + 0.5f - hw; y1 = oy + 0.5f + hw; z0 = oz + 0.5f - hw; z1 = oz + 0.5f + hw; break;
-            case 2: z0 = oz + 1.f - hh; z1 = oz + 1.f; y0 = oy + 0.5f - hw; y1 = oy + 0.5f + hw; x0 = ox + 0.5f - hw; x1 = ox + 0.5f + hw; break;
-            case 5: z0 = oz; z1 = oz + hh; y0 = oy + 0.5f - hw; y1 = oy + 0.5f + hw; x0 = ox + 0.5f - hw; x1 = ox + 0.5f + hw; break;
-            case 1: y1 = oy + 1.f; y0 = y1 - hh; break;
-            case 4: y0 = oy; y1 = oy + hh; break;
-            default: break;
-        }
-        push(x0, y0, z0, x1, y1, z1);
         return n;
     }
     if (cls == 9) {
@@ -857,7 +859,7 @@ int GridData::GetCellCollisionBoxArray(int cellIndex, CellAabb* out, int maxOut)
 //   17↔18 torch, 34↔35, 39↔40 furnace, 44↔45
 // Open-bit toggle (state bit 0x08, |= 0xC000) for door/trapdoor/gate paths
 // (types 63,67,75,78… and BMT 7 vertical pair walk).
-bool GridData::ActivateCell(int cellIndex) {
+bool GridData::ActivateCell(int cellIndex, const Vector* viewDir) {
     if (cellIndex < 0 || cellIndex >= (int)cellTypes.size())
         return false;
     unsigned char type = cellTypes[cellIndex];
@@ -890,13 +892,21 @@ bool GridData::ActivateCell(int cellIndex) {
 
     // Gate BMT9: bit0 = axis, bit1 = open, bit2 = open side (kiloblocks ActivateCell)
     if (bmt == 9) {
+        // bit1 toggle open; when opening, bit2 = side away from player (kiloblocks)
         uint16_t tbit = (uint16_t)((st & 2) ? (st & ~2) : (st | 2));
         uint16_t ns = (uint16_t)(tbit & ~4);
-        // When opening, bit2 picks side; without view dir keep previous side on close
         if (tbit & 2) {
-            // default open side: preserve or clear — binary uses viewDir; keep bit2 as-is if was open
-            if (st & 2) ns = (uint16_t)(tbit | (st & 4));
-            else ns = tbit; // first open without forcing side
+            // Opening: choose bit2 from viewDir so wings swing away from player
+            float vx = 0.f, vz = 0.f;
+            if (viewDir) { vx = viewDir->x; vz = viewDir->z; }
+            // axis bit0: 0 → bars along Z (posts on X) → use view x; 1 → use view z
+            if (!(st & 1)) {
+                if (vx >= 0.f) ns = (uint16_t)(tbit | 4);
+                else ns = tbit;
+            } else {
+                if (vz >= 0.f) ns = (uint16_t)(tbit | 4);
+                else ns = tbit;
+            }
         }
         ns = (uint16_t)(ns | 0xC000);
         SetCell(wx, wy, wz, type, ns);
@@ -1303,8 +1313,8 @@ bool GridData::FindFirstUsedCell(const Vector& from, const Vector& to,
     for (int i = 0; i < 512 && t <= t1; ++i) {
         int cidx = CoordToIndex(x, y, z);
         if (cidx >= 0 && cidx < (int)cellTypes.size()) {
-            CellAabb boxes[4];
-            int n = GetCellCollisionBoxArray(cidx, boxes, 4);
+            CellAabb boxes[16];
+            int n = GetCellCollisionBoxArray(cidx, boxes, 16);
             if (n > 0) {
                 float bestT = 1.f;
                 int bestFace = -1;
@@ -1794,6 +1804,10 @@ unsigned short GridData::ConfigureState(const GridDataTraceResult& tr,
         // UVR≠0 OR BMT∈{6,7,10}: encode horizontal facing from player look
         float lx = lookDir.x, lz = lookDir.z;
         state = BinaryLookFacingXZ(lx, lz);
+        // Door/trapdoor: stock places panel / open-dir toward the player
+        // (BinaryLookFacingXZ alone puts them on the far side).
+        if (bmt == 7 || bmt == 10)
+            state = (unsigned short)((state + 2) & 3);
         // Equality of marker to the chosen cardinal (decompile bVar7)
         bool markerMatch = false;
         // marker from BinaryGetDirectionMarker for door is tr.face in PROJECT

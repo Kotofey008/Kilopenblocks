@@ -83,14 +83,14 @@ bool Entity::CheckGround() {
     const int iy1 = (int)std::floor(py1 - 1e-9f);
 
     onGround_ = false;
-    GridData::CellAabb boxes[4];
+    GridData::CellAabb boxes[16];
     for (int by = iy0; by <= iy1 && !onGround_; ++by)
     for (int bx = ix0; bx <= ix1 && !onGround_; ++bx)
     for (int bz = iz0; bz <= iz1 && !onGround_; ++bz) {
         int idx = grid_->CoordToIndex(bx, by, bz);
         if (idx < 0) continue;
         if (!CellIsSolidForEntity(*grid_, idx)) continue;
-        int n = grid_->GetCellCollisionBoxArray(idx, boxes, 4);
+        int n = grid_->GetCellCollisionBoxArray(idx, boxes, 16);
         for (int i = 0; i < n; ++i) {
             if (AabbOverlap(px0, py0, pz0, px1, py1, pz1,
                             boxes[i].mn.x, boxes[i].mn.y, boxes[i].mn.z,
@@ -117,14 +117,14 @@ bool Entity::CollidesAt(const Vector& pos) const {
     const int y1 = (int)std::floor(py1 - 1e-6f);
     const int z0 = (int)std::floor(pz0);
     const int z1 = (int)std::floor(pz1 - 1e-6f);
-    GridData::CellAabb boxes[4];
+    GridData::CellAabb boxes[16];
     for (int bx = x0; bx <= x1; ++bx)
     for (int by = y0; by <= y1; ++by)
     for (int bz = z0; bz <= z1; ++bz) {
         int idx = grid_->CoordToIndex(bx, by, bz);
         if (idx < 0) continue;
         if (!CellIsSolidForEntity(*grid_, idx)) continue;
-        int n = grid_->GetCellCollisionBoxArray(idx, boxes, 4);
+        int n = grid_->GetCellCollisionBoxArray(idx, boxes, 16);
         for (int i = 0; i < n; ++i) {
             if (AabbOverlap(px0, py0, pz0, px1, py1, pz1,
                             boxes[i].mn.x, boxes[i].mn.y, boxes[i].mn.z,
@@ -153,14 +153,14 @@ bool Entity::FindSupportY(const Vector& pos, float maxDrop, float& outY) const {
     bool found = false;
     const float px0 = pos.x - halfW, px1 = pos.x + halfW;
     const float pz0 = pos.z - halfD, pz1 = pos.z + halfD;
-    GridData::CellAabb boxes[4];
+    GridData::CellAabb boxes[16];
     for (int by = yLo; by <= yHi; ++by) {
         for (int bx = ix0; bx <= ix1; ++bx) {
             for (int bz = iz0; bz <= iz1; ++bz) {
                 int idx = grid_->CoordToIndex(bx, by, bz);
                 if (idx < 0) continue;
                 if (!CellIsSolidForEntity(*grid_, idx)) continue;
-                int n = grid_->GetCellCollisionBoxArray(idx, boxes, 4);
+                int n = grid_->GetCellCollisionBoxArray(idx, boxes, 16);
                 for (int i = 0; i < n; ++i) {
                     if (px1 <= boxes[i].mn.x || px0 >= boxes[i].mx.x) continue;
                     if (pz1 <= boxes[i].mn.z || pz0 >= boxes[i].mx.z) continue;
@@ -804,7 +804,11 @@ void EntityPlayer::FixedUpdate() {
         }
         pendingAction_ = 0;
     } else if (pendingAction_ == 3 && grid_ && pendingCellIndex_ >= 0) {
-        grid_->ActivateCell(pendingCellIndex_);
+        {
+            Vector r, u, f;
+            GetRotationVectors(r, u, f, yaw_, /*pitch=*/0.f);
+            grid_->ActivateCell(pendingCellIndex_, &f);
+        }
         pendingAction_ = 0;
     }
 }
