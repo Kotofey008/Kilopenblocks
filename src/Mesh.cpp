@@ -1080,30 +1080,31 @@ void RegionMesher::AddBlockFace(MeshBuffer& out, GridData& grid, int x, int y, i
         return;
     }
 
-    // ---- BMT 7 door — panel on kDoorFace[st&0xf]; UV rotated by facing like UVR
+    // ---- BMT 7 door — panel swings via kDoorFace[st&0xf]; UV rotates on open
     if (cls == 7) {
         if (ourFace != 0) return;
+        // cfg = st&0xf encodes facing + hinge(bit4) + open(bit8)
         int panelBin = kDoorFaceBin[st & 0xf];
         const int th = 24;
         int b[6] = {0, 0, 0, 128, 128, 128};
         switch (panelBin) {
-            case 0: b[0] = 128 - th; b[3] = 128; break;
-            case 3: b[0] = 0; b[3] = th; break;
-            case 2: b[2] = 128 - th; b[5] = 128; break;
-            case 5: b[2] = 0; b[5] = th; break;
+            case 0: b[0] = 128 - th; b[3] = 128; break; // XP
+            case 3: b[0] = 0; b[3] = th; break;         // XN
+            case 2: b[2] = 128 - th; b[5] = 128; break; // ZP
+            case 5: b[2] = 0; b[5] = th; break;         // ZN
             default: break;
         }
-        // Facing for UVR-style table: doors have UVR=0 in blocks.txt but binary
-        // still remaps tiles by panel orientation / open state.
-        int facing = st & 3;
+        // kiloblocks: r = dir; if open: r = hinge ? dir+1 : dir+3
+        int dir = st & 3;
+        int r = dir;
+        if (st & 8)
+            r = (st & 4) ? ((dir + 1) & 3) : ((dir + 3) & 3);
         for (int of = 0; of < 6; ++of) {
             int bf = OurToBin(of);
-            // Remap material face through kUvrFaceTable[facing]
-            int matBin = kUvrFaceTable[facing][bf];
+            int matBin = kUvrFaceTable[r][bf];
             float uv[8];
             int tu = (int)mat.uFace(matBin);
             int tv = (int)mat.vFace(matBin);
-            // Crop box UV but using remapped tile
             auto d8 = [](int v) { return v / 8; };
             int x0 = d8(b[0]), y0 = d8(b[1]), z0 = d8(b[2]);
             int x1 = d8(b[3]), y1 = d8(b[4]), z1 = d8(b[5]);
@@ -1140,7 +1141,8 @@ void RegionMesher::AddBlockFace(MeshBuffer& out, GridData& grid, int x, int y, i
         return;
     }
 
-    // ---- BMT 9 gate — bit0 axis, bit1 open, bit2 open-side (only meaningful if open)
+    // ---- BMT 9 gate — bit0 axis, bit1 open, bit2 open-side → 4 open directions
+    // Closed: 2 orientations (axis). Open: axis×side = 4 wing layouts (kiloblocks).
     if (cls == 9) {
         if (ourFace != 0) return;
         auto emitAll = [&](int x0, int y0, int z0, int x1, int y1, int z1) {
@@ -1153,19 +1155,17 @@ void RegionMesher::AddBlockFace(MeshBuffer& out, GridData& grid, int x, int y, i
                 EmitBoxOurFace(out, fx, fy, fz, b, of, uv, c);
             }
         };
-        // Posts
-        if (!(st & 1)) {
+        const bool axisZ = (st & 1) != 0; // bit0: 0 = posts on X (panel in XZ along Z), 1 = posts on Z
+        const bool open = (st & 2) != 0;
+        const bool side = (st & 4) != 0;  // bit2 open side
+        if (!axisZ) {
+            // Posts on ±X ends
             emitAll(0x70, 0, 0x38, 0x80, 0x80, 0x48);
             emitAll(0, 0, 0x38, 0x10, 0x80, 0x48);
-        } else {
-            emitAll(0x38, 0, 0x70, 0x48, 0x80, 0x80);
-            emitAll(0x38, 0, 0, 0x48, 0x80, 0x10);
-        }
-        if (st & 2) {
-            const bool lo = !(st & 4);
-            const int a0 = lo ? 0x68 : 8, a1 = lo ? 0x78 : 0x18;
-            const int r0 = lo ? 0x48 : 0x18, r1 = lo ? 0x68 : 0x38;
-            if (!(st & 1)) {
+            if (open) {
+                // Wings swing into ±Z from each post (side selects which Z half)
+                const int a0 = side ? 0x68 : 8, a1 = side ? 0x78 : 0x18;
+                const int r0 = side ? 0x48 : 0x18, r1 = side ? 0x68 : 0x38;
                 emitAll(0, 0x10, a0, 0x10, 0x80, a1);
                 emitAll(0, 0x10, r0, 0x10, 0x20, r1);
                 emitAll(0, 0x70, r0, 0x10, 0x80, r1);
@@ -1173,18 +1173,24 @@ void RegionMesher::AddBlockFace(MeshBuffer& out, GridData& grid, int x, int y, i
                 emitAll(0x70, 0x10, r0, 0x80, 0x20, r1);
                 emitAll(0x70, 0x70, r0, 0x80, 0x80, r1);
             } else {
+                emitAll(0x10, 0x10, 0x38, 0x70, 0x80, 0x48);
+            }
+        } else {
+            // Posts on ±Z ends
+            emitAll(0x38, 0, 0x70, 0x48, 0x80, 0x80);
+            emitAll(0x38, 0, 0, 0x48, 0x80, 0x10);
+            if (open) {
+                const int a0 = side ? 0x68 : 8, a1 = side ? 0x78 : 0x18;
+                const int r0 = side ? 0x48 : 0x18, r1 = side ? 0x68 : 0x38;
                 emitAll(a0, 0x10, 0x70, a1, 0x80, 0x80);
                 emitAll(r0, 0x10, 0x70, r1, 0x20, 0x80);
                 emitAll(r0, 0x70, 0x70, r1, 0x80, 0x80);
                 emitAll(a0, 0x10, 0, a1, 0x80, 0x10);
                 emitAll(r0, 0x10, 0, r1, 0x20, 0x10);
                 emitAll(r0, 0x70, 0, r1, 0x80, 0x10);
-            }
-        } else {
-            if (!(st & 1))
-                emitAll(0x10, 0x10, 0x38, 0x70, 0x80, 0x48);
-            else
+            } else {
                 emitAll(0x38, 0x10, 0x10, 0x48, 0x80, 0x70);
+            }
         }
         return;
     }

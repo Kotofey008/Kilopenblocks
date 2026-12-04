@@ -708,26 +708,26 @@ int GridData::GetCellCollisionBoxArray(int cellIndex, CellAabb* out, int maxOut)
 
     // BMT 8 lamp — Col often 0; still need ray/break/activate AABB
     if (cls == 8) {
+        // Match mesh LampBox128: attach 0 at low-x, 3 at high-x, 2 low-z, 5 high-z
         int attach = st & 7;
-        float w = (float)m->sizeW(); if (w <= 0.f) w = 4.f;
-        float h = (float)m->sizeH(); if (h <= 0.f) h = 2.f;
-        if (w > 16.f) w = 16.f;
-        if (h > 16.f) h = 16.f;
-        float hw = w / 32.f;
-        float hh = h / 16.f;
-        float x0 = ox + 0.5f - hw, x1 = ox + 0.5f + hw;
-        float z0 = oz + 0.5f - hw, z1 = oz + 0.5f + hw;
-        float y0 = oy + (1.f - hh) * 0.5f, y1 = y0 + hh;
+        int w = (int)m->sizeW(); if (w <= 0) w = 4;
+        int h = (int)m->sizeH(); if (h <= 0) h = 2;
+        if (w > 16) w = 16;
+        if (h > 16) h = 16;
+        int lo = 64 - w * 4, hi = 64 + w * 4; // 1/128 units
+        int b0=lo, b1=lo, b2=lo, b3=hi, b4=hi, b5=hi;
         switch (attach) {
-            case 0: x0 = ox + 1.f - hh; x1 = ox + 1.f; y0 = oy + 0.5f - hw; y1 = oy + 0.5f + hw; z0 = oz + 0.5f - hw; z1 = oz + 0.5f + hw; break;
-            case 3: x0 = ox; x1 = ox + hh; y0 = oy + 0.5f - hw; y1 = oy + 0.5f + hw; z0 = oz + 0.5f - hw; z1 = oz + 0.5f + hw; break;
-            case 2: z0 = oz + 1.f - hh; z1 = oz + 1.f; y0 = oy + 0.5f - hw; y1 = oy + 0.5f + hw; x0 = ox + 0.5f - hw; x1 = ox + 0.5f + hw; break;
-            case 5: z0 = oz; z1 = oz + hh; y0 = oy + 0.5f - hw; y1 = oy + 0.5f + hw; x0 = ox + 0.5f - hw; x1 = ox + 0.5f + hw; break;
-            case 1: y1 = oy + 1.f; y0 = y1 - hh; break;
-            case 4: y0 = oy; y1 = oy + hh; break;
+            case 0: b0=0; b1=lo; b2=lo; b3=h*8; b4=hi; b5=hi; break;
+            case 1: b1=0; b0=lo; b2=lo; b3=hi; b5=hi; b4=h*8; break;
+            case 2: b2=0; b0=lo; b1=lo; b3=hi; b4=hi; b5=h*8; break;
+            case 3: b3=128; b0=128-h*8; b1=lo; b2=lo; b4=hi; b5=hi; break;
+            case 4: b4=128; b1=128-h*8; b0=lo; b2=lo; b3=hi; b5=hi; break;
+            case 5: b5=128; b2=128-h*8; b0=lo; b1=lo; b3=hi; b4=hi; break;
             default: break;
         }
-        push(x0, y0, z0, x1, y1, z1);
+        const float s = 1.f / 128.f;
+        push(ox + b0*s, oy + b1*s, oz + b2*s,
+             ox + b3*s, oy + b4*s, oz + b5*s);
         return n;
     }
 
@@ -799,14 +799,13 @@ int GridData::GetCellCollisionBoxArray(int cellIndex, CellAabb* out, int maxOut)
         return n;
     }
     if (cls == 7) {
-        // Panel on kDoorFace[st&0xf] (binary face → our AABB)
         static const int kDoorFaceBin[16] = {2,3,5,0,2,3,5,0,3,5,0,2,0,2,3,5};
         int panelBin = kDoorFaceBin[st & 0xf];
         float th = 3.f / 16.f;
-        if (panelBin == 0) push(ox+1.f-th, oy, oz, ox+1, oy+1, oz+1);      // XP
-        else if (panelBin == 3) push(ox, oy, oz, ox+th, oy+1, oz+1);         // XN
-        else if (panelBin == 2) push(ox, oy, oz+1.f-th, ox+1, oy+1, oz+1);   // ZP
-        else if (panelBin == 5) push(ox, oy, oz, ox+1, oy+1, oz+th);         // ZN
+        if (panelBin == 0) push(ox+1.f-th, oy, oz, ox+1, oy+1, oz+1);
+        else if (panelBin == 3) push(ox, oy, oz, ox+th, oy+1, oz+1);
+        else if (panelBin == 2) push(ox, oy, oz+1.f-th, ox+1, oy+1, oz+1);
+        else if (panelBin == 5) push(ox, oy, oz, ox+1, oy+1, oz+th);
         else push(ox, oy, oz, ox+1, oy+1, oz+th);
         return n;
     }
@@ -896,17 +895,12 @@ bool GridData::ActivateCell(int cellIndex, const Vector* viewDir) {
         uint16_t tbit = (uint16_t)((st & 2) ? (st & ~2) : (st | 2));
         uint16_t ns = (uint16_t)(tbit & ~4);
         if (tbit & 2) {
-            // Opening: choose bit2 from viewDir so wings swing away from player
+            // kiloblocks: v = (axis bit0)? viewDir.x : viewDir.z; if v>=0 set bit2
             float vx = 0.f, vz = 0.f;
             if (viewDir) { vx = viewDir->x; vz = viewDir->z; }
-            // axis bit0: 0 → bars along Z (posts on X) → use view x; 1 → use view z
-            if (!(st & 1)) {
-                if (vx >= 0.f) ns = (uint16_t)(tbit | 4);
-                else ns = tbit;
-            } else {
-                if (vz >= 0.f) ns = (uint16_t)(tbit | 4);
-                else ns = tbit;
-            }
+            const float v = (st & 1) ? vx : vz;
+            if (v >= 0.f) ns = (uint16_t)(tbit | 4);
+            else ns = tbit;
         }
         ns = (uint16_t)(ns | 0xC000);
         SetCell(wx, wy, wz, type, ns);
