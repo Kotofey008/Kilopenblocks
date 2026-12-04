@@ -1027,6 +1027,11 @@ void RegionMesher::AddBlockFace(MeshBuffer& out, GridData& grid, int x, int y, i
             }
             // Emit via axis face so UVR&2 Y-rotation still applies on slab tops
             float y0 = fy + b[1] / 128.f, y1 = fy + b[4] / 128.f;
+            // Partial side faces: EmitAxisFace corner order can mirror U vs full
+            // cube EmitFace for XP/XN/ZP/ZN — swap U so UVR front/back match EXPS.
+            if (bf != 1 && bf != 4 && (uvr & 1) != 0) {
+                float t = u0; u0 = u1; u1 = t;
+            }
             EmitAxisFace(out, fx, y0, fz, fx + 1.f, y1, fz + 1.f,
                          ourFace, u0, v0, u1, v1, col, uvRot);
         }

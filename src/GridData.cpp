@@ -1796,9 +1796,14 @@ unsigned short GridData::ConfigureState(const GridDataTraceResult& tr,
     } else {
         // UVR≠0 OR BMT∈{6,7,10}: encode horizontal facing from player look
         float lx = lookDir.x, lz = lookDir.z;
-        // EXPS/binary: state&3 = BinaryLookFacingXZ as-is (no +2).
-        // Mesh/collision decode uses (state+2)&3 where geometry was player-centric.
+        // BinaryLookFacingXZ matches EXPS file encoding for raw state.
+        // Mesh for stairs/trapdoor decodes with (st+2)&3; UVR table uses st&3 as in
+        // binary — but player look→visual is 180° off for those paths, so write
+        // (look+2)&3 for BMT6/10 and UVR≠0 so placement matches what the player sees
+        // in correct EXPS worlds (world files stay as-is).
         state = BinaryLookFacingXZ(lx, lz);
+        if (bmt == 6 || bmt == 10 || (bmt == 0 && uvr != 0))
+            state = (unsigned short)((state + 2) & 3);
         // Equality of marker to the chosen cardinal (decompile bVar7)
         bool markerMatch = false;
         // marker from BinaryGetDirectionMarker for door is tr.face in PROJECT
