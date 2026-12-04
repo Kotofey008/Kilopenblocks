@@ -422,14 +422,18 @@ static const int kUvrFaceTable[4][6] = {
 // player is opposite look; table facing 0 keeps mat ZP on world ZP, so player
 // looking +Z would see ZN. Index the table with (state+2)&3 so front faces the
 // player (validated for UVR=1).
+// UVR bit flags (material[+0x08], kiloblocks m.uvRot / binary param_4[8]):
+//   bit0 (1): remap material face UVs via kRotFace[state&3][worldFace]
+//   bit1 (2): rotate UV corners on Y faces (binary face 1/4 = our +Y/-Y)
+//   bit2 (4): remap state facing 1→3, 2→0 before table index
+// UVR=3 = bit0|bit1. No (facing+2) — that broke EXPS world encoding.
 static int UvrTableFacing(int stateFacing, uint8_t uvr) {
     int f = stateFacing & 3;
-    // UVR bit2 (value 4): binary remaps facing 1→3, 2→0 before table index
     if (uvr & 4) {
         if (f == 1) f = 3;
         else if (f == 2) f = 0;
     }
-    return (f + 2) & 3;
+    return f;
 }
 
 void RegionMesher::FaceUV(const Material& mat, int ourFace, float& u0, float& v0, float& u1, float& v1,
@@ -441,16 +445,8 @@ void RegionMesher::FaceUV(const Material& mat, int ourFace, float& u0, float& v0
         if (uvr & 1) {
             int facing = UvrTableFacing((int)(orientState & 3), uvr);
             matBin = kUvrFaceTable[facing][binFace];
-            // UVR bit1 (value 2, set in UVR=3): after table, ZP/ZN material indices
-            // are opposite the player-facing convention used for UVR=1 sides.
-            // Binary table @ 0x10a1a0 maps world face→mat face; with (state+2)&3
-            // X sides match, but ZP(2)/ZN(5) read inverted for bit1 blocks (bed).
-            // Swap mat ZP↔ZN when bit1 set so near face gets the intended front tile.
-            if ((uvr & 2) != 0) {
-                if (matBin == 2) matBin = 5;
-                else if (matBin == 5) matBin = 2;
-            }
         }
+        // UVR bit1 only affects Y-face corner rotation in EmitAxisFace (not tile pick)
     }
     Texture::TileUV((int)mat.uFace(matBin), (int)mat.vFace(matBin), u0, v0, u1, v1);
 }
@@ -994,31 +990,45 @@ void RegionMesher::AddBlockFace(MeshBuffer& out, GridData& grid, int x, int y, i
         EmitBoxOurFace(out, fx, fy, fz, b, ourFace, uv, col);
     };
 
-    // ---- BMT 0 solid / slab — crop V on sides when partial ----
+    // ---- BMT 0 solid / slab — UVR applies for full and partial (BH=9 + UVR=3)
     if (cls == 0) {
         int ht = (int)mat.height();
         if (ht <= 0 || ht > 16) ht = 16;
         const bool upside = (st & 4) != 0;
-        int b[6] = {0, 0, 0, 128, 128, 128};
-        if (ht < 16) {
-            if (!upside) {
-                b[4] = ht * 8;
-            } else {
-                b[1] = (16 - ht) * 8;
-            }
-        }
-        float u0,v0,u1,v1;
-        float uv[8];
+        const uint8_t uvr = mat.uvr();
+        int uvRot = 0;
+        if ((uvr & 2) != 0 && (ourFace == 2 || ourFace == 3))
+            uvRot = UvrTableFacing((int)st & 3, uvr) | 4;
+
         if (ht >= 16) {
+            float u0,v0,u1,v1;
             FaceUV(mat, ourFace, u0, v0, u1, v1, st);
-            int uvRot = 0;
-            if ((mat.uvr() & 2) != 0 && (ourFace == 2 || ourFace == 3))
-                uvRot = UvrTableFacing((int)st & 3, mat.uvr()) | 4;
             EmitFace(out, x, y, z, ourFace, u0, v0, u1, v1, col, uvRot);
         } else {
-            BoxCropUV(mat, binFace, b, u0, v0, u1, v1, uv);
-            // UVR Y-face special still via EmitFace path for full; partial uses crop
-            EmitBoxOurFace(out, fx, fy, fz, b, ourFace, uv, col);
+            // Partial height: same UVR tile pick as full, crop V on side faces
+            int b[6] = {0, 0, 0, 128, 128, 128};
+            if (!upside) b[4] = ht * 8;
+            else b[1] = (16 - ht) * 8;
+
+            float u0,v0,u1,v1;
+            FaceUV(mat, ourFace, u0, v0, u1, v1, st);
+            // Side faces: crop V to height fraction (binary v/v1 adjust)
+            int bf = binFace;
+            if (bf != 1 && bf != 4) {
+                float frac = ht / 16.f;
+                if (!upside) {
+                    // keep bottom of tile
+                    float nv0 = v1 + (v0 - v1) * frac;
+                    v0 = nv0;
+                } else {
+                    float nv1 = v0 + (v1 - v0) * frac;
+                    v1 = nv1;
+                }
+            }
+            // Emit via axis face so UVR&2 Y-rotation still applies on slab tops
+            float y0 = fy + b[1] / 128.f, y1 = fy + b[4] / 128.f;
+            EmitAxisFace(out, fx, y0, fz, fx + 1.f, y1, fz + 1.f,
+                         ourFace, u0, v0, u1, v1, col, uvRot);
         }
         return;
     }
@@ -1060,9 +1070,10 @@ void RegionMesher::AddBlockFace(MeshBuffer& out, GridData& grid, int x, int y, i
     }
 
     // ---- BMT 6 stairs ----
-    // ConfigureState look encode: +Z→0, −X→1, −Z→2, +X→3
+    // EXPS/binary state&3: match kStairsBackFace + inverted vs player-look heuristic
+    // state 0 → high on −Z, 1 → +X, 2 → +Z, 3 → −X  (i.e. old map with +2)
     if (cls == 6) {
-        int dir = st & 3;
+        int dir = (st + 2) & 3; // decode EXPS state → internal high-side map
         bool upper = (st & 4) != 0;
         int low[6] = {0, 0, 0, 128, 64, 128};
         int high[6] = {0, 64, 0, 128, 128, 128};
@@ -1070,11 +1081,11 @@ void RegionMesher::AddBlockFace(MeshBuffer& out, GridData& grid, int x, int y, i
             low[1] = 64; low[4] = 128;
             high[1] = 0; high[4] = 64;
         }
-        // High half occupies the "facing" side of the cell
-        if (dir == 0)      { high[2] = 64; high[5] = 128; } // +Z
-        else if (dir == 1) { high[0] = 0;  high[3] = 64; }  // −X
-        else if (dir == 2) { high[2] = 0;  high[5] = 64; }  // −Z
-        else               { high[0] = 64; high[3] = 128; } // +X
+        // Internal: 0=+Z 1=−X 2=−Z 3=+X high
+        if (dir == 0)      { high[2] = 64; high[5] = 128; }
+        else if (dir == 1) { high[0] = 0;  high[3] = 64; }
+        else if (dir == 2) { high[2] = 0;  high[5] = 64; }
+        else               { high[0] = 64; high[3] = 128; }
         emitBox(low);
         emitBox(high);
         return;
@@ -1195,11 +1206,10 @@ void RegionMesher::AddBlockFace(MeshBuffer& out, GridData& grid, int x, int y, i
         return;
     }
 
-    // ---- BMT 10 trapdoor — closed top/bottom; open to side by facing encode
-    // facing: +Z→0 −X→1 −Z→2 +X→3 (same ConfigureState as stairs)
+    // ---- BMT 10 trapdoor — EXPS facing decode (state+2)&3 like stairs
     if (cls == 10) {
         if (ourFace != 0) return;
-        int facing = st & 3;
+        int facing = (st + 2) & 3;
         bool open = (st & 8) != 0;
         bool top = (st & 4) != 0;
         const int th = 24;
@@ -1208,17 +1218,12 @@ void RegionMesher::AddBlockFace(MeshBuffer& out, GridData& grid, int x, int y, i
             if (top) { b[1] = 128 - th; b[4] = 128; }
             else { b[1] = 0; b[4] = th; }
         } else {
-            if (facing == 0)      { b[2] = 64; b[5] = 128; } // open toward +Z
-            else if (facing == 1) { b[0] = 0;  b[3] = 64; }   // −X
-            else if (facing == 2) { b[2] = 0;  b[5] = 64; }   // −Z
-            else                  { b[0] = 64; b[3] = 128; }  // +X
-            // vertical full height when open
-            b[1] = 0; b[4] = 128;
-            // thin along open axis already set; ensure thickness
-            if (facing == 0) { b[2] = 128 - th; b[5] = 128; }
+            // open toward facing (after EXPS decode)
+            if (facing == 0)      { b[2] = 128 - th; b[5] = 128; }
             else if (facing == 1) { b[0] = 0; b[3] = th; }
             else if (facing == 2) { b[2] = 0; b[5] = th; }
-            else { b[0] = 128 - th; b[3] = 128; }
+            else                  { b[0] = 128 - th; b[3] = 128; }
+            b[1] = 0; b[4] = 128;
         }
         for (int of = 0; of < 6; ++of) {
             int bf = OurToBin(of);

@@ -782,8 +782,8 @@ int GridData::GetCellCollisionBoxArray(int cellIndex, CellAabb* out, int maxOut)
         return n;
     }
     if (cls == 6) {
-        // Match mesh: +Z=0 −X=1 −Z=2 +X=3
-        int facing = st & 3;
+        // EXPS: decode (st+2)&3 → internal high side 0=+Z 1=−X 2=−Z 3=+X
+        int facing = (st + 2) & 3;
         bool up = (st & 4) != 0;
         float yLow0 = up ? oy + 0.5f : oy;
         float yLow1 = yLow0 + 0.5f;
@@ -791,10 +791,10 @@ int GridData::GetCellCollisionBoxArray(int cellIndex, CellAabb* out, int maxOut)
         float yHigh1 = yHigh0 + 0.5f;
         push(ox, yLow0, oz, ox + 1.f, yLow1, oz + 1.f);
         float hx0=ox, hx1=ox+1.f, hz0=oz, hz1=oz+1.f;
-        if (facing == 0)      { hz0 = oz + 0.5f; hz1 = oz + 1.f; }   // +Z
-        else if (facing == 1) { hx0 = ox; hx1 = ox + 0.5f; }          // −X
-        else if (facing == 2) { hz0 = oz; hz1 = oz + 0.5f; }          // −Z
-        else                  { hx0 = ox + 0.5f; hx1 = ox + 1.f; }    // +X
+        if (facing == 0)      { hz0 = oz + 0.5f; hz1 = oz + 1.f; }
+        else if (facing == 1) { hx0 = ox; hx1 = ox + 0.5f; }
+        else if (facing == 2) { hz0 = oz; hz1 = oz + 0.5f; }
+        else                  { hx0 = ox + 0.5f; hx1 = ox + 1.f; }
         push(hx0, yHigh0, hz0, hx1, yHigh1, hz1);
         return n;
     }
@@ -834,8 +834,7 @@ int GridData::GetCellCollisionBoxArray(int cellIndex, CellAabb* out, int maxOut)
         return n;
     }
     if (cls == 10) {
-        // open=bit8, top=bit4; facing +Z=0 −X=1 −Z=2 +X=3
-        int facing = st & 3;
+        int facing = (st + 2) & 3;
         bool open = (st & 8) != 0;
         bool top = (st & 4) != 0;
         float th = 3.f / 16.f;
@@ -1797,11 +1796,9 @@ unsigned short GridData::ConfigureState(const GridDataTraceResult& tr,
     } else {
         // UVR≠0 OR BMT∈{6,7,10}: encode horizontal facing from player look
         float lx = lookDir.x, lz = lookDir.z;
+        // EXPS/binary: state&3 = BinaryLookFacingXZ as-is (no +2).
+        // Mesh/collision decode uses (state+2)&3 where geometry was player-centric.
         state = BinaryLookFacingXZ(lx, lz);
-        // Door/trapdoor: stock places panel / open-dir toward the player
-        // (BinaryLookFacingXZ alone puts them on the far side).
-        if (bmt == 7 || bmt == 10)
-            state = (unsigned short)((state + 2) & 3);
         // Equality of marker to the chosen cardinal (decompile bVar7)
         bool markerMatch = false;
         // marker from BinaryGetDirectionMarker for door is tr.face in PROJECT
