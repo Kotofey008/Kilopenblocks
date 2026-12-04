@@ -1246,9 +1246,27 @@ void RegionMesher::AddBlockFace(MeshBuffer& out, GridData& grid, int x, int y, i
     EmitFace(out, x, y, z, ourFace, u0, v0, u1, v1, col);
 }
 
-// AddWaterFace — kept from prior recovery (corner heights, dual YP)
+
+// ---------------------------------------------------------------------------
+// AddWaterFace — binary/kiloblocks: corner heights + kFlowUV distortion on YP,
+// dual-sided top, still vs flowing layer selection by flow direction.
+// Face order matches our mesher: 0=XP 1=XN 2=YP 3=YN 4=ZP 5=ZN
+// (binary AddWaterFace uses 0=XP 1=YP 2=ZP 3=XN 4=YN 5=ZN — mapped in caller).
+// ---------------------------------------------------------------------------
+static const char kFlowUV[16][8] = {
+    {64, -64, -64, -64, -64, 64, 64, 64},   {34, -83, -83, -34, -34, 83, 83, 34},
+    {0, -90, -90, 0, 0, 90, 90, 0},         {-34, -83, -83, 34, 34, 83, 83, -34},
+    {-64, -64, -63, 64, 64, 63, 64, -64},   {-83, -34, -34, 83, 83, 34, 34, -83},
+    {-90, 0, 0, 90, 90, 0, 0, -90},         {-83, 34, 34, 83, 83, -34, -34, -83},
+    {-63, 64, 64, 63, 63, -64, -64, -63},   {-34, 83, 83, 34, 34, -83, -83, -34},
+    {0, 90, 90, 0, 0, -90, -90, 0},         {34, 83, 83, -34, -34, -83, -83, 34},
+    {64, 64, 64, -64, -64, -64, -64, 64},   {83, 34, 34, -83, -83, -34, -34, 83},
+    {90, 0, 0, -90, -90, 0, 0, 90},         {83, -34, -34, -83, -83, 34, 34, 83}
+};
+
 void RegionMesher::EmitWaterFace(GridData& grid, MeshBuffer& out, int x, int y, int z, int face,
-                                 float u0, float v0, float u1, float v1, uint32_t color) {
+                                 float /*u0*/, float /*v0*/, float /*u1*/, float /*v1*/,
+                                 uint32_t color) {
     float h00 = WaterCornerHeight(grid, x, y, z, 0, 0);
     float h10 = WaterCornerHeight(grid, x, y, z, 1, 0);
     float h01 = WaterCornerHeight(grid, x, y, z, 0, 1);
@@ -1256,6 +1274,27 @@ void RegionMesher::EmitWaterFace(GridData& grid, MeshBuffer& out, int x, int y, 
     float selfH = WaterHeightFrac(grid, x, y, z);
     if (selfH <= 0.f && h00 <= 0.f && h10 <= 0.f && h01 <= 0.f && h11 <= 0.f)
         return;
+
+    // Flow-direction UV for top face (binary uses signed char offsets /64)
+    int flowDir = grid.GetWaterFlowDirection(x, y, z);
+    float fu[4], fv[4];
+    if (flowDir >= 0 && flowDir < 16) {
+        // kFlowUV layout: pairs (u,v) for corners 0..3 in binary order
+        // corners: 0=(x0,z0), 1=(x0,z1), 2=(x1,z1), 3=(x1,z0)
+        const char* uv = kFlowUV[flowDir];
+        // Map to 0..1 centred: offset/64 + 0.5-ish; binary uses 0x40 base = 64
+        auto toU = [](char c) { return 0.5f + (float)c / 128.f; };
+        auto toV = [](char c) { return 0.5f + (float)c / 128.f; };
+        // uv[0,1]=c0, [2,3]=c1, [4,5]=c2, [6,7]=c3
+        fu[0] = toU(uv[0]); fv[0] = toV(uv[1]);
+        fu[1] = toU(uv[2]); fv[1] = toV(uv[3]);
+        fu[2] = toU(uv[4]); fv[2] = toV(uv[5]);
+        fu[3] = toU(uv[6]); fv[3] = toV(uv[7]);
+    } else {
+        // still — axis-aligned full tile
+        fu[0]=0.f; fv[0]=1.f; fu[1]=0.f; fv[1]=0.f;
+        fu[2]=1.f; fv[2]=0.f; fu[3]=1.f; fv[3]=1.f;
+    }
 
     PCT1Vertex v[4];
     auto set = [&](int i, float px, float py, float pz, float u, float vv) {
@@ -1265,56 +1304,66 @@ void RegionMesher::EmitWaterFace(GridData& grid, MeshBuffer& out, int x, int y, 
     float fx = (float)x, fy = (float)y, fz = (float)z;
     auto push = [&]() { out.PushQuad(v); };
 
+    // Side UV: V scales with height so texture compresses with water level
+    auto sideUV = [&](float topA, float topB, float& uA, float& vA, float& uB, float& vB,
+                      float& uC, float& vC, float& uD, float& vD) {
+        uA = 0.f;  vA = 1.f - topA;
+        uB = 1.f;  vB = 1.f - topB;
+        uC = 1.f;  vC = 1.f;
+        uD = 0.f;  vD = 1.f;
+    };
+
     switch (face) {
-        case 0: {
+        case 0: { // XP
             float t0 = fy + h10, t1 = fy + h11;
-            float vt0 = v0 + (v1 - v0) * (1.f - h10);
-            float vt1 = v0 + (v1 - v0) * (1.f - h11);
-            set(0, fx+1, fy, fz,   u0, v1); set(1, fx+1, t0, fz,   u0, vt0);
-            set(2, fx+1, t1, fz+1, u1, vt1); set(3, fx+1, fy, fz+1, u1, v1);
+            float ua,va,ub,vb,uc,vc,ud,vd;
+            sideUV(h10, h11, ua,va, ub,vb, uc,vc, ud,vd);
+            set(0, fx+1, fy, fz,   ud, vd); set(1, fx+1, t0, fz,   ua, va);
+            set(2, fx+1, t1, fz+1, ub, vb); set(3, fx+1, fy, fz+1, uc, vc);
             push(); break;
         }
-        case 1: {
+        case 1: { // XN
             float t0 = fy + h01, t1 = fy + h00;
-            float vt0 = v0 + (v1 - v0) * (1.f - h01);
-            float vt1 = v0 + (v1 - v0) * (1.f - h00);
-            set(0, fx, fy, fz+1, u0, v1); set(1, fx, t0, fz+1, u0, vt0);
-            set(2, fx, t1, fz,   u1, vt1); set(3, fx, fy, fz,   u1, v1);
+            float ua,va,ub,vb,uc,vc,ud,vd;
+            sideUV(h01, h00, ua,va, ub,vb, uc,vc, ud,vd);
+            set(0, fx, fy, fz+1, ud, vd); set(1, fx, t0, fz+1, ua, va);
+            set(2, fx, t1, fz,   ub, vb); set(3, fx, fy, fz,   uc, vc);
             push(); break;
         }
-        case 2: {
-            set(0, fx,   fy+h00, fz,   u0, v1);
-            set(1, fx,   fy+h01, fz+1, u0, v0);
-            set(2, fx+1, fy+h11, fz+1, u1, v0);
-            set(3, fx+1, fy+h10, fz,   u1, v1);
+        case 2: { // YP — dual sided + flow UV
+            // corners: 0=(x0,z0)=h00, 1=(x0,z1)=h01, 2=(x1,z1)=h11, 3=(x1,z0)=h10
+            set(0, fx,   fy+h00, fz,   fu[0], fv[0]);
+            set(1, fx,   fy+h01, fz+1, fu[1], fv[1]);
+            set(2, fx+1, fy+h11, fz+1, fu[2], fv[2]);
+            set(3, fx+1, fy+h10, fz,   fu[3], fv[3]);
             push();
-            // dual-sided
-            set(0, fx+1, fy+h10, fz,   u1, v1);
-            set(1, fx+1, fy+h11, fz+1, u1, v0);
-            set(2, fx,   fy+h01, fz+1, u0, v0);
-            set(3, fx,   fy+h00, fz,   u0, v1);
+            // back face
+            set(0, fx+1, fy+h10, fz,   fu[3], fv[3]);
+            set(1, fx+1, fy+h11, fz+1, fu[2], fv[2]);
+            set(2, fx,   fy+h01, fz+1, fu[1], fv[1]);
+            set(3, fx,   fy+h00, fz,   fu[0], fv[0]);
             push();
             break;
         }
-        case 3: {
-            set(0, fx,   fy, fz+1, u0, v1); set(1, fx,   fy, fz,   u0, v0);
-            set(2, fx+1, fy, fz,   u1, v0); set(3, fx+1, fy, fz+1, u1, v1);
+        case 3: { // YN bottom
+            set(0, fx,   fy, fz+1, 0.f, 1.f); set(1, fx,   fy, fz,   0.f, 0.f);
+            set(2, fx+1, fy, fz,   1.f, 0.f); set(3, fx+1, fy, fz+1, 1.f, 1.f);
             push(); break;
         }
-        case 4: {
+        case 4: { // ZP
             float t0 = fy + h01, t1 = fy + h11;
-            float vt0 = v0 + (v1 - v0) * (1.f - h01);
-            float vt1 = v0 + (v1 - v0) * (1.f - h11);
-            set(0, fx+1, fy, fz+1, u0, v1); set(1, fx+1, t1, fz+1, u0, vt1);
-            set(2, fx,   t0, fz+1, u1, vt0); set(3, fx,   fy, fz+1, u1, v1);
+            float ua,va,ub,vb,uc,vc,ud,vd;
+            sideUV(h01, h11, ua,va, ub,vb, uc,vc, ud,vd);
+            set(0, fx,   fy, fz+1, ud, vd); set(1, fx,   t0, fz+1, ua, va);
+            set(2, fx+1, t1, fz+1, ub, vb); set(3, fx+1, fy, fz+1, uc, vc);
             push(); break;
         }
-        case 5: {
+        case 5: { // ZN
             float t0 = fy + h00, t1 = fy + h10;
-            float vt0 = v0 + (v1 - v0) * (1.f - h00);
-            float vt1 = v0 + (v1 - v0) * (1.f - h10);
-            set(0, fx,   fy, fz, u0, v1); set(1, fx,   t0, fz, u0, vt0);
-            set(2, fx+1, t1, fz, u1, vt1); set(3, fx+1, fy, fz, u1, v1);
+            float ua,va,ub,vb,uc,vc,ud,vd;
+            sideUV(h00, h10, ua,va, ub,vb, uc,vc, ud,vd);
+            set(0, fx,   fy, fz, ud, vd); set(1, fx,   t0, fz, ua, va);
+            set(2, fx+1, t1, fz, ub, vb); set(3, fx+1, fy, fz, uc, vc);
             push(); break;
         }
         default: break;
@@ -1343,12 +1392,17 @@ void RegionMesher::Build(GridData& grid, int ox, int oy, int oz,
         const int liquidType = CellLiquidType(grid, wx, wy, wz);
         if (t == 0 && liquidType < 0) continue;
 
-        // World liquids → layers 3/4 (water) or 5/6 (lava); still vs flow by level
+        // World liquids → layers 3/4 (water still/flow) or 5/6 (lava still/flow).
+        // Binary: still when GetWaterFlowDirection < 0 (or source level 0 with no slope).
         if (liquidType >= 0) {
+            int flowDir = grid.GetWaterFlowDirection(wx, wy, wz);
             int level = (int)((st & 0x1c00) >> 10);
+            bool still = (flowDir < 0) || (level == 0 && flowDir < 0);
+            // Prefer flowDir: -1 → still layer; else flowing layer
+            still = (flowDir < 0);
             int layer = (liquidType == 0)
-                ? ((level <= 1) ? 3 : 4)
-                : ((level <= 1) ? 5 : 6);
+                ? (still ? 3 : 4)
+                : (still ? 5 : 6);
             MeshBuffer& dst = layers[layer];
             float h = WaterHeightFrac(grid, wx, wy, wz);
             if (h > 0.f) {

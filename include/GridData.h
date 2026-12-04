@@ -253,6 +253,9 @@ public:
     unsigned short FindFlow(int x, int y, int z, int cellIdx, int maxDepth);
     // GetWaterBlockHeight @ 0x8b4a0 — height units 0..0x80
     int GetWaterBlockHeight(int x, int y, int z, int dx = 0, int dz = 0) const;
+    // GetWaterFlowDirection @ binary — returns -1 (still) or 0..15 flow sector
+    int GetWaterFlowDirection(int x, int y, int z) const;
+    Vector GetWaterFlowDirectionVec(const Vector& p) const;
     // InitMaterials @ 0x98720 / LoadMaterials @ 0x987d0 (blocks.txt)
     bool InitMaterials();
     bool LoadMaterials(const char* path);
