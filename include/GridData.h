@@ -429,7 +429,11 @@ public:
         if (asSource && level == 0) return WATER_SOURCE_STATE;
         return (unsigned short)(STATE_BIT_2000 | ((level & 7) << STATE_LEVEL_SHIFT));
     }
-    static unsigned short MakeLavaState(int /*level*/ = 0) { return LAVA_SOURCE_STATE; }
+    static unsigned short MakeLavaState(int level = 0) {
+        level = level < 0 ? 0 : (level > 7 ? 7 : level);
+        // presence 0x3C0 must stay set even at level 0 (source)
+        return (unsigned short)(0xC000 | STATE_BIT_3C0 | ((level & 7) << STATE_LEVEL_SHIFT));
+    }
 
     // True if cell is world-liquid (air+state or any type with fluid bits). Type 5 alone
     // without liquid state is the hidden material block, not simulated water.
