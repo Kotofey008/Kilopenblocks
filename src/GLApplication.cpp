@@ -544,6 +544,7 @@ void GLApplication::RenderWorld() {
 #endif
 
 #if defined(__ANDROID__)
+    // Water (layers 3–4): translucent, no depth write, no cull (dual top surface).
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glDepthMask(GL_FALSE);
@@ -560,16 +561,36 @@ void GLApplication::RenderWorld() {
     drawLayer(4);
 
 #if defined(__ANDROID__)
+    // Lava (layers 5–6): nearly opaque — depth prepass + cull so outer faces
+    // occlude internal geometry (fixes "see internals through outer faces").
     glMatrixMode(GL_TEXTURE);
     glLoadIdentity();
     if (game_.fluidAnim.enabled)
         glTranslatef(game_.fluidAnim.lavaOffsetU, 0.f, 0.f);
     glMatrixMode(GL_MODELVIEW);
+    glEnable(GL_CULL_FACE);
+    glCullFace(GL_BACK);
+    glDepthFunc(GL_LEQUAL);
+    glDepthMask(GL_TRUE);
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    glDisable(GL_BLEND);
 #endif
     if (lavaTex_.GLId()) lavaTex_.Bind();
     else blocksAtlas_.Bind();
-    drawLayer(5);
+#if defined(__ANDROID__)
+    drawLayer(5); // depth prepass
     drawLayer(6);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDepthMask(GL_FALSE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+#endif
+    drawLayer(5); // color
+    drawLayer(6);
+#if defined(__ANDROID__)
+    glDepthMask(GL_TRUE);
+    glDepthFunc(GL_LESS);
+#endif
 
     // EntityPlayerSet::Render @ 0x5de40 → DrawCursor @ 0x59a70
     // Gate: local player hit cellIndex >= 0 (binary this+0x26c → +0x100).

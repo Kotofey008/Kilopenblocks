@@ -882,6 +882,31 @@ bool GridData::ActivateCell(int cellIndex, const Vector* viewDir) {
         case 40: return swapType(39);
         case 44: return swapType(45);
         case 45: return swapType(44);
+        // Binary/kiloblocks ActivateCell: sponge-like liquid sources
+        // type 70 → water source (state 0xE000), type 81 → lava source (0xC3C0).
+        // If flow can leave downward → pure source; else air then flowing + FindFlow.
+        case 70:
+        case 81: {
+            const unsigned short liquid = (type == 70)
+                ? (unsigned short)WATER_SOURCE_STATE   // 0xE000 water source
+                : (unsigned short)LAVA_SOURCE_STATE;   // 0xC3C0 lava source
+            int down = IsFlowAllowed(cellIndex, FlowYN);
+            int below = CoordToIndex(wx, wy - 1, wz);
+            bool canFall = (down != 0) &&
+                (wy <= originY || below < 0 ||
+                 (IsFlowAllowed(below, FlowYP) & down) != 0);
+            if (canFall) {
+                // Place type=0 + source liquid state (binary newType=0)
+                SetCell(wx, wy, wz, 0, liquid);
+            } else {
+                // Clear to air first, then flowing liquid with direction nibble
+                SetCell(wx, wy, wz, 0, 0xC000);
+                unsigned short fl = FindFlow(wx, wy, wz, cellIndex, 7);
+                unsigned short ns = (unsigned short)(fl | liquid);
+                SetCell(wx, wy, wz, 0, ns);
+            }
+            return true;
+        }
         default: break;
     }
 
