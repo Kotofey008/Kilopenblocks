@@ -1253,7 +1253,8 @@ void RegionMesher::AddBlockFace(MeshBuffer& out, GridData& grid, int x, int y, i
 // Face order matches our mesher: 0=XP 1=XN 2=YP 3=YN 4=ZP 5=ZN
 // (binary AddWaterFace uses 0=XP 1=YP 2=ZP 3=XN 4=YN 5=ZN — mapped in caller).
 // ---------------------------------------------------------------------------
-static const char kFlowUV[16][8] = {
+// int8_t: plain char is often unsigned on ARM NDK → -64 etc. fail -Wc++11-narrowing
+static const int8_t kFlowUV[16][8] = {
     {64, -64, -64, -64, -64, 64, 64, 64},   {34, -83, -83, -34, -34, 83, 83, 34},
     {0, -90, -90, 0, 0, 90, 90, 0},         {-34, -83, -83, 34, 34, 83, 83, -34},
     {-64, -64, -63, 64, 64, 63, 64, -64},   {-83, -34, -34, 83, 83, 34, 34, -83},
@@ -1281,10 +1282,10 @@ void RegionMesher::EmitWaterFace(GridData& grid, MeshBuffer& out, int x, int y, 
     if (flowDir >= 0 && flowDir < 16) {
         // kFlowUV layout: pairs (u,v) for corners 0..3 in binary order
         // corners: 0=(x0,z0), 1=(x0,z1), 2=(x1,z1), 3=(x1,z0)
-        const char* uv = kFlowUV[flowDir];
+        const int8_t* uv = kFlowUV[flowDir];
         // Map to 0..1 centred: offset/64 + 0.5-ish; binary uses 0x40 base = 64
-        auto toU = [](char c) { return 0.5f + (float)c / 128.f; };
-        auto toV = [](char c) { return 0.5f + (float)c / 128.f; };
+        auto toU = [](int c) { return 0.5f + (float)c / 128.f; };
+        auto toV = [](int c) { return 0.5f + (float)c / 128.f; };
         // uv[0,1]=c0, [2,3]=c1, [4,5]=c2, [6,7]=c3
         fu[0] = toU(uv[0]); fv[0] = toV(uv[1]);
         fu[1] = toU(uv[2]); fv[1] = toV(uv[3]);
