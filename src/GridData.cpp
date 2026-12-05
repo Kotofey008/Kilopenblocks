@@ -2695,15 +2695,17 @@ void GridData::SpreadLava(int x, int y, int z, int srcLevel) {
 }
 
 void GridData::UpdateOneWaterState(int x, int y, int z) {
-    // Recovered from binary UpdateOneWaterState + kiloblocks GridDataWater.cpp.
-    // Architecture: liquid cells compute new level → SetCell; Spread* only marks
-    // neighbours 0x4000; empty dirty cells receive liquid next tick.
+    // Binary / kiloblocks UpdateOneWaterState (GridDataWater.cpp):
+    //   - Horizontal water: newLevel = minAdjLevel + 1, stop at 7
+    //   - Horizontal lava:  newLevel = minAdj + 1 + (minAdj != 1)  → steps 0→2→4→6 (~3 cells)
+    //   - Water/lava ABOVE with mutual Y flow: FORCE level = 1 (do NOT inherit stream level)
+    //   - Source (level 0): keep if ≥2 source neighbours OR solid/source support below
+    //   - SpreadWater marks 0x4000 only; empty dirty cells receive on this pass
     int idx = CoordToIndex(x, y, z);
     if (idx < 0 || idx >= (int)cellStates.size()) return;
     unsigned short st = cellStates[idx];
     unsigned char type = (idx < (int)cellTypes.size()) ? cellTypes[idx] : 0;
 
-    // Solids without flow permission: clear dirty and exit (air FTW=1, stone FTW=0)
     if (!materials.empty() && type < materials.size()) {
         if (materials[type].raw[0x1c] == 0 && materials[type].raw[0x1b] == 0) {
             if (st & STATE_BIT_4000)
@@ -2728,99 +2730,93 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
             return materials[t].col() != 0;
         return true;
     };
-    auto mutualFlow = [&](int a, int b, FlowType outF, FlowType inF) -> bool {
+    auto mutual = [&](int a, int b, FlowType outF, FlowType inF) -> bool {
         if (a < 0 || b < 0) return false;
         return (IsFlowAllowed(a, outF) & IsFlowAllowed(b, inF)) != 0;
     };
-    auto neighWaterLevel = [&](int ni) -> int {
-        if (ni < 0 || ni >= (int)cellStates.size()) return 8;
-        unsigned short s = cellStates[ni];
-        if ((s & STATE_BIT_2000) == 0) return 8;
-        return LiquidLevel(s);
-    };
-    auto neighLavaLevel = [&](int ni) -> int {
-        if (ni < 0 || ni >= (int)cellStates.size()) return 8;
-        unsigned short s = cellStates[ni];
-        if ((s & STATE_BIT_3C0) == 0 || (s & STATE_BIT_2000) != 0) return 8;
-        return LiquidLevel(s);
-    };
-
-    int below = CoordToIndex(x, y - 1, z);
-    int above = CoordToIndex(x, y + 1, z);
-    bool waterAbove = above >= 0 && (cellStates[above] & STATE_BIT_2000) != 0
-                      && mutualFlow(idx, above, FlowYP, FlowYN);
-    bool lavaAbove  = above >= 0 && (cellStates[above] & STATE_BIT_3C0) != 0
-                      && (cellStates[above] & STATE_BIT_2000) == 0
-                      && mutualFlow(idx, above, FlowYP, FlowYN);
-
     auto makeWater = [](int level) -> unsigned short {
         if (level < 0) level = 0;
         if (level > 7) level = 7;
-        // 0xC000 hierarchy + fluid bit + level
         return (unsigned short)(0xC000 | STATE_BIT_2000 | ((level & 7) << STATE_LEVEL_SHIFT));
     };
     auto makeLava = [](int level) -> unsigned short {
         if (level < 0) level = 0;
         if (level > 7) level = 7;
-        // lava presence 0x3C0 + level in 0x1C00 (source level 0 still has 0x3C0 set)
         return (unsigned short)(0xC000 | STATE_BIT_3C0 | ((level & 7) << STATE_LEVEL_SHIFT));
     };
+
+    int below = CoordToIndex(x, y - 1, z);
+    int above = CoordToIndex(x, y + 1, z);
+    // mutual Y flow required (kiloblocks IsWaterYP)
+    bool waterAbove = above >= 0 && (cellStates[above] & STATE_BIT_2000) != 0
+                      && mutual(idx, above, FlowYP, FlowYN);
+    bool lavaAbove  = above >= 0
+                      && (cellStates[above] & STATE_BIT_3C0) != 0
+                      && (cellStates[above] & STATE_BIT_2000) == 0
+                      && mutual(idx, above, FlowYP, FlowYN);
 
     // ---- WATER cell ----
     if (isWater) {
         int cur = LiquidLevel(st);
-        int newLevel = cur;
+        int newLevel = 8; // dry sentinel
         int sourceNeigh = 0;
         int minAdj = 8;
+        int feedCount = 0;
 
         for (int d = 0; d < 4; ++d) {
-            int nx = x + Hoff[d][0], nz = z + Hoff[d][1];
-            int ni = CoordToIndex(nx, y, nz);
+            int ni = CoordToIndex(x + Hoff[d][0], y, z + Hoff[d][1]);
             if (ni < 0) continue;
-            if (!mutualFlow(idx, ni, OutF[d], InF[d])) continue;
+            if (!mutual(idx, ni, OutF[d], InF[d])) continue;
             if ((cellStates[ni] & STATE_BIT_2000) == 0) continue;
             int nl = LiquidLevel(cellStates[ni]);
+            // Neighbour only feeds if it is source OR cannot fall (stable stream)
+            // kiloblocks: source always ok; flowing ok if level!=7 and can sit
             if (nl == 0) ++sourceNeigh;
             if (nl < minAdj) minAdj = nl;
+            ++feedCount;
         }
 
         bool supported = isSolid(below)
             || (below >= 0 && (cellStates[below] & STATE_BIT_2000)
                 && LiquidLevel(cellStates[below]) == 0);
 
-        if (cur == 0) {
-            // Source: stay if ≥2 source neighbours OR supported under
+        // Binary: water ABOVE forces level = 1 (NOT inherited stream level).
+        // That is what prevents "level 7 column" that never spreads horizontally.
+        if (waterAbove) {
+            newLevel = 1;
+            // source formation still wins when ≥2 source neighbours + support path
+            if (sourceNeigh >= 2 && (supported || (below >= 0 &&
+                    (cellStates[below] & STATE_BIT_2000))))
+                newLevel = 0;
+        } else if (cur == 0 || (feedCount > 0 && minAdj == 0 && sourceNeigh >= 1)) {
+            // source cell, or fed by source horizontally
             if (sourceNeigh >= 2 || supported)
                 newLevel = 0;
-            else {
-                newLevel = 1;
-                if (!supported && minAdj >= 7 && !waterAbove)
-                    newLevel = 8; // dry
-            }
-        } else if (waterAbove) {
-            newLevel = LiquidLevel(cellStates[above]);
-            if (newLevel > 7) newLevel = 7;
-            if (isSolid(below) && newLevel == 0) newLevel = 1;
+            else if (minAdj < 7) {
+                newLevel = minAdj + 1; // lose source → flowing
+                if (newLevel > 7) newLevel = 8;
+            } else
+                newLevel = 8;
         } else if (minAdj < 7) {
+            // kiloblocks: level = minAdj + 1
             newLevel = minAdj + 1;
             if (newLevel > 7) newLevel = 8;
-        } else if (!supported) {
-            newLevel = 8;
+        } else if (!supported && !waterAbove) {
+            newLevel = 8; // dry
         } else {
+            // no lower horizontal feed: evaporate edges
             newLevel = cur;
-            // edge evaporation when no lower feed
             if (minAdj >= 7 && cur > 0) newLevel = cur + 1;
             if (newLevel > 7) newLevel = 8;
         }
 
         if (newLevel >= 8) {
-            QueueLiquidCmd(x, y, z, 0, 0); // dry → air
+            QueueLiquidCmd(x, y, z, 0, 0);
             return;
         }
 
         unsigned short ns = makeWater(newLevel);
         if (newLevel > 0) {
-            // FindFlow direction nibble into 0x3C0 when cannot fall freely
             int canFall = IsFlowAllowed(idx, FlowYN);
             if (canFall == 0 || below < 0 ||
                 (IsFlowAllowed(below, FlowYP) & canFall) == 0) {
@@ -2830,20 +2826,15 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
         }
         ns = (unsigned short)(ns | STATE_BIT_4000);
 
-        if (newLevel != cur || (st & ~STATE_BIT_4000) != (ns & ~STATE_BIT_4000)) {
+        if (newLevel != cur || ((st ^ ns) & (STATE_BIT_2000 | STATE_LEVEL_MASK | STATE_BIT_3C0))) {
             QueueLiquidCmd(x, y, z, 0, ns);
         } else {
-            // stable level: keep dirty while still spreading
             if (newLevel < 7)
                 SetState(idx, (unsigned short)((st & ~STATE_BIT_4000) | STATE_BIT_4000));
             else if (st & STATE_BIT_4000)
                 SetState(idx, (unsigned short)(st & ~STATE_BIT_4000));
         }
-        // Always re-spread while level allows horizontal expansion
         if (newLevel < 7)
-            QueueLiquidCmd(x, y, z, 0xFE, (unsigned short)newLevel);
-        // Also mark below for fall when empty/deeper water
-        if (below >= 0 && mutualFlow(idx, below, FlowYN, FlowYP))
             QueueLiquidCmd(x, y, z, 0xFE, (unsigned short)newLevel);
         return;
     }
@@ -2851,52 +2842,63 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
     // ---- LAVA cell ----
     if (isLava) {
         int cur = LiquidLevel(st);
-        int newLevel = cur;
         int minAdj = 8;
         int sourceNeigh = 0;
+        int feedCount = 0;
 
         for (int d = 0; d < 4; ++d) {
             int ni = CoordToIndex(x + Hoff[d][0], y, z + Hoff[d][1]);
             if (ni < 0) continue;
-            if (!mutualFlow(idx, ni, OutF[d], InF[d])) continue;
-            int nl = neighLavaLevel(ni);
+            if (!mutual(idx, ni, OutF[d], InF[d])) continue;
+            unsigned short s = cellStates[ni];
+            if ((s & STATE_BIT_3C0) == 0 || (s & STATE_BIT_2000) != 0) continue;
+            int nl = LiquidLevel(s);
+            // kiloblocks: only neighbours with level < 6 can feed lava horizontally
+            if (nl >= 6) continue;
             if (nl == 0) ++sourceNeigh;
             if (nl < minAdj) minAdj = nl;
+            ++feedCount;
         }
-        bool supported = isSolid(below)
-            || (below >= 0 && neighLavaLevel(below) == 0);
 
-        // Non-lava ticks: only clear dirty for stable sources; no level change
+        bool supported = isSolid(below)
+            || (below >= 0 && (cellStates[below] & STATE_BIT_3C0) != 0
+                && (cellStates[below] & STATE_BIT_2000) == 0
+                && LiquidLevel(cellStates[below]) == 0);
+
         if (!lavaTick_) {
-            if (cur == 0 && (sourceNeigh >= 2 || supported)) {
-                if (st & STATE_BIT_4000)
-                    SetState(idx, (unsigned short)(st & ~STATE_BIT_4000));
-            }
-            // keep dirty so we revisit on lavaTick
+            // Non-lava tick: leave state; keep dirty for next lavaTick if still flowing
+            if (cur == 0 && (sourceNeigh >= 2 || supported) && (st & STATE_BIT_4000))
+                SetState(idx, (unsigned short)(st & ~STATE_BIT_4000));
             return;
         }
 
-        if (cur == 0) {
+        int newLevel = 8;
+        // Binary: lava ABOVE forces level = 1 (same as water — do not inherit)
+        if (lavaAbove) {
+            newLevel = 1;
+            if (sourceNeigh >= 2 && supported)
+                newLevel = 0;
+        } else if (cur == 0) {
             if (sourceNeigh >= 2 || supported)
                 newLevel = 0;
-            else {
-                newLevel = 1;
-                if (!supported && minAdj >= 6 && !lavaAbove)
-                    newLevel = 8;
-            }
-        } else if (lavaAbove) {
-            newLevel = LiquidLevel(cellStates[above]);
-            if (newLevel > 7) newLevel = 7;
-            if (isSolid(below) && newLevel == 0) newLevel = 1;
+            else if (minAdj < 6) {
+                // lose source: kiloblocks level = minAdj + 1 + (minAdj != 1)
+                int base = minAdj;
+                newLevel = base + 1 + (base != 1 ? 1 : 0);
+                if (newLevel > 6) newLevel = 8;
+            } else
+                newLevel = 8;
         } else if (minAdj < 6) {
-            // lava max horizontal level 6 (shorter than water's 7)
-            newLevel = minAdj + 1;
+            // kiloblocks kind==2: level = minAdj + 1 + (minAdj != 1)
+            // produces 0→2→4→6 chain (≈3 horizontal cells from source)
+            int base = minAdj;
+            newLevel = base + 1 + (base != 1 ? 1 : 0);
             if (newLevel > 6) newLevel = 8;
-        } else if (!supported) {
+        } else if (!supported && !lavaAbove) {
             newLevel = 8;
         } else {
             newLevel = cur;
-            if (minAdj >= 6 && cur > 0) newLevel = cur + 1;
+            if (minAdj >= 6 && cur > 0) newLevel = cur + 2;
             if (newLevel > 6) newLevel = 8;
         }
 
@@ -2906,17 +2908,6 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
         }
 
         unsigned short ns = (unsigned short)(makeLava(newLevel) | STATE_BIT_4000);
-        if (newLevel > 0) {
-            int canFall = IsFlowAllowed(idx, FlowYN);
-            if (canFall == 0 || below < 0 ||
-                (IsFlowAllowed(below, FlowYP) & canFall) == 0) {
-                unsigned short fl = FindFlow(x, y, z, idx, 7 - newLevel);
-                // for lava FindFlow overwrites 0x3C0 — keep presence via level packing
-                if (fl != 0)
-                    ns = (unsigned short)((ns & ~STATE_BIT_3C0) | (fl & STATE_BIT_3C0) | STATE_BIT_3C0);
-            }
-        }
-
         if (newLevel != cur)
             QueueLiquidCmd(x, y, z, 0, ns);
         else if (newLevel < 6)
@@ -2924,6 +2915,7 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
         else if (st & STATE_BIT_4000)
             SetState(idx, (unsigned short)(st & ~STATE_BIT_4000));
 
+        // SpreadLava only while level < 6
         if (newLevel < 6)
             QueueLiquidCmd(x, y, z, 0xFF, (unsigned short)newLevel);
         return;
@@ -2931,36 +2923,36 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
 
     // ---- EMPTY dirty cell: receive liquid ----
     if (isEmpty && (st & STATE_BIT_4000)) {
-        // Prefer fall from above (mutual flow already in waterAbove/lavaAbove)
+        // Fall from above: ALWAYS level 1 (binary forces level=1 on water/lava above).
+        // Never copy the parent's stream level — that created un-spreadable level-7 columns.
         if (waterAbove) {
-            int place = LiquidLevel(cellStates[above]);
-            if (place > 7) place = 7;
-            if (isSolid(below) && place == 0) place = 1;
+            int place = 1;
+            if (isSolid(below)) {
+                // still 1 on solid landing; source formation happens next ticks
+            }
             QueueLiquidCmd(x, y, z, 0, (unsigned short)(makeWater(place) | STATE_BIT_4000));
             return;
         }
         if (lavaAbove) {
-            if (!lavaTick_) {
-                // wait for lava tick; keep dirty
-                return;
-            }
-            int place = LiquidLevel(cellStates[above]);
-            if (isSolid(below) && place == 0) place = 1;
-            if (place <= 7)
-                QueueLiquidCmd(x, y, z, 0, (unsigned short)(makeLava(place) | STATE_BIT_4000));
+            if (!lavaTick_) return; // keep dirty until lava tick
+            QueueLiquidCmd(x, y, z, 0, (unsigned short)(makeLava(1) | STATE_BIT_4000));
             return;
         }
 
-        // Horizontal: pick lowest mutual-flow neighbour
+        // Horizontal receive with mutual flow
         int minW = 8, minL = 8;
         for (int d = 0; d < 4; ++d) {
             int ni = CoordToIndex(x + Hoff[d][0], y, z + Hoff[d][1]);
             if (ni < 0) continue;
-            if (!mutualFlow(idx, ni, OutF[d], InF[d])) continue;
-            int nw = neighWaterLevel(ni);
-            int nl = neighLavaLevel(ni);
-            if (nw < minW) minW = nw;
-            if (nl < minL) minL = nl;
+            if (!mutual(idx, ni, OutF[d], InF[d])) continue;
+            unsigned short s = cellStates[ni];
+            if ((s & STATE_BIT_2000) != 0) {
+                int nl = LiquidLevel(s);
+                if (nl < minW) minW = nl;
+            } else if ((s & STATE_BIT_3C0) != 0) {
+                int nl = LiquidLevel(s);
+                if (nl < 6 && nl < minL) minL = nl;
+            }
         }
 
         if (minW < 7) {
@@ -2972,15 +2964,15 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
             return;
         }
         if (minL < 6) {
-            if (!lavaTick_) return; // keep dirty until lava tick
-            int place = minL + 1;
+            if (!lavaTick_) return;
+            // same +1+(!=1) rule when materializing from horizontal lava neighbour
+            int place = minL + 1 + (minL != 1 ? 1 : 0);
             if (place <= 6)
                 QueueLiquidCmd(x, y, z, 0, (unsigned short)(makeLava(place) | STATE_BIT_4000));
             else
                 SetState(idx, (unsigned short)(st & ~STATE_BIT_4000));
             return;
         }
-        // nothing to receive
         SetState(idx, (unsigned short)(st & ~STATE_BIT_4000));
     }
 }
