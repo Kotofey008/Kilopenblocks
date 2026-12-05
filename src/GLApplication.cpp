@@ -114,6 +114,10 @@ void GLApplication::OnCreateGLContext() {
                         waterPal_.LoadPNGAsset(gm.waterPaletteFileName.c_str());
                     if (!gm.lavaPaletteFileName.empty())
                         lavaPal_.LoadPNGAsset(gm.lavaPaletteFileName.c_str());
+                // Binary TextureEffects: procedural noise + palette → texture pixels
+                waterEffectOk_ = waterEffect_.Init(waterTex_, waterPal_);
+                lavaEffectOk_ = lavaEffect_.Init(lavaPal_);
+
                 }
             }
         }
@@ -544,15 +548,13 @@ void GLApplication::RenderWorld() {
 #endif
 
 #if defined(__ANDROID__)
-    // Water (layers 3–4): translucent, no depth write, no cull (dual top surface).
+    // Water (layers 3–4): translucent; animation is TextureEffect pixel update, not UV scroll.
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glDepthMask(GL_FALSE);
     glDisable(GL_CULL_FACE);
     glMatrixMode(GL_TEXTURE);
     glLoadIdentity();
-    if (game_.fluidAnim.enabled)
-        glTranslatef(game_.fluidAnim.waterOffsetU, game_.fluidAnim.waterOffsetV, 0.f);
     glMatrixMode(GL_MODELVIEW);
 #endif
     if (waterTex_.GLId()) waterTex_.Bind();
@@ -565,8 +567,6 @@ void GLApplication::RenderWorld() {
     // occlude internal geometry (fixes "see internals through outer faces").
     glMatrixMode(GL_TEXTURE);
     glLoadIdentity();
-    if (game_.fluidAnim.enabled)
-        glTranslatef(game_.fluidAnim.lavaOffsetU, 0.f, 0.f);
     glMatrixMode(GL_MODELVIEW);
     glEnable(GL_CULL_FACE);
     glCullFace(GL_BACK);
@@ -968,6 +968,15 @@ void GLApplication::Frame() {
     // Stream/rebuild: dirty is per-Region +0x1f; GC always runs (no global stop).
     EnsureRegionMeshes();
     game_.GetGrid().ClearMeshesDirty();
+    // Procedural water/lava textures (binary Water/LavaTextureEffect @ 50ms)
+    if (game_.fluidAnim.enabled) {
+        ProceduralFrame frame;
+        const float dt = 1.f / 60.f;
+        if (waterEffectOk_ && waterEffect_.Update(dt, frame))
+            waterTex_.UpdateFromARGB(frame.width, frame.height, frame.pixels.data());
+        if (lavaEffectOk_ && lavaEffect_.Update(dt, frame))
+            lavaTex_.UpdateFromARGB(frame.width, frame.height, frame.pixels.data());
+    }
     RenderWorld();
     {
         int w = 800, h = 480;

@@ -353,6 +353,7 @@ public:
     int waterLongDeadline_ = 0;      // +0x2dc
     int waterClockMs_ = 0;           // accumulated scene time (ms) for gate
     uint8_t waterWasDue_ = 0;        // +0x2d0 setle result
+    bool lavaTick_ = false;         // +0x2d1: true when long deadline fires (period*8)
 
     void InitRegions();
     Region* GetRegionByWorld(int worldX, int worldZ);

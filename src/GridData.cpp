@@ -896,13 +896,13 @@ bool GridData::ActivateCell(int cellIndex, const Vector* viewDir) {
                 (wy <= originY || below < 0 ||
                  (IsFlowAllowed(below, FlowYP) & down) != 0);
             if (canFall) {
-                // Place type=0 + source liquid state (binary newType=0)
-                SetCell(wx, wy, wz, 0, liquid);
+                // Place type=0 + source liquid + dirty so Spread runs next tick
+                SetCell(wx, wy, wz, 0, (unsigned short)(liquid | STATE_BIT_4000));
             } else {
                 // Clear to air first, then flowing liquid with direction nibble
                 SetCell(wx, wy, wz, 0, 0xC000);
                 unsigned short fl = FindFlow(wx, wy, wz, cellIndex, 7);
-                unsigned short ns = (unsigned short)(fl | liquid);
+                unsigned short ns = (unsigned short)(fl | liquid | STATE_BIT_4000);
                 SetCell(wx, wy, wz, 0, ns);
             }
             return true;
@@ -2814,39 +2814,78 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
 
     // ---- LAVA cell ----
     if (isLava) {
+        // Lava only fully advances on lavaTick_ (binary long deadline / period*8).
+        // On non-lava ticks: clear dirty if nothing else, skip spread.
         int cur = LiquidLevel(st);
         int newLevel = cur;
         int minAdj = 8;
+        int sourceNeigh = 0;
         for (int d = 0; d < 4; ++d) {
-            int ni = CoordToIndex(x + Hoff[d][0], y, z + Hoff[d][1]);
+            int nx = x + Hoff[d][0], nz = z + Hoff[d][1];
+            int ni = CoordToIndex(nx, y, nz);
+            if (ni < 0) continue;
+            FlowType outF = (Hoff[d][0] > 0) ? FlowXP : (Hoff[d][0] < 0) ? FlowXN
+                           : (Hoff[d][1] > 0) ? FlowZP : FlowZN;
+            FlowType inF  = (Hoff[d][0] > 0) ? FlowXN : (Hoff[d][0] < 0) ? FlowXP
+                           : (Hoff[d][1] > 0) ? FlowZN : FlowZP;
+            if (!mutualFlow(idx, ni, outF, inF)) continue;
             int nl = neighLavaLevel(ni);
+            if (nl == 0) ++sourceNeigh;
             if (nl < minAdj) minAdj = nl;
         }
         bool supported = isSolid(below)
             || (below >= 0 && neighLavaLevel(below) == 0);
 
-        if (lavaAbove) {
-            newLevel = LiquidLevel(cellStates[above]);
-            if (isSolid(below) && newLevel == 0) newLevel = 1;
-        } else if (minAdj < 6) {
-            newLevel = minAdj + 1;
-        } else if (!supported) {
-            newLevel = 8;
-        }
-
-        if (newLevel >= 8) {
-            QueueLiquidCmd(x, y, z, 0, 0);
+        if (!lavaTick_) {
+            // Not a lava tick: keep state, clear dirty only if stable source
+            if (cur == 0 && (sourceNeigh >= 2 || supported)) {
+                if (st & STATE_BIT_4000)
+                    SetState(idx, (unsigned short)(st & ~STATE_BIT_4000));
+            }
             return;
         }
+
+        if (cur == 0) {
+            // Source: stay if ≥2 sources or supported; else become flowing 1
+            if (sourceNeigh >= 2 || supported)
+                newLevel = 0;
+            else {
+                newLevel = 1;
+                if (!supported && minAdj >= 6 && !lavaAbove)
+                    newLevel = 8;
+            }
+        } else if (lavaAbove) {
+            newLevel = LiquidLevel(cellStates[above]);
+            if (newLevel > 7) newLevel = 7;
+            if (isSolid(below) && newLevel == 0) newLevel = 1;
+        } else if (minAdj < 6) {
+            // Horizontal feed — lava max level 6 (shorter reach than water's 7)
+            newLevel = minAdj + 1;
+            if (newLevel > 6) newLevel = 8;
+        } else if (!supported) {
+            newLevel = 8;
+        } else {
+            newLevel = cur;
+            if (minAdj >= 6 && cur > 0) newLevel = cur + 1;
+            if (newLevel > 6) newLevel = 8;
+        }
+
         auto makeLava = [](int level) -> unsigned short {
             if (level < 0) level = 0;
             if (level > 7) level = 7;
             return (unsigned short)(STATE_BIT_3C0 | 0xC000 | ((level & 7) << STATE_LEVEL_SHIFT));
         };
-        if (newLevel != cur)
-            QueueLiquidCmd(x, y, z, 0, makeLava(newLevel));
-        if (newLevel <= 6)
+        if (newLevel >= 8) {
+            QueueLiquidCmd(x, y, z, 0, 0);
+            return;
+        }
+        if (newLevel != cur) {
+            QueueLiquidCmd(x, y, z, 0, (unsigned short)(makeLava(newLevel) | STATE_BIT_4000));
+        }
+        if (newLevel < 6)
             QueueLiquidCmd(x, y, z, 0xFF, (unsigned short)newLevel);
+        else if (st & STATE_BIT_4000)
+            SetState(idx, (unsigned short)(st & ~STATE_BIT_4000));
         return;
     }
 
@@ -2905,8 +2944,12 @@ void GridData::TickWater(int deltaMs, int maxSteps) {
     if (!waterWasDue_)
         return;
     waterDeadline_ = now + waterPeriod_; // +0x2d4 default 200
-    if (now >= waterLongDeadline_)
+    // Binary +0x2d1 / kiloblocks lavaTick_: true only on long deadline (period*8)
+    lavaTick_ = false;
+    if (now >= waterLongDeadline_) {
         waterLongDeadline_ = now + waterPeriod_ * 8;
+        lavaTick_ = true;
+    }
     UpdateWater(maxSteps);
 }
 
