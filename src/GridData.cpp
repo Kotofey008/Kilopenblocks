@@ -2323,12 +2323,10 @@ void GridData::FlushLiquidQueue(int& stepsLeft) {
         }
         int idx = CoordToIndex(c.x, c.y, c.z);
         if (idx >= 0) {
-            unsigned char ot = cellTypes[idx];
-            unsigned short os = cellStates[idx];
-            if (ot != c.type || ((os ^ c.state) & 0x3fff) != 0) {
-                SetCell(c.x, c.y, c.z, c.type, c.state);
-                --stepsLeft;
-            }
+            // Always apply — liquid level / fluid bits / clear must not be skipped.
+            // (Previous 0x3fff mask ignored 0xC000 and could drop updates.)
+            SetCell(c.x, c.y, c.z, c.type, c.state);
+            --stepsLeft;
         }
     }
     // leftover unprocessed stay; clear processed+spreads handling
@@ -2596,191 +2594,100 @@ Vector GridData::GetWaterFlowDirectionVec(const Vector& p) const {
     return Vector(kFlowVector[d][0], 0.0f, kFlowVector[d][1]);
 }
 
-void GridData::SpreadWater(int x, int y, int z, int srcLevel) {
-    // kiloblocks + vertical priority (confirmed against GridDataWater.cpp feed rules):
-    // 1) A cell that can fall never creates NEW horizontal liquid (only wakes below).
-    // 2) Empty targets that themselves can fall are never filled horizontally
-    //    (no floating arms in open air). Fall-from-above still fills them.
-    // 3) Existing higher-level water is always re-woken to dry/update.
+// ============================================================================
+// Liquid simulation — ported from kiloblocks GridDataWater.cpp (clean-room of 1.x binary)
+//
+// Storage: type stays 0; liquid is STATE bits only.
+//   0x2000 = water, 0x1C00 = level 0..7 (0 = source), 0x03C0 = lava presence / flow nibble
+//   0x4000 = needs update
+//
+// SpreadWater/Lava: ONLY set 0x4000 on neighbours (kiloblocks wake()).
+// UpdateOneWaterState: compute new level, SetCell, then queue Spread.
+// ============================================================================
+
+void GridData::SpreadWater(int x, int y, int z, int level) {
+    // Exact kiloblocks GridData::SpreadWater
     int self = CoordToIndex(x, y, z);
     if (self < 0) return;
     static const int Hoff[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};
-    static const FlowType OutF[4] = {FlowXP, FlowXN, FlowZP, FlowZN};
-    static const FlowType InF[4]  = {FlowXN, FlowXP, FlowZN, FlowZP};
 
-    auto flowOk = [&](int ni) -> bool {
-        if (ni < 0 || ni >= (int)cellTypes.size()) return false;
+    auto wake = [&](int ni, bool down) {
+        if (ni < 0 || ni >= (int)cellTypes.size()) return;
         unsigned char t = cellTypes[ni];
-        if (!materials.empty() && t < materials.size())
-            return materials[t].raw[0x1b] != 0 || materials[t].raw[0x1c] != 0;
-        return t == 0;
-    };
-    auto markDirty = [&](int ni) {
-        if (ni < 0 || ni >= (int)cellStates.size()) return;
-        unsigned short ns = cellStates[ni];
-        if ((ns & STATE_BIT_4000) == 0)
-            SetState(ni, (unsigned short)(ns | STATE_BIT_4000));
-    };
-    // Target cell (nx,ny,nz) can fall into empty / deeper water?
-    auto targetCanFall = [&](int ni, int nx, int ny, int nz) -> bool {
-        if (ni < 0 || ny <= originY) return false;
-        if (!flowOk(ni)) return false;
-        int f9 = IsFlowAllowed(ni, FlowYN);
-        if (f9 == 0) return false;
-        int bel = CoordToIndex(nx, ny - 1, nz);
-        if (bel < 0) return false;
-        if ((IsFlowAllowed(bel, FlowYP) & f9) == 0) return false;
-        unsigned short bs = cellStates[bel];
-        if ((bs & STATE_LIQUID_ANY) == 0) return true;
-        if ((bs & STATE_BIT_2000) != 0 && (bs & STATE_LEVEL_MASK) > 0x400) return true;
-        return false;
+        // flowFlags == 0 → blocked (solid without FTW)
+        if (!materials.empty() && t < materials.size()) {
+            if (materials[t].raw[0x1b] == 0 && materials[t].raw[0x1c] == 0) return;
+        } else if (t != 0) {
+            return;
+        }
+        unsigned short s = cellStates[ni];
+        bool ok;
+        if (down) {
+            // empty OR water with level >= 1  (0x400 < level bits)
+            ok = (s & STATE_LIQUID_ANY) == 0
+              || ((s & STATE_BIT_2000) != 0 && (s & STATE_LEVEL_MASK) > 0x400);
+        } else {
+            // empty && src level < 7  OR  water with higher level than src
+            ok = ((s & STATE_LIQUID_ANY) == 0 && level < 7)
+              || ((s & STATE_BIT_2000) != 0 && level < LiquidLevel(s));
+        }
+        if (ok && (s & STATE_BIT_4000) == 0)
+            SetState(ni, (unsigned short)(s | STATE_BIT_4000));
     };
 
-    bool selfCanFall = targetCanFall(self, x, y, z);
-    if (selfCanFall) {
-        int below = CoordToIndex(x, y - 1, z);
-        if (below >= 0) markDirty(below);
-        // Still re-wake existing water neighbours (so orphans dry), but NEVER empty
-        for (int d = 0; d < 4; ++d) {
-            int nx = x + Hoff[d][0], nz = z + Hoff[d][1];
-            int ni = CoordToIndex(nx, y, nz);
-            if (ni < 0) continue;
-            if ((IsFlowAllowed(self, OutF[d]) & IsFlowAllowed(ni, InF[d])) == 0) continue;
-            unsigned short ns = cellStates[ni];
-            if ((ns & STATE_BIT_2000) != 0 && srcLevel < LiquidLevel(ns))
-                markDirty(ni);
-        }
-        return;
-    }
-
-    // Stable stream: may expand horizontally into cells that cannot fall
-    if (srcLevel < 7) {
-        for (int d = 0; d < 4; ++d) {
-            int nx = x + Hoff[d][0], nz = z + Hoff[d][1];
-            int ni = CoordToIndex(nx, y, nz);
-            if (!flowOk(ni)) continue;
-            if ((IsFlowAllowed(self, OutF[d]) & IsFlowAllowed(ni, InF[d])) == 0) continue;
-            unsigned short ns = cellStates[ni];
-            unsigned char nt = cellTypes[ni];
-            bool empty = (ns & STATE_LIQUID_ANY) == 0 && nt == 0;
-            bool waterHigher = (ns & STATE_BIT_2000) != 0 && srcLevel < LiquidLevel(ns);
-            if (empty) {
-                // only onto supported floor (target cannot fall)
-                if (!targetCanFall(ni, nx, y, nz))
-                    markDirty(ni);
-            } else if (waterHigher) {
-                markDirty(ni);
-            }
-        }
-    }
-    // Always try below for fall even from stable (into cavity)
-    if (y > originY) {
-        int below = CoordToIndex(x, y - 1, z);
-        if (below >= 0 && flowOk(below) &&
-            (IsFlowAllowed(self, FlowYN) & IsFlowAllowed(below, FlowYP)) != 0) {
-            unsigned short bs = cellStates[below];
-            if ((bs & STATE_LIQUID_ANY) == 0 ||
-                ((bs & STATE_BIT_2000) && (bs & STATE_LEVEL_MASK) > 0x400))
-                markDirty(below);
-        }
-    }
+    for (int d = 0; d < 4; ++d)
+        wake(CoordToIndex(x + Hoff[d][0], y, z + Hoff[d][1]), false);
+    if (y > originY)
+        wake(CoordToIndex(x, y - 1, z), true);
+    (void)self;
 }
 
-void GridData::SpreadLava(int x, int y, int z, int srcLevel) {
+void GridData::SpreadLava(int x, int y, int z, int level) {
+    // Exact kiloblocks GridData::SpreadLava
     int self = CoordToIndex(x, y, z);
     if (self < 0) return;
     static const int Hoff[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};
-    static const FlowType OutF[4] = {FlowXP, FlowXN, FlowZP, FlowZN};
-    static const FlowType InF[4]  = {FlowXN, FlowXP, FlowZN, FlowZP};
     auto isLava = [](unsigned short s) {
         return (s & STATE_BIT_3C0) != 0 && (s & STATE_BIT_2000) == 0;
     };
-    auto flowOk = [&](int ni) -> bool {
-        if (ni < 0 || ni >= (int)cellTypes.size()) return false;
+    auto wake = [&](int ni, bool down) {
+        if (ni < 0 || ni >= (int)cellTypes.size()) return;
         unsigned char t = cellTypes[ni];
-        if (!materials.empty() && t < materials.size())
-            return materials[t].raw[0x1b] != 0 || materials[t].raw[0x1c] != 0;
-        return t == 0;
-    };
-    auto markDirty = [&](int ni) {
-        if (ni < 0 || ni >= (int)cellStates.size()) return;
-        unsigned short ns = cellStates[ni];
-        if ((ns & STATE_BIT_4000) == 0)
-            SetState(ni, (unsigned short)(ns | STATE_BIT_4000));
-    };
-    auto targetCanFall = [&](int ni, int nx, int ny, int nz) -> bool {
-        if (ni < 0 || ny <= originY) return false;
-        if (!flowOk(ni)) return false;
-        int f9 = IsFlowAllowed(ni, FlowYN);
-        if (f9 == 0) return false;
-        int bel = CoordToIndex(nx, ny - 1, nz);
-        if (bel < 0) return false;
-        if ((IsFlowAllowed(bel, FlowYP) & f9) == 0) return false;
-        unsigned short bs = cellStates[bel];
-        if ((bs & STATE_LIQUID_ANY) == 0) return true;
-        if (isLava(bs) && (bs & STATE_LEVEL_MASK) > 0x400) return true;
-        return false;
-    };
-
-    bool selfCanFall = targetCanFall(self, x, y, z);
-    if (selfCanFall) {
-        int below = CoordToIndex(x, y - 1, z);
-        if (below >= 0) markDirty(below);
-        for (int d = 0; d < 4; ++d) {
-            int nx = x + Hoff[d][0], nz = z + Hoff[d][1];
-            int ni = CoordToIndex(nx, y, nz);
-            if (ni < 0) continue;
-            if ((IsFlowAllowed(self, OutF[d]) & IsFlowAllowed(ni, InF[d])) == 0) continue;
-            unsigned short ns = cellStates[ni];
-            if (isLava(ns) && srcLevel < LiquidLevel(ns))
-                markDirty(ni);
+        if (!materials.empty() && t < materials.size()) {
+            if (materials[t].raw[0x1b] == 0 && materials[t].raw[0x1c] == 0) return;
+        } else if (t != 0) {
+            return;
         }
-        return;
-    }
-
-    if (srcLevel < 6) {
-        for (int d = 0; d < 4; ++d) {
-            int nx = x + Hoff[d][0], nz = z + Hoff[d][1];
-            int ni = CoordToIndex(nx, y, nz);
-            if (!flowOk(ni)) continue;
-            if ((IsFlowAllowed(self, OutF[d]) & IsFlowAllowed(ni, InF[d])) == 0) continue;
-            unsigned short ns = cellStates[ni];
-            unsigned char nt = cellTypes[ni];
-            bool empty = (ns & STATE_LIQUID_ANY) == 0 && nt == 0;
-            bool lavaHigher = isLava(ns) && srcLevel < LiquidLevel(ns);
-            if (empty) {
-                if (!targetCanFall(ni, nx, y, nz))
-                    markDirty(ni);
-            } else if (lavaHigher) {
-                markDirty(ni);
-            }
+        unsigned short s = cellStates[ni];
+        bool lava = isLava(s);
+        bool ok;
+        if (down) {
+            ok = (s & STATE_LIQUID_ANY) == 0
+              || (lava && (s & STATE_LEVEL_MASK) > 0x400);
+        } else {
+            ok = ((s & STATE_LIQUID_ANY) == 0 && level < 6)
+              || (lava && level < LiquidLevel(s));
         }
-    }
-    if (y > originY) {
-        int below = CoordToIndex(x, y - 1, z);
-        if (below >= 0 && flowOk(below) &&
-            (IsFlowAllowed(self, FlowYN) & IsFlowAllowed(below, FlowYP)) != 0) {
-            unsigned short bs = cellStates[below];
-            if ((bs & STATE_LIQUID_ANY) == 0 ||
-                (isLava(bs) && (bs & STATE_LEVEL_MASK) > 0x400))
-                markDirty(below);
-        }
-    }
+        if (ok && (s & STATE_BIT_4000) == 0)
+            SetState(ni, (unsigned short)(s | STATE_BIT_4000));
+    };
+    for (int d = 0; d < 4; ++d)
+        wake(CoordToIndex(x + Hoff[d][0], y, z + Hoff[d][1]), false);
+    if (y > originY)
+        wake(CoordToIndex(x, y - 1, z), true);
+    (void)self;
 }
 
 void GridData::UpdateOneWaterState(int x, int y, int z) {
-    // Feed rule (kiloblocks): neighbour feeds horizontally only if
-    //   - it is a source (level 0), OR
-    //   - it cannot fall AND level is not terminal (7 water / >=6 lava)
-    // Empty cells accept horizontal fill only if THEY cannot fall.
-    // No stable feed + no above + not a supported source → dry (kills orphans).
+    // Structured port of kiloblocks UpdateOneWaterState feed + level rules.
     int idx = CoordToIndex(x, y, z);
     if (idx < 0 || idx >= (int)cellStates.size()) return;
     unsigned short st = cellStates[idx];
     unsigned char type = (idx < (int)cellTypes.size()) ? cellTypes[idx] : 0;
 
-    if (!materials.empty() && type < materials.size()) {
-        if (materials[type].raw[0x1c] == 0 && materials[type].raw[0x1b] == 0) {
+    // Solids without flow permission: clear dirty
+    if (type != 0 && !materials.empty() && type < materials.size()) {
+        if (materials[type].raw[0x1b] == 0 && materials[type].raw[0x1c] == 0) {
             if (st & STATE_BIT_4000)
                 SetState(idx, (unsigned short)(st & ~STATE_BIT_4000));
             return;
@@ -2789,7 +2696,7 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
 
     const bool isWater = (st & STATE_BIT_2000) != 0;
     const bool isLava  = (st & STATE_BIT_3C0) != 0 && !isWater;
-    const bool isEmpty = !isWater && !isLava && type == 0;
+    const bool isEmpty = !isWater && !isLava; // type may be 0 or passthrough
 
     static const int Hoff[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};
     static const FlowType OutF[4] = {FlowXP, FlowXN, FlowZP, FlowZN};
@@ -2807,6 +2714,16 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
         if (a < 0 || b < 0) return false;
         return (IsFlowAllowed(a, outF) & IsFlowAllowed(b, inF)) != 0;
     };
+    // kiloblocks: neighbour n cannot fall if IsFlowAllowedYN(n)==0 OR
+    // mutual flow to cell below is blocked.
+    auto cannotFall = [&](int ni, int nx, int ny, int nz) -> bool {
+        int f9 = IsFlowAllowed(ni, FlowYN);
+        if (f9 == 0) return true;
+        if (ny <= originY) return true;
+        int bel = CoordToIndex(nx, ny - 1, nz);
+        if (bel < 0) return true;
+        return (IsFlowAllowed(bel, FlowYP) & f9) == 0;
+    };
     auto makeWater = [](int level) -> unsigned short {
         if (level < 0) level = 0;
         if (level > 7) level = 7;
@@ -2815,97 +2732,111 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
     auto makeLava = [](int level) -> unsigned short {
         if (level < 0) level = 0;
         if (level > 7) level = 7;
+        // presence bit always on for lava
         return (unsigned short)(0xC000 | STATE_BIT_3C0 | ((level & 7) << STATE_LEVEL_SHIFT));
-    };
-    auto cellCanFall = [&](int ni, int nx, int ny, int nz) -> bool {
-        if (ni < 0 || ny <= originY) return false;
-        int f9 = IsFlowAllowed(ni, FlowYN);
-        if (f9 == 0) return false;
-        int bel = CoordToIndex(nx, ny - 1, nz);
-        if (bel < 0) return false;
-        if ((IsFlowAllowed(bel, FlowYP) & f9) == 0) return false;
-        // Material of below must allow liquid (FTW/FTL)
-        if (!materials.empty() && bel < (int)cellTypes.size()) {
-            unsigned char bt = cellTypes[bel];
-            if (bt < materials.size() &&
-                materials[bt].raw[0x1b] == 0 && materials[bt].raw[0x1c] == 0)
-                return false;
-        }
-        unsigned short bs = cellStates[bel];
-        if ((bs & STATE_LIQUID_ANY) == 0) return true; // air / passthrough
-        if ((bs & STATE_BIT_2000) != 0 && (bs & STATE_LEVEL_MASK) > 0x400) return true;
-        if ((bs & STATE_BIT_3C0) != 0 && (bs & STATE_BIT_2000) == 0 &&
-            (bs & STATE_LEVEL_MASK) > 0x400) return true;
-        return false;
     };
 
     int below = CoordToIndex(x, y - 1, z);
     int above = CoordToIndex(x, y + 1, z);
-    bool waterAbove = above >= 0 && (cellStates[above] & STATE_BIT_2000) != 0
+    bool waterAbove = above >= 0 && (cellStates[above] & STATE_BIT_2000)
                       && mutual(idx, above, FlowYP, FlowYN);
     bool lavaAbove  = above >= 0
-                      && (cellStates[above] & STATE_BIT_3C0) != 0
-                      && (cellStates[above] & STATE_BIT_2000) == 0
+                      && (cellStates[above] & STATE_BIT_3C0)
+                      && !(cellStates[above] & STATE_BIT_2000)
                       && mutual(idx, above, FlowYP, FlowYN);
-    bool selfCanFall = cellCanFall(idx, x, y, z);
 
-    // ---- WATER ----
-    if (isWater) {
-        int cur = LiquidLevel(st);
-        int newLevel = 8;
-        int sourceNeigh = 0;
-        int minAdj = 8;
-        int stableFeed = 0;
-
+    // Helper: collect horizontal water feed (kiloblocks ok rule)
+    auto collectWaterFeed = [&](int& minAdj, int& sourceNeigh) {
+        minAdj = 8;
+        sourceNeigh = 0;
         for (int d = 0; d < 4; ++d) {
             int nx = x + Hoff[d][0], nz = z + Hoff[d][1];
             int ni = CoordToIndex(nx, y, nz);
             if (ni < 0) continue;
             if (!mutual(idx, ni, OutF[d], InF[d])) continue;
-            if ((cellStates[ni] & STATE_BIT_2000) == 0) continue;
-            int nl = LiquidLevel(cellStates[ni]);
-            bool feeds = false;
-            if (nl == 0) {
-                // Source feeds only if it is stable OR we are not requiring that —
-                // kiloblocks: source always. But a source that can fall still feeds
-                // for column continuity; horizontal expansion is gated in Spread.
-                feeds = true;
+            unsigned short s = cellStates[ni];
+            if ((s & STATE_BIT_2000) == 0) continue;
+            int nl = LiquidLevel(s);
+            // ok = source (level bits == 0) OR (cannot fall AND level != 7)
+            bool ok = false;
+            if ((s & STATE_LEVEL_MASK) == 0) {
+                ok = true;
                 ++sourceNeigh;
-            } else if (nl != 7 && !cellCanFall(ni, nx, y, nz)) {
-                feeds = true;
+            } else if (nl != 7 && cannotFall(ni, nx, y, nz)) {
+                ok = true;
             }
-            if (!feeds) continue;
+            if (!ok) continue;
             if (nl < minAdj) minAdj = nl;
-            ++stableFeed;
         }
+    };
+
+    auto collectLavaFeed = [&](int& minAdj, int& sourceNeigh) {
+        minAdj = 8;
+        sourceNeigh = 0;
+        for (int d = 0; d < 4; ++d) {
+            int nx = x + Hoff[d][0], nz = z + Hoff[d][1];
+            int ni = CoordToIndex(nx, y, nz);
+            if (ni < 0) continue;
+            if (!mutual(idx, ni, OutF[d], InF[d])) continue;
+            unsigned short s = cellStates[ni];
+            if ((s & STATE_BIT_3C0) == 0 || (s & STATE_BIT_2000) != 0) continue;
+            int nl = LiquidLevel(s);
+            if (nl >= 6) continue;
+            bool ok = false;
+            if (nl == 0) {
+                ok = true;
+                ++sourceNeigh;
+            } else if (cannotFall(ni, nx, y, nz)) {
+                ok = true;
+            }
+            if (!ok) continue;
+            if (nl < minAdj) minAdj = nl;
+        }
+    };
+
+    // ---- WATER cell ----
+    if (isWater) {
+        int cur = LiquidLevel(st);
+        int minAdj = 8, sourceNeigh = 0;
+        collectWaterFeed(minAdj, sourceNeigh);
 
         bool supported = isSolid(below)
             || (below >= 0 && (cellStates[below] & STATE_BIT_2000)
                 && LiquidLevel(cellStates[below]) == 0);
 
+        int newLevel;
+        // kiloblocks: water above forces level = 1, then source rule may set 0
         if (waterAbove) {
-            newLevel = (sourceNeigh >= 2 && (supported ||
-                        (below >= 0 && (cellStates[below] & STATE_BIT_2000)))) ? 0 : 1;
+            newLevel = 1;
+            if (sourceNeigh >= 2) {
+                // below must not block source formation (simplified L30c8)
+                if (supported || y <= originY)
+                    newLevel = 0;
+                else if (below >= 0 && (cellStates[below] & STATE_BIT_2000))
+                    newLevel = 0;
+            }
         } else if (cur == 0) {
+            // source: keep if ≥2 source neighbours OR supported
             if (sourceNeigh >= 2 || supported)
                 newLevel = 0;
-            else if (minAdj < 7 && stableFeed > 0) {
+            else if (minAdj < 7)
                 newLevel = minAdj + 1;
-                if (newLevel > 7) newLevel = 8;
-            } else
-                newLevel = 8;
-        } else if (stableFeed > 0 && minAdj < 7) {
+            else
+                newLevel = 8; // dry
+        } else if (minAdj < 7) {
             newLevel = minAdj + 1;
             if (newLevel > 7) newLevel = 8;
-        } else if (waterAbove) {
-            newLevel = 1;
-        } else {
-            // No stable feed and no column above → dry (orphan kill)
+        } else if (!supported) {
             newLevel = 8;
+        } else {
+            // supported but no lower neighbour → slowly dry edge
+            newLevel = cur + 1;
+            if (newLevel > 7) newLevel = 8;
         }
 
         if (newLevel >= 8) {
             QueueLiquidCmd(x, y, z, 0, 0);
+            // wake neighbours so they recompute
             for (int d = 0; d < 4; ++d) {
                 int ni = CoordToIndex(x + Hoff[d][0], y, z + Hoff[d][1]);
                 if (ni >= 0 && (cellStates[ni] & STATE_BIT_2000))
@@ -2917,82 +2848,76 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
         }
 
         unsigned short ns = makeWater(newLevel);
-        if (newLevel > 0 && !selfCanFall) {
-            unsigned short fl = FindFlow(x, y, z, idx, 7 - newLevel);
-            ns = (unsigned short)((ns & ~STATE_BIT_3C0) | (fl & STATE_BIT_3C0));
+        // FindFlow direction when cannot fall freely
+        if (newLevel > 0) {
+            int f8 = IsFlowAllowed(idx, FlowYN);
+            if (f8 == 0 || below < 0 ||
+                (IsFlowAllowed(below, FlowYP) & f8) == 0) {
+                unsigned short fl = FindFlow(x, y, z, idx, 7 - newLevel);
+                ns = (unsigned short)((ns & ~STATE_BIT_3C0) | (fl & STATE_BIT_3C0));
+            }
         }
         ns = (unsigned short)(ns | STATE_BIT_4000);
 
-        if (newLevel != cur || ((st ^ ns) & (STATE_BIT_2000 | STATE_LEVEL_MASK | STATE_BIT_3C0))) {
+        bool changed = (newLevel != cur) ||
+            ((st ^ ns) & (STATE_BIT_2000 | STATE_LEVEL_MASK | STATE_BIT_3C0)) != 0;
+        if (changed) {
             QueueLiquidCmd(x, y, z, 0, ns);
         } else {
-            if (newLevel < 7 || selfCanFall)
+            // clear dirty unless still spreading
+            if (newLevel < 7)
                 SetState(idx, (unsigned short)((st & ~STATE_BIT_4000) | STATE_BIT_4000));
             else if (st & STATE_BIT_4000)
                 SetState(idx, (unsigned short)(st & ~STATE_BIT_4000));
         }
-        if (newLevel < 7 || selfCanFall)
+        // kiloblocks: if kind==1 && level < 7 → SpreadWater
+        if (newLevel < 7)
             QueueLiquidCmd(x, y, z, 0xFE, (unsigned short)newLevel);
         return;
     }
 
-    // ---- LAVA ----
+    // ---- LAVA cell ----
     if (isLava) {
         int cur = LiquidLevel(st);
-        int minAdj = 8;
-        int sourceNeigh = 0;
-        int stableFeed = 0;
-
-        for (int d = 0; d < 4; ++d) {
-            int nx = x + Hoff[d][0], nz = z + Hoff[d][1];
-            int ni = CoordToIndex(nx, y, nz);
-            if (ni < 0) continue;
-            if (!mutual(idx, ni, OutF[d], InF[d])) continue;
-            unsigned short s = cellStates[ni];
-            if ((s & STATE_BIT_3C0) == 0 || (s & STATE_BIT_2000) != 0) continue;
-            int nl = LiquidLevel(s);
-            if (nl >= 6) continue;
-            bool feeds = false;
-            if (nl == 0) {
-                feeds = true;
-                ++sourceNeigh;
-            } else if (!cellCanFall(ni, nx, y, nz)) {
-                feeds = true;
-            }
-            if (!feeds) continue;
-            if (nl < minAdj) minAdj = nl;
-            ++stableFeed;
-        }
+        int minAdj = 8, sourceNeigh = 0;
+        collectLavaFeed(minAdj, sourceNeigh);
 
         bool supported = isSolid(below)
-            || (below >= 0 && (cellStates[below] & STATE_BIT_3C0) != 0
-                && (cellStates[below] & STATE_BIT_2000) == 0
+            || (below >= 0 && (cellStates[below] & STATE_BIT_3C0)
+                && !(cellStates[below] & STATE_BIT_2000)
                 && LiquidLevel(cellStates[below]) == 0);
 
         if (!lavaTick_) {
-            if (cur == 0 && (sourceNeigh >= 2 || supported) && (st & STATE_BIT_4000) && !selfCanFall)
+            // Non-lava tick: leave level alone; clear dirty only for stable sources
+            if (cur == 0 && (sourceNeigh >= 2 || supported) && (st & STATE_BIT_4000))
                 SetState(idx, (unsigned short)(st & ~STATE_BIT_4000));
             return;
         }
 
-        int newLevel = 8;
+        int newLevel;
         if (lavaAbove) {
-            newLevel = (sourceNeigh >= 2 && supported) ? 0 : 1;
+            newLevel = 1;
+            if (sourceNeigh >= 2 && supported)
+                newLevel = 0;
         } else if (cur == 0) {
             if (sourceNeigh >= 2 || supported)
                 newLevel = 0;
-            else if (minAdj < 6 && stableFeed > 0) {
+            else if (minAdj < 6) {
+                // kiloblocks: level = min + 1 + (min != 1)
                 int base = minAdj;
                 newLevel = base + 1 + (base != 1 ? 1 : 0);
                 if (newLevel > 6) newLevel = 8;
             } else
                 newLevel = 8;
-        } else if (stableFeed > 0 && minAdj < 6) {
+        } else if (minAdj < 6) {
             int base = minAdj;
             newLevel = base + 1 + (base != 1 ? 1 : 0);
             if (newLevel > 6) newLevel = 8;
+        } else if (!supported) {
+            newLevel = 8;
         } else {
-            newLevel = 8; // orphan
+            newLevel = cur + 2;
+            if (newLevel > 6) newLevel = 8;
         }
 
         if (newLevel >= 8) {
@@ -3008,72 +2933,53 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
         unsigned short ns = (unsigned short)(makeLava(newLevel) | STATE_BIT_4000);
         if (newLevel != cur)
             QueueLiquidCmd(x, y, z, 0, ns);
-        else if (newLevel < 6 || selfCanFall)
+        else if (newLevel < 6)
             SetState(idx, (unsigned short)((st & ~STATE_BIT_4000) | STATE_BIT_4000));
         else if (st & STATE_BIT_4000)
             SetState(idx, (unsigned short)(st & ~STATE_BIT_4000));
 
-        if (newLevel < 6 || selfCanFall)
+        // kiloblocks: kind==2 && lavaTick && level < 6 → SpreadLava
+        if (newLevel < 6)
             QueueLiquidCmd(x, y, z, 0xFF, (unsigned short)newLevel);
         return;
     }
 
-    // ---- EMPTY dirty ----
+    // ---- EMPTY / passthrough dirty cell: receive liquid ----
+    // kiloblocks reaches this via kind==0 then neighbour scan at L265a.
     if (isEmpty && (st & STATE_BIT_4000)) {
-        // Vertical from above: always allowed (creates the fall column)
         if (waterAbove) {
             QueueLiquidCmd(x, y, z, 0, (unsigned short)(makeWater(1) | STATE_BIT_4000));
             return;
         }
         if (lavaAbove) {
-            if (!lavaTick_) return;
+            if (!lavaTick_) return; // keep dirty
             QueueLiquidCmd(x, y, z, 0, (unsigned short)(makeLava(1) | STATE_BIT_4000));
             return;
         }
 
-        // Horizontal: ONLY if this empty cell cannot fall (has floor)
-        if (selfCanFall) {
-            SetState(idx, (unsigned short)(st & ~STATE_BIT_4000));
-            return;
-        }
-
-        int minW = 8, minL = 8;
-        for (int d = 0; d < 4; ++d) {
-            int nx = x + Hoff[d][0], nz = z + Hoff[d][1];
-            int ni = CoordToIndex(nx, y, nz);
-            if (ni < 0) continue;
-            if (!mutual(idx, ni, OutF[d], InF[d])) continue;
-            unsigned short s = cellStates[ni];
-            if ((s & STATE_BIT_2000) != 0) {
-                int nl = LiquidLevel(s);
-                // feeder must be source or stable non-terminal
-                if (nl != 0 && (nl == 7 || cellCanFall(ni, nx, y, nz)))
-                    continue;
-                if (nl < minW) minW = nl;
-            } else if ((s & STATE_BIT_3C0) != 0 && (s & STATE_BIT_2000) == 0) {
-                int nl = LiquidLevel(s);
-                if (nl >= 6) continue;
-                if (nl != 0 && cellCanFall(ni, nx, y, nz)) continue;
-                if (nl < minL) minL = nl;
-            }
-        }
+        int minW = 8, srcW = 0;
+        collectWaterFeed(minW, srcW);
         if (minW < 7) {
             int place = minW + 1;
-            if (place <= 7)
+            if (place <= 7) {
                 QueueLiquidCmd(x, y, z, 0, (unsigned short)(makeWater(place) | STATE_BIT_4000));
-            else
-                SetState(idx, (unsigned short)(st & ~STATE_BIT_4000));
-            return;
+                return;
+            }
         }
-        if (minL < 6) {
-            if (!lavaTick_) return;
-            int place = minL + 1 + (minL != 1 ? 1 : 0);
-            if (place <= 6)
-                QueueLiquidCmd(x, y, z, 0, (unsigned short)(makeLava(place) | STATE_BIT_4000));
-            else
-                SetState(idx, (unsigned short)(st & ~STATE_BIT_4000));
-            return;
+
+        if (lavaTick_) {
+            int minL = 8, srcL = 0;
+            collectLavaFeed(minL, srcL);
+            if (minL < 6) {
+                int place = minL + 1 + (minL != 1 ? 1 : 0);
+                if (place <= 6) {
+                    QueueLiquidCmd(x, y, z, 0, (unsigned short)(makeLava(place) | STATE_BIT_4000));
+                    return;
+                }
+            }
         }
+
+        // nothing to receive
         SetState(idx, (unsigned short)(st & ~STATE_BIT_4000));
     }
 }
