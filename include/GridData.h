@@ -101,20 +101,15 @@ struct Material {
     uint8_t sizeH() const { return raw[0x19]; }
     uint8_t sizeL() const { return raw[0x1a]; }
     uint8_t flowPerm(int flowType) const {
-        // FTL at +0x1b, FTW at +0x1c. Binary indexes +0x1b+FlowType, but only two
-        // columns exist in blocks.txt; +0x20 is S-Index — must not be read as perm.
-        // FlowXP=0→FTL, FlowXN=1→FTW; Y/Z reuse FTL (or FTW if FTL clear).
+        // blocks.txt only has FTL (+0x1b) and FTW (+0x1c).
+        // initDefault stores selIndex fragments at 0x1e/0x1f — NEVER treat as flow.
+        // FlowXP=0 → FTL; FlowXN=1 → FTW else FTL; Y/Z → FTL else FTW.
         int ft = flowType % 6;
         if (ft == 0) return raw[0x1b];
         if (ft == 1) return raw[0x1c] ? raw[0x1c] : raw[0x1b];
-        // YP/YN/ZP/ZN: expanded slots 0x1d..0x1f if set, else FTL then FTW
-        if (ft >= 2 && ft <= 4) {
-            uint8_t p = raw[0x1b + ft]; // 0x1d,0x1e,0x1f
-            if (p) return p;
-            return raw[0x1b] ? raw[0x1b] : raw[0x1c];
-        }
-        // FlowZN=5 would land on S-Index — use FTW/FTL only
-        return raw[0x1c] ? raw[0x1c] : raw[0x1b];
+        // YP=2: prefer expanded 0x1d if LoadMaterials set it
+        if (ft == 2 && raw[0x1d]) return raw[0x1d];
+        return raw[0x1b] ? raw[0x1b] : raw[0x1c];
     }
     int16_t selIndex() const {
         return (int16_t)(raw[0x20] | (raw[0x21] << 8));
@@ -125,6 +120,12 @@ struct Material {
         raw[0x00] = 0x10;
         raw[0x04] = 0x07;
         raw[0x06] = 0x01;
+        // Air (index 0): FTL/FTW = 1 so liquids can enter empty cells before/without LoadMaterials
+        if (index == 0) {
+            raw[0x06] = 0; // col = 0 (not solid)
+            raw[0x1b] = 1;
+            raw[0x1c] = 1;
+        }
         raw[0x1e] = (uint8_t)(index & 0xff);
         raw[0x1f] = (uint8_t)((index >> 8) & 0xff);
         raw[0x20] = 0xff;

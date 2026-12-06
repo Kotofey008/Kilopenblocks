@@ -2613,26 +2613,29 @@ Vector GridData::GetWaterFlowDirectionVec(const Vector& p) const {
 //   receivers so flow is visible even if hierarchy scan order misses them.
 // ============================================================================
 
-void GridData::SpreadWater(int x, int y, int z, int level) {
-    // kiloblocks SpreadWater — wake neighbours (set 0x4000)
-    int self = CoordToIndex(x, y, z);
-    if (self < 0) return;
-    static const int Hoff[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};
+// ============================================================================
+// LIQUID ENGINE — port of kiloblocks GridDataWater.cpp + TrackedBits scan
+//
+// Why previous ports "never flowed":
+#  hierarchy aux4000* desynced from cellStates 0x4000 → UpdateWater visited
+#  nothing. Queue flush dropped cmds. This version ALWAYS scans cellStates for
+#  0x4000 (same as TrackedBits::FindNext walking data[i]&mask) and applies
+#  SetCell/Spread synchronously like FlushStateBuffer in the same pass.
+// ============================================================================
 
-    auto canReceive = [&](int ni) -> bool {
-        if (ni < 0 || ni >= (int)cellTypes.size()) return false;
+void GridData::SpreadWater(int x, int y, int z, int level) {
+    // kiloblocks GridData::SpreadWater — exact wake predicates
+    static const int Hoff[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};
+    auto wake = [&](int ni, bool down) {
+        if (ni < 0 || ni >= (int)cellTypes.size()) return;
         unsigned char t = cellTypes[ni];
         if (!materials.empty() && t < materials.size()) {
-            // flowFlags==0 blocked
+            // flowFlags == 0 → blocked
             if (materials[t].raw[0x1b] == 0 && materials[t].raw[0x1c] == 0)
-                return false;
+                return;
         } else if (t != 0) {
-            return false;
+            return;
         }
-        return true;
-    };
-    auto wake = [&](int ni, bool down) {
-        if (!canReceive(ni)) return;
         unsigned short s = cellStates[ni];
         bool ok;
         if (down) {
@@ -2643,37 +2646,30 @@ void GridData::SpreadWater(int x, int y, int z, int level) {
               || ((s & STATE_BIT_2000) != 0 && level < LiquidLevel(s));
         }
         if (!ok) return;
+        // TrackedBits::Write equivalent: set kUpdate on states_
         if ((s & STATE_BIT_4000) == 0)
             SetState(ni, (unsigned short)(s | STATE_BIT_4000));
     };
-
     for (int d = 0; d < 4; ++d)
         wake(CoordToIndex(x + Hoff[d][0], y, z + Hoff[d][1]), false);
     if (y > originY)
         wake(CoordToIndex(x, y - 1, z), true);
-    (void)self;
 }
 
 void GridData::SpreadLava(int x, int y, int z, int level) {
-    int self = CoordToIndex(x, y, z);
-    if (self < 0) return;
     static const int Hoff[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};
     auto isLava = [](unsigned short s) {
         return (s & STATE_BIT_3C0) != 0 && (s & STATE_BIT_2000) == 0;
     };
-    auto canReceive = [&](int ni) -> bool {
-        if (ni < 0 || ni >= (int)cellTypes.size()) return false;
+    auto wake = [&](int ni, bool down) {
+        if (ni < 0 || ni >= (int)cellTypes.size()) return;
         unsigned char t = cellTypes[ni];
         if (!materials.empty() && t < materials.size()) {
             if (materials[t].raw[0x1b] == 0 && materials[t].raw[0x1c] == 0)
-                return false;
+                return;
         } else if (t != 0) {
-            return false;
+            return;
         }
-        return true;
-    };
-    auto wake = [&](int ni, bool down) {
-        if (!canReceive(ni)) return;
         unsigned short s = cellStates[ni];
         bool lava = isLava(s);
         bool ok;
@@ -2692,20 +2688,25 @@ void GridData::SpreadLava(int x, int y, int z, int level) {
         wake(CoordToIndex(x + Hoff[d][0], y, z + Hoff[d][1]), false);
     if (y > originY)
         wake(CoordToIndex(x, y - 1, z), true);
-    (void)self;
 }
 
 void GridData::UpdateOneWaterState(int x, int y, int z) {
+    // Structured equivalent of kiloblocks UpdateOneWaterState after kind classify
     int idx = CoordToIndex(x, y, z);
     if (idx < 0 || idx >= (int)cellStates.size()) return;
     unsigned short st = cellStates[idx];
-    unsigned char type = (idx < (int)cellTypes.size()) ? cellTypes[idx] : 0;
+    unsigned char type = cellTypes[idx];
 
-    // Non-flow materials: drop dirty bit
+    // CLEAR path at end of kiloblocks: always drop 0x4000 unless we re-set it
+    auto clearDirty = [&]() {
+        unsigned short s = cellStates[idx];
+        if (s & STATE_BIT_4000)
+            SetState(idx, (unsigned short)(s & ~STATE_BIT_4000));
+    };
+
     if (type != 0 && !materials.empty() && type < materials.size()) {
         if (materials[type].raw[0x1b] == 0 && materials[type].raw[0x1c] == 0) {
-            if (st & STATE_BIT_4000)
-                SetState(idx, (unsigned short)(st & ~STATE_BIT_4000));
+            clearDirty();
             return;
         }
     }
@@ -2730,7 +2731,6 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
         if (a < 0 || b < 0) return false;
         return (IsFlowAllowed(a, outF) & IsFlowAllowed(b, inF)) != 0;
     };
-    // kiloblocks: cannot fall if YN blocked or mutual to below blocked
     auto cannotFall = [&](int ni, int nx, int ny, int nz) -> bool {
         int f9 = IsFlowAllowed(ni, FlowYN);
         if (f9 == 0) return true;
@@ -2742,6 +2742,7 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
     auto makeWater = [](int level) -> unsigned short {
         if (level < 0) level = 0;
         if (level > 7) level = 7;
+        // 0xC000 hierarchy/active bits used by binary on write
         return (unsigned short)(0xC000 | STATE_BIT_2000 | ((level & 7) << STATE_LEVEL_SHIFT));
     };
     auto makeLava = [](int level) -> unsigned short {
@@ -2760,8 +2761,7 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
                       && mutual(idx, above, FlowYP, FlowYN);
 
     auto collectWaterFeed = [&](int& minAdj, int& sourceNeigh) {
-        minAdj = 8;
-        sourceNeigh = 0;
+        minAdj = 8; sourceNeigh = 0;
         for (int d = 0; d < 4; ++d) {
             int nx = x + Hoff[d][0], nz = z + Hoff[d][1];
             int ni = CoordToIndex(nx, y, nz);
@@ -2771,19 +2771,14 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
             if ((s & STATE_BIT_2000) == 0) continue;
             int nl = LiquidLevel(s);
             bool ok = false;
-            if ((s & STATE_LEVEL_MASK) == 0) {
-                ok = true;
-                ++sourceNeigh;
-            } else if (nl != 7 && cannotFall(ni, nx, y, nz)) {
-                ok = true;
-            }
+            if ((s & STATE_LEVEL_MASK) == 0) { ok = true; ++sourceNeigh; }
+            else if (nl != 7 && cannotFall(ni, nx, y, nz)) ok = true;
             if (!ok) continue;
             if (nl < minAdj) minAdj = nl;
         }
     };
     auto collectLavaFeed = [&](int& minAdj, int& sourceNeigh) {
-        minAdj = 8;
-        sourceNeigh = 0;
+        minAdj = 8; sourceNeigh = 0;
         for (int d = 0; d < 4; ++d) {
             int nx = x + Hoff[d][0], nz = z + Hoff[d][1];
             int ni = CoordToIndex(nx, y, nz);
@@ -2794,12 +2789,8 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
             int nl = LiquidLevel(s);
             if (nl >= 6) continue;
             bool ok = false;
-            if (nl == 0) {
-                ok = true;
-                ++sourceNeigh;
-            } else if (cannotFall(ni, nx, y, nz)) {
-                ok = true;
-            }
+            if (nl == 0) { ok = true; ++sourceNeigh; }
+            else if (cannotFall(ni, nx, y, nz)) ok = true;
             if (!ok) continue;
             if (nl < minAdj) minAdj = nl;
         }
@@ -2810,7 +2801,6 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
         int cur = LiquidLevel(st);
         int minAdj = 8, sourceNeigh = 0;
         collectWaterFeed(minAdj, sourceNeigh);
-
         bool supported = isSolid(below)
             || (below >= 0 && (cellStates[below] & STATE_BIT_2000)
                 && LiquidLevel(cellStates[below]) == 0);
@@ -2821,12 +2811,9 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
             if (sourceNeigh >= 2 && (supported || (below >= 0 && (cellStates[below] & STATE_BIT_2000))))
                 newLevel = 0;
         } else if (cur == 0) {
-            if (sourceNeigh >= 2 || supported)
-                newLevel = 0;
-            else if (minAdj < 7)
-                newLevel = minAdj + 1;
-            else
-                newLevel = 8;
+            if (sourceNeigh >= 2 || supported) newLevel = 0;
+            else if (minAdj < 7) newLevel = minAdj + 1;
+            else newLevel = 8;
         } else if (minAdj < 7) {
             newLevel = minAdj + 1;
             if (newLevel > 7) newLevel = 8;
@@ -2838,8 +2825,7 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
         }
 
         if (newLevel >= 8) {
-            // dry — clear liquid, keep hierarchy clear
-            SetCell(x, y, z, 0, 0);
+            SetCell(x, y, z, 0, 0); // dry; SetCell clears via SetState
             for (int d = 0; d < 4; ++d) {
                 int ni = CoordToIndex(x + Hoff[d][0], y, z + Hoff[d][1]);
                 if (ni >= 0 && (cellStates[ni] & STATE_BIT_2000))
@@ -2853,30 +2839,28 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
         unsigned short ns = makeWater(newLevel);
         if (newLevel > 0) {
             int f8 = IsFlowAllowed(idx, FlowYN);
-            if (f8 == 0 || below < 0 ||
-                (IsFlowAllowed(below, FlowYP) & f8) == 0) {
+            if (f8 == 0 || below < 0 || (IsFlowAllowed(below, FlowYP) & f8) == 0) {
                 unsigned short fl = FindFlow(x, y, z, idx, 7 - newLevel);
                 ns = (unsigned short)((ns & ~STATE_BIT_3C0) | (fl & STATE_BIT_3C0));
             }
         }
-        ns = (unsigned short)(ns | STATE_BIT_4000);
-
-        bool changed = (newLevel != cur) ||
+        // kiloblocks: write WITHOUT 0x4000 (CLEAR), then Spread marks others
+        // but we need to stay scheduled if still flowing — binary uses 0xfe push
+        bool levelChanged = (newLevel != cur) ||
             ((st ^ ns) & (STATE_BIT_2000 | STATE_LEVEL_MASK | STATE_BIT_3C0)) != 0;
-        if (changed) {
-            SetCell(x, y, z, 0, ns);
-        } else if (newLevel >= 7) {
-            // terminal — clear dirty
-            if (st & STATE_BIT_4000)
-                SetState(idx, (unsigned short)(st & ~STATE_BIT_4000));
+        if (levelChanged) {
+            // SetCell without 0x4000; then re-mark if spreading
+            SetCell(x, y, z, 0, ns); // ns has 0xC000, no 0x4000
         } else {
-            // keep dirty so Spread continues
-            if (!(st & STATE_BIT_4000))
-                SetState(idx, (unsigned short)(st | STATE_BIT_4000));
+            clearDirty(); // CLEAR: st & 0xbfff
         }
-
-        if (newLevel < 7)
+        if (newLevel < 7) {
             SpreadWater(x, y, z, newLevel);
+            // Keep this cell scheduled so it keeps feeding neighbours (source)
+            unsigned short s2 = cellStates[idx];
+            if ((s2 & STATE_BIT_4000) == 0)
+                SetState(idx, (unsigned short)(s2 | STATE_BIT_4000));
+        }
         return;
     }
 
@@ -2885,37 +2869,28 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
         int cur = LiquidLevel(st);
         int minAdj = 8, sourceNeigh = 0;
         collectLavaFeed(minAdj, sourceNeigh);
-
         bool supported = isSolid(below)
             || (below >= 0 && (cellStates[below] & STATE_BIT_3C0)
                 && !(cellStates[below] & STATE_BIT_2000)
                 && LiquidLevel(cellStates[below]) == 0);
 
         if (!lavaTick_) {
-            // Still allow vertical fall on non-lava ticks (water-like gravity)
-            // but skip horizontal lava expansion. Keep dirty if flowing.
-            if (lavaAbove || !cannotFall(idx, x, y, z)) {
-                // fall path: treat like receiving from above on next lava tick
-            }
-            if (cur == 0 && (sourceNeigh >= 2 || supported) && (st & STATE_BIT_4000))
-                SetState(idx, (unsigned short)(st & ~STATE_BIT_4000));
+            // Still process vertical receive next time; clear only stable source
+            if (cur == 0 && (sourceNeigh >= 2 || supported))
+                clearDirty();
             return;
         }
 
         int newLevel;
         if (lavaAbove) {
-            newLevel = 1;
-            if (sourceNeigh >= 2 && supported)
-                newLevel = 0;
+            newLevel = (sourceNeigh >= 2 && supported) ? 0 : 1;
         } else if (cur == 0) {
-            if (sourceNeigh >= 2 || supported)
-                newLevel = 0;
+            if (sourceNeigh >= 2 || supported) newLevel = 0;
             else if (minAdj < 6) {
                 int base = minAdj;
                 newLevel = base + 1 + (base != 1 ? 1 : 0);
                 if (newLevel > 6) newLevel = 8;
-            } else
-                newLevel = 8;
+            } else newLevel = 8;
         } else if (minAdj < 6) {
             int base = minAdj;
             newLevel = base + 1 + (base != 1 ? 1 : 0);
@@ -2937,33 +2912,38 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
             return;
         }
 
-        unsigned short ns = (unsigned short)(makeLava(newLevel) | STATE_BIT_4000);
+        unsigned short ns = makeLava(newLevel);
         if (newLevel != cur)
             SetCell(x, y, z, 0, ns);
-        else if (newLevel >= 6) {
-            if (st & STATE_BIT_4000)
-                SetState(idx, (unsigned short)(st & ~STATE_BIT_4000));
-        } else if (!(st & STATE_BIT_4000)) {
-            SetState(idx, (unsigned short)(st | STATE_BIT_4000));
-        }
-
-        if (newLevel < 6)
+        else
+            clearDirty();
+        if (newLevel < 6) {
             SpreadLava(x, y, z, newLevel);
+            unsigned short s2 = cellStates[idx];
+            if ((s2 & STATE_BIT_4000) == 0)
+                SetState(idx, (unsigned short)(s2 | STATE_BIT_4000));
+        }
         return;
     }
 
-    // ---- EMPTY dirty: receive ----
-    if (isEmpty && (st & STATE_BIT_4000)) {
+    // ---- EMPTY ----
+    if (isEmpty) {
+        if (!(st & STATE_BIT_4000)) return;
+
         if (waterAbove) {
-            SetCell(x, y, z, 0, (unsigned short)(makeWater(1) | STATE_BIT_4000));
+            SetCell(x, y, z, 0, makeWater(1));
             SpreadWater(x, y, z, 1);
+            SetState(idx, (unsigned short)(cellStates[idx] | STATE_BIT_4000));
             return;
         }
         if (lavaAbove) {
-            // fall into empty always (even off lavaTick) so columns form
-            SetCell(x, y, z, 0, (unsigned short)(makeLava(1) | STATE_BIT_4000));
-            if (lavaTick_)
+            SetCell(x, y, z, 0, makeLava(1));
+            if (lavaTick_) {
                 SpreadLava(x, y, z, 1);
+                SetState(idx, (unsigned short)(cellStates[idx] | STATE_BIT_4000));
+            } else {
+                SetState(idx, (unsigned short)(cellStates[idx] | STATE_BIT_4000));
+            }
             return;
         }
 
@@ -2972,44 +2952,42 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
         if (minW < 7) {
             int place = minW + 1;
             if (place <= 7) {
-                SetCell(x, y, z, 0, (unsigned short)(makeWater(place) | STATE_BIT_4000));
-                if (place < 7)
+                SetCell(x, y, z, 0, makeWater(place));
+                if (place < 7) {
                     SpreadWater(x, y, z, place);
+                    SetState(idx, (unsigned short)(cellStates[idx] | STATE_BIT_4000));
+                }
                 return;
             }
         }
-
-        int minL = 8, srcL = 0;
-        collectLavaFeed(minL, srcL);
-        if (minL < 6 && lavaTick_) {
-            int place = minL + 1 + (minL != 1 ? 1 : 0);
-            if (place <= 6) {
-                SetCell(x, y, z, 0, (unsigned short)(makeLava(place) | STATE_BIT_4000));
-                if (place < 6)
-                    SpreadLava(x, y, z, place);
-                return;
+        if (lavaTick_) {
+            int minL = 8, srcL = 0;
+            collectLavaFeed(minL, srcL);
+            if (minL < 6) {
+                int place = minL + 1 + (minL != 1 ? 1 : 0);
+                if (place <= 6) {
+                    SetCell(x, y, z, 0, makeLava(place));
+                    if (place < 6) {
+                        SpreadLava(x, y, z, place);
+                        SetState(idx, (unsigned short)(cellStates[idx] | STATE_BIT_4000));
+                    }
+                    return;
+                }
             }
         }
-
-        // nothing received
-        SetState(idx, (unsigned short)(st & ~STATE_BIT_4000));
+        clearDirty();
     }
 }
 
 void GridData::TickWater(int deltaMs, int maxSteps) {
-    // Binary UpdateWaterState @ 0xa1040 entry (pdf):
-    //   cmp [this+0x2d8], now; setle → +0x2d0; jz return (not due)
-    //   period = [this+0x2d4]; [this+0x2d8] = now + period
-    //   if now >= [this+0x2dc]: [this+0x2dc] = now + period*8
     if (deltaMs < 0) deltaMs = 0;
-    if (deltaMs > 200) deltaMs = 200; // Scene MaxTimestep = 200
+    if (deltaMs > 200) deltaMs = 200;
     waterClockMs_ += deltaMs;
     const int now = waterClockMs_;
     waterWasDue_ = (now >= waterDeadline_) ? 1 : 0;
     if (!waterWasDue_)
         return;
-    waterDeadline_ = now + waterPeriod_; // +0x2d4 default 200
-    // Binary +0x2d1 / kiloblocks lavaTick_: true only on long deadline (period*8)
+    waterDeadline_ = now + waterPeriod_;
     lavaTick_ = false;
     if (now >= waterLongDeadline_) {
         waterLongDeadline_ = now + waterPeriod_ * 8;
@@ -3019,78 +2997,34 @@ void GridData::TickWater(int deltaMs, int maxSteps) {
 }
 
 void GridData::UpdateWater(int maxSteps) {
+    // Equivalent of ScanTrackedCells(stateUpdate_): walk every cell with 0x4000.
+    // Hierarchy-only walk previously missed dirty cells after desync → zero flow.
     if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) return;
     if (cellStates.empty()) return;
-    if (maxSteps <= 0) maxSteps = 200;
-    int stepsLeft = maxSteps;
-    int processed = 0;
-    const int total = (int)cellStates.size();
+    if (maxSteps <= 0) maxSteps = 256;
 
-    // Ensure hierarchy arrays sized to grid
-    if (aux4000L0_.empty() || (int)aux4000L0_.size() < ((total >> 4) + 1)) {
-        const int n = total > 0 ? total : 1;
-        aux4000L0_.assign((n >> 4) + 1, 0);
-        aux4000L1_.assign((n >> 8) + 1, 0);
-        aux4000L2_.assign((n >> 12) + 1, 0);
-        aux4000L3_.assign((n >> 16) + 1, 0);
-        SyncHierarchyFromStates();
+    const int total = (int)cellStates.size();
+    int processed = 0;
+
+    // Collect dirty indices first so SetCell during process does not skip/double
+    std::vector<int> dirty;
+    dirty.reserve(256);
+    for (int idx = 0; idx < total; ++idx) {
+        if (cellStates[idx] & STATE_BIT_4000)
+            dirty.push_back(idx);
     }
 
-    auto processIdx = [&](int idx) {
-        if (idx < 0 || idx >= total) return;
-        if ((cellStates[idx] & STATE_BIT_4000) == 0) return;
+    for (size_t di = 0; di < dirty.size() && processed < maxSteps; ++di) {
+        int idx = dirty[di];
+        // May have been cleared by an earlier cell in this pass
+        if (idx < 0 || idx >= total) continue;
+        if ((cellStates[idx] & STATE_BIT_4000) == 0) continue;
         int lx = idx % sizeX;
         int t = idx / sizeX;
         int ly = t % sizeY;
         int lz = t / sizeY;
         UpdateOneWaterState(originX + lx, originY + ly, originZ + lz);
         ++processed;
-        if (stepsLeft > 0) --stepsLeft;
-    };
-
-    // Hierarchy walk (binary order)
-    const int nL3 = (int)aux4000L3_.size();
-    const int nL2 = (int)aux4000L2_.size();
-    const int nL1 = (int)aux4000L1_.size();
-    const int nL0 = (int)aux4000L0_.size();
-    for (int i3 = 0; i3 < nL3 && processed < maxSteps; ++i3) {
-        if (!aux4000L3_[i3]) continue;
-        const int i2Begin = i3 << 4;
-        const int i2End = std::min(i2Begin + 16, nL2);
-        for (int i2 = i2Begin; i2 < i2End && processed < maxSteps; ++i2) {
-            if (!aux4000L2_[i2]) continue;
-            const int i1Begin = i2 << 4;
-            const int i1End = std::min(i1Begin + 16, nL1);
-            for (int i1 = i1Begin; i1 < i1End && processed < maxSteps; ++i1) {
-                if (!aux4000L1_[i1]) continue;
-                const int i0Begin = i1 << 4;
-                const int i0End = std::min(i0Begin + 16, nL0);
-                for (int i0 = i0Begin; i0 < i0End && processed < maxSteps; ++i0) {
-                    if (!aux4000L0_[i0]) continue;
-                    const int cellBegin = i0 << 4;
-                    const int cellEnd = std::min(cellBegin + 16, total);
-                    for (int idx = cellBegin; idx < cellEnd && processed < maxSteps; ++idx)
-                        processIdx(idx);
-                }
-            }
-        }
-    }
-
-    // Fallback: hierarchy desync (counts zero while 0x4000 bits set) → no flow.
-    // Rebuild counts once, then linear-process remaining dirty cells.
-    if (processed == 0) {
-        SyncHierarchyFromStates();
-        for (int idx = 0; idx < total && processed < maxSteps; ++idx) {
-            if (cellStates[idx] & STATE_BIT_4000)
-                processIdx(idx);
-        }
-    }
-
-    // Drain deferred queue if any leftover
-    int waves = 0;
-    while (!liquidQueue_.empty() && stepsLeft > 0 && waves < 4) {
-        FlushLiquidQueue(stepsLeft);
-        ++waves;
     }
 }
 
