@@ -4,6 +4,7 @@
 #include "Mesh.h"
 #include "BlockDef.h"
 #include "Texture.h"
+#include "TextureEffects.h"
 #include "Lighting.h"
 #include "Clouds.h"
 #include "SkyBox.h"
@@ -53,6 +54,10 @@ private:
     Texture lavaTex_;    // GridModel LavaTextureFileName
     Texture waterPal_;   // GridModel WaterPaletteFileName
     Texture lavaPal_;    // GridModel LavaPaletteFileName
+    WaterTextureEffect waterEffect_;
+    LavaTextureEffect lavaEffect_;
+    bool waterEffectOk_ = false;
+    bool lavaEffectOk_ = false;
     LightMap lightMap_;
     Clouds clouds_;
     SkyBox skyBox_;

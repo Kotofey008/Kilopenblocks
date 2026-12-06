@@ -330,31 +330,27 @@ int RegionMesher::CellLiquidType(GridData& grid, int x, int y, int z) {
 //   level==0 (source): height = 0x0e (14)
 //   level>0: height = 0x0f - 2*level  (13,11,…,1)
 float RegionMesher::WaterHeightFrac(GridData& grid, int x, int y, int z) {
-    // Delegate to GetWaterBlockHeight (units 0..0x80); 0x80 → full cell
+    // GetWaterBlockHeight returns flag + h*8 in 0..0x80 (binary / kiloblocks).
+    // 0x80 = full cell; divide by 128 for fraction.
     int units = grid.GetWaterBlockHeight(x, y, z, 0, 0);
     if (units <= 0) return 0.f;
     if (units >= 0x80) return 1.f;
-    return (float)units / 16.f;
+    return (float)units * 0.0078125f; // /128
 }
 
 // Corner height for seamless liquid surface (GetWaterBlockFaceYP samples
 // GetWaterBlockHeight at neighbour offsets). Corner (cx,cz) ∈ {0,1}² is the
 // max height among the up-to-4 water cells that touch that vertical edge.
 static float WaterCornerHeight(GridData& grid, int x, int y, int z, int cx, int cz) {
-    // Match liquid type of centre cell (water corners only with water, lava with lava)
-    int lt = RegionMesher::CellLiquidType(grid, x, y, z);
-    float best = 0.f;
-    bool any = false;
-    for (int ox = x + cx - 1; ox <= x + cx; ++ox) {
-        for (int oz = z + cz - 1; oz <= z + cz; ++oz) {
-            if (RegionMesher::CellLiquidType(grid, ox, y, oz) != lt) continue;
-            float h = RegionMesher::WaterHeightFrac(grid, ox, y, oz);
-            if (!any || h > best) { best = h; any = true; }
-        }
-    }
-    if (!any)
-        return RegionMesher::WaterHeightFrac(grid, x, y, z);
-    return best;
+    // Binary GetWaterBlockFaceYP samples GetWaterBlockHeight(x,y,z, dx, dz)
+    // with dx,dz in {-1,+1} for the four corners. Height already averages
+    // connected same-liquid neighbours along that corner direction.
+    int dx = (cx == 0) ? -1 : 1;
+    int dz = (cz == 0) ? -1 : 1;
+    int units = grid.GetWaterBlockHeight(x, y, z, dx, dz);
+    if (units <= 0) return 0.f;
+    if (units >= 0x80) return 1.f;
+    return (float)units * 0.0078125f;
 }
 
 // WaterNeedFace* family @ 0x855c0–0x867f0
@@ -1276,6 +1272,21 @@ void RegionMesher::EmitWaterFace(GridData& grid, MeshBuffer& out, int x, int y, 
     if (selfH <= 0.f && h00 <= 0.f && h10 <= 0.f && h01 <= 0.f && h11 <= 0.f)
         return;
 
+    // Binary AddWaterFace: bottom = MinWaterHeight(self)*8 / 128
+    float bottom = 0.f;
+    {
+        int idx = grid.CoordToIndex(x, y, z);
+        if (idx >= 0 && !grid.materials.empty() && idx < (int)grid.cellTypes.size()) {
+            unsigned char ty = grid.cellTypes[idx];
+            if (ty < grid.materials.size()) {
+                unsigned short st = grid.cellStates[idx];
+                int mh = GridData::MinWaterHeight(
+                    grid.materials[ty].raw[1], grid.materials[ty].raw[3], st);
+                bottom = (float)(mh * 8) * 0.0078125f;
+            }
+        }
+    }
+
     // Flow-direction UV for top face (binary uses signed char offsets /64)
     int flowDir = grid.GetWaterFlowDirection(x, y, z);
     float fu[4], fv[4];
@@ -1315,56 +1326,65 @@ void RegionMesher::EmitWaterFace(GridData& grid, MeshBuffer& out, int x, int y, 
     };
 
     switch (face) {
-        case 0: { // XP
+        case 0: { // XP — CCW from +X (outward)
             float t0 = fy + h10, t1 = fy + h11;
+            float b = fy + bottom;
             float ua,va,ub,vb,uc,vc,ud,vd;
             sideUV(h10, h11, ua,va, ub,vb, uc,vc, ud,vd);
-            set(0, fx+1, fy, fz,   ud, vd); set(1, fx+1, t0, fz,   ua, va);
-            set(2, fx+1, t1, fz+1, ub, vb); set(3, fx+1, fy, fz+1, uc, vc);
+            set(0, fx+1, b,  fz+1, uc, vc); set(1, fx+1, t1, fz+1, ub, vb);
+            set(2, fx+1, t0, fz,   ua, va); set(3, fx+1, b,  fz,   ud, vd);
             push(); break;
         }
-        case 1: { // XN
+        case 1: { // XN — CCW from -X (outward)
             float t0 = fy + h01, t1 = fy + h00;
+            float b = fy + bottom;
             float ua,va,ub,vb,uc,vc,ud,vd;
             sideUV(h01, h00, ua,va, ub,vb, uc,vc, ud,vd);
-            set(0, fx, fy, fz+1, ud, vd); set(1, fx, t0, fz+1, ua, va);
-            set(2, fx, t1, fz,   ub, vb); set(3, fx, fy, fz,   uc, vc);
+            set(0, fx, b,  fz,   uc, vc); set(1, fx, t1, fz,   ub, vb);
+            set(2, fx, t0, fz+1, ua, va); set(3, fx, b,  fz+1, ud, vd);
             push(); break;
         }
-        case 2: { // YP — dual sided + flow UV
+        case 2: { // YP — flow UV; dual only for water (lava is opaque-ish)
             // corners: 0=(x0,z0)=h00, 1=(x0,z1)=h01, 2=(x1,z1)=h11, 3=(x1,z0)=h10
             set(0, fx,   fy+h00, fz,   fu[0], fv[0]);
             set(1, fx,   fy+h01, fz+1, fu[1], fv[1]);
             set(2, fx+1, fy+h11, fz+1, fu[2], fv[2]);
             set(3, fx+1, fy+h10, fz,   fu[3], fv[3]);
             push();
-            // back face
-            set(0, fx+1, fy+h10, fz,   fu[3], fv[3]);
-            set(1, fx+1, fy+h11, fz+1, fu[2], fv[2]);
-            set(2, fx,   fy+h01, fz+1, fu[1], fv[1]);
-            set(3, fx,   fy+h00, fz,   fu[0], fv[0]);
-            push();
+            // Water: dual-sided surface so underside is visible when submerged.
+            // Lava: single-sided — dual causes "see internals through outer faces".
+            int lt = CellLiquidType(grid, x, y, z);
+            if (lt == 0) {
+                set(0, fx+1, fy+h10, fz,   fu[3], fv[3]);
+                set(1, fx+1, fy+h11, fz+1, fu[2], fv[2]);
+                set(2, fx,   fy+h01, fz+1, fu[1], fv[1]);
+                set(3, fx,   fy+h00, fz,   fu[0], fv[0]);
+                push();
+            }
             break;
         }
-        case 3: { // YN bottom
-            set(0, fx,   fy, fz+1, 0.f, 1.f); set(1, fx,   fy, fz,   0.f, 0.f);
-            set(2, fx+1, fy, fz,   1.f, 0.f); set(3, fx+1, fy, fz+1, 1.f, 1.f);
+        case 3: { // YN bottom — CCW from -Y (outward/down)
+            float b = fy + bottom;
+            set(0, fx,   b, fz,   0.f, 0.f); set(1, fx,   b, fz+1, 0.f, 1.f);
+            set(2, fx+1, b, fz+1, 1.f, 1.f); set(3, fx+1, b, fz,   1.f, 0.f);
             push(); break;
         }
-        case 4: { // ZP
+        case 4: { // ZP — CCW from +Z (outward)
             float t0 = fy + h01, t1 = fy + h11;
+            float b = fy + bottom;
             float ua,va,ub,vb,uc,vc,ud,vd;
             sideUV(h01, h11, ua,va, ub,vb, uc,vc, ud,vd);
-            set(0, fx,   fy, fz+1, ud, vd); set(1, fx,   t0, fz+1, ua, va);
-            set(2, fx+1, t1, fz+1, ub, vb); set(3, fx+1, fy, fz+1, uc, vc);
+            set(0, fx+1, b,  fz+1, uc, vc); set(1, fx+1, t1, fz+1, ub, vb);
+            set(2, fx,   t0, fz+1, ua, va); set(3, fx,   b,  fz+1, ud, vd);
             push(); break;
         }
-        case 5: { // ZN
+        case 5: { // ZN — CCW from -Z (outward)
             float t0 = fy + h00, t1 = fy + h10;
+            float b = fy + bottom;
             float ua,va,ub,vb,uc,vc,ud,vd;
             sideUV(h00, h10, ua,va, ub,vb, uc,vc, ud,vd);
-            set(0, fx,   fy, fz, ud, vd); set(1, fx,   t0, fz, ua, va);
-            set(2, fx+1, t1, fz, ub, vb); set(3, fx+1, fy, fz, uc, vc);
+            set(0, fx,   b,  fz, ud, vd); set(1, fx,   t0, fz, ua, va);
+            set(2, fx+1, t1, fz, ub, vb); set(3, fx+1, b,  fz, uc, vc);
             push(); break;
         }
         default: break;
