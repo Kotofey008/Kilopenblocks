@@ -2617,10 +2617,10 @@ Vector GridData::GetWaterFlowDirectionVec(const Vector& p) const {
 // LIQUID ENGINE — port of kiloblocks GridDataWater.cpp + TrackedBits scan
 //
 // Why previous ports "never flowed":
-#  hierarchy aux4000* desynced from cellStates 0x4000 → UpdateWater visited
-#  nothing. Queue flush dropped cmds. This version ALWAYS scans cellStates for
-#  0x4000 (same as TrackedBits::FindNext walking data[i]&mask) and applies
-#  SetCell/Spread synchronously like FlushStateBuffer in the same pass.
+//  hierarchy aux4000* desynced from cellStates 0x4000 -> UpdateWater visited
+//  nothing. Queue flush dropped cmds. This version ALWAYS scans cellStates for
+//  0x4000 (same as TrackedBits::FindNext walking data[i]&mask) and applies
+//  SetCell/Spread synchronously like FlushStateBuffer in the same pass.
 // ============================================================================
 
 void GridData::SpreadWater(int x, int y, int z, int level) {
