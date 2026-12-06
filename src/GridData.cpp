@@ -2369,6 +2369,8 @@ void GridData::FlushLiquidQueue(int& stepsLeft) {
 // ---------------------------------------------------------------------------
 
 bool GridData::WaterThresholdTest(int fromIdx, int toIdx, int levelHint) const {
+    // kiloblocks: if (level <= mt.waterLevel) return true;
+    // else MinWaterHeight(to) <= MinWaterHeight(from)
     if (fromIdx < 0 || toIdx < 0) return true;
     if (fromIdx >= (int)cellTypes.size() || toIdx >= (int)cellTypes.size()) return true;
     if (materials.empty()) return true;
@@ -2377,129 +2379,152 @@ bool GridData::WaterThresholdTest(int fromIdx, int toIdx, int levelHint) const {
     if (tTo >= materials.size() || tFrom >= materials.size()) return true;
     const Material& mTo = materials[tTo];
     const Material& mFrom = materials[tFrom];
-    int prop04 = (int)mTo.raw[4];
-    if (prop04 < levelHint) {
-        unsigned short stTo = cellStates[toIdx];
-        unsigned short stFrom = cellStates[fromIdx];
-        int hTo = MinWaterHeight(mTo.raw[1], mTo.raw[3], stTo);
-        int hFrom = MinWaterHeight(mFrom.raw[1], mFrom.raw[3], stFrom);
-        return hTo <= hFrom;
-    }
-    return true;
+    int waterLevel = (int)mTo.raw[4];
+    if (levelHint <= waterLevel) return true;
+    unsigned short stTo = cellStates[toIdx];
+    unsigned short stFrom = cellStates[fromIdx];
+    int hTo = MinWaterHeight(mTo.raw[1], mTo.raw[3], stTo);
+    int hFrom = MinWaterHeight(mFrom.raw[1], mFrom.raw[3], stFrom);
+    return hTo <= hFrom;
 }
 
-// Binary FindFlow — BFS for nearest fall-through; result bits live in 0x3c0 for
-// lava / flow-direction nibble used by still-vs-flowing mesh pass selection.
 unsigned short GridData::FindFlow(int x, int y, int z, int cellIdx, int maxDepth) {
-    (void)cellIdx;
+    // kiloblocks FindFlow — BFS; fall test = floor of current cell (YN/YP on cur-sy)
     if (maxDepth <= 0 || y <= originY) return 0;
+    if (maxDepth > 7) maxDepth = 7;
+    const int base = 7 - maxDepth;
+    const int w = maxDepth * 2 + 1;
+    const int area = w * w;
+    std::vector<int> queue((size_t)area);
+    std::vector<uint8_t> qx((size_t)area), qz((size_t)area);
+    std::vector<signed char> dist((size_t)area, -1);
+    std::vector<uint8_t> dir((size_t)area, 0);
 
-    // Local 15x15 window centred on (x,z); binary uses similar bounded BFS.
-    const int R = maxDepth < 7 ? maxDepth : 7;
-    const int W = R * 2 + 1;
-    const int N = W * W;
-    std::vector<signed char> dist(N, -1);
-    std::vector<uint8_t> dir(N, 0);
-    std::vector<int> queue;
-    queue.reserve(N);
-    std::vector<int8_t> qx, qz;
-    qx.reserve(N); qz.reserve(N);
+    int index = cellIdx;
+    if (index < 0) index = CoordToIndex(x, y, z);
+    if (index < 0) return 0;
 
-    auto pack = [&](int cx, int cz) { return (cz + R) * W + (cx + R); };
-
-    dist[pack(0, 0)] = 0;
-    queue.push_back(CoordToIndex(x, y, z));
-    qx.push_back(0); qz.push_back(0);
+    int cx = maxDepth, cz = maxDepth;
+    queue[0] = index;
+    qx[0] = qz[0] = (uint8_t)maxDepth;
+    dist[maxDepth * w + maxDepth] = 0;
+    dir[maxDepth * w + maxDepth] = 0;
+    int count = 1, head = 0, best = maxDepth;
     unsigned result = 0;
-    int best = 0x7fff;
-    size_t head = 0;
+    int cur = index;
 
-    while (head < queue.size()) {
-        int cur = queue[head];
-        int cx = qx[head];
-        int cz = qz[head];
-        int d = dist[pack(cx, cz)];
-        int below = CoordToIndex(x + cx, y - 1, z + cz);
+    auto atXP = [&](int wx, int wz) { return wx >= originX + sizeX - 1; };
+    auto atXN = [&](int wx, int wz) { (void)wz; return wx <= originX; };
+    auto atZP = [&](int wx, int wz) { (void)wx; return wz >= originZ + sizeZ - 1; };
+    auto atZN = [&](int wx, int wz) { (void)wx; return wz <= originZ; };
+
+    for (;;) {
+        const int cell = cz * w + cx;
+        const int d = dist[cell];
+        int below = CoordToIndex(x + (cx - maxDepth), y - 1, z + (cz - maxDepth));
         bool canFall = false;
         if (below >= 0) {
-            unsigned short sb = cellStates[below];
-            bool empty = (sb & STATE_LIQUID_ANY) == 0;
-            // fall into empty or deeper same liquid
-            if (empty) {
-                if ((IsFlowAllowed(cur, FlowYN) & IsFlowAllowed(below, FlowYP)) != 0)
-                    canFall = true;
-            }
+            // kiloblocks: IsFlowAllowedYN(cur) & IsFlowAllowedYP(cur - sx_)
+            canFall = (IsFlowAllowed(cur, FlowYN) & IsFlowAllowed(below, FlowYP)) != 0;
+        } else if (y + (/*relative*/0) <= originY) {
+            canFall = false;
         }
-        if (canFall) {
-            if (d < best) {
-                result = (unsigned)dir[pack(cx, cz)] << 6;
+        if (d < best) {
+            if (d > 0 && canFall) {
+                result = (unsigned)dir[cell] << 6;
                 best = d;
-            } else if (d == best) {
-                result |= (unsigned)dir[pack(cx, cz)] << 6;
+            } else if (!canFall) {
+                int wx = x + (cx - maxDepth);
+                int wz = z + (cz - maxDepth);
+                auto tryVisit = [&](int ncell, int n, int nx, int nz, uint8_t bit) {
+                    if (n < 0 || n >= (int)cellStates.size()) return;
+                    if (dist[ncell] >= 0) return;
+                    unsigned short s2 = cellStates[n];
+                    if ((s2 & STATE_LIQUID_ANY) != 0 && (s2 & STATE_LEVEL_MASK) == 0) return;
+                    FlowType outF = FlowXP, inF = FlowXN;
+                    int ndx = nx - cx, ndz = nz - cz;
+                    if (ndx > 0) { outF = FlowXP; inF = FlowXN; }
+                    else if (ndx < 0) { outF = FlowXN; inF = FlowXP; }
+                    else if (ndz > 0) { outF = FlowZP; inF = FlowZN; }
+                    else { outF = FlowZN; inF = FlowZP; }
+                    if ((IsFlowAllowed(cur, outF) & IsFlowAllowed(n, inF)) == 0) return;
+                    if (!WaterThresholdTest(cur, n, d + base)) return;
+                    // only enqueue if empty or non-source liquid (same gate as outer if)
+                    if ((s2 & STATE_LIQUID_ANY) != 0 && (s2 & STATE_LEVEL_MASK) == 0) return;
+                    dist[ncell] = (signed char)(d + 1);
+                    dir[ncell] = (uint8_t)(bit | dir[cell]);
+                    queue[count] = n;
+                    qx[count] = (uint8_t)nx;
+                    qz[count] = (uint8_t)nz;
+                    ++count;
+                };
+                if (!atXP(wx, wz) && dist[cell + 1] < 0) {
+                    int n = CoordToIndex(wx + 1, y, wz);
+                    unsigned short s2 = n >= 0 ? cellStates[n] : 0xffff;
+                    if (n >= 0 && ((s2 & STATE_LIQUID_ANY) == 0 || (s2 & STATE_LEVEL_MASK) != 0))
+                        tryVisit(cell + 1, n, cx + 1, cz, (uint8_t)(maxDepth <= cx ? 1 : 0));
+                }
+                if (!atZP(wx, wz) && dist[cell + w] < 0) {
+                    int n = CoordToIndex(wx, y, wz + 1);
+                    unsigned short s2 = n >= 0 ? cellStates[n] : 0xffff;
+                    if (n >= 0 && ((s2 & STATE_LIQUID_ANY) == 0 || (s2 & STATE_LEVEL_MASK) != 0))
+                        tryVisit(cell + w, n, cx, cz + 1, (uint8_t)((maxDepth <= cz) ? 2 : 0));
+                }
+                if (!atXN(wx, wz) && cell >= 1 && dist[cell - 1] < 0) {
+                    int n = CoordToIndex(wx - 1, y, wz);
+                    unsigned short s2 = n >= 0 ? cellStates[n] : 0xffff;
+                    if (n >= 0 && ((s2 & STATE_LIQUID_ANY) == 0 || (s2 & STATE_LEVEL_MASK) != 0))
+                        tryVisit(cell - 1, n, cx - 1, cz, (uint8_t)((cx <= maxDepth) ? 4 : 0));
+                }
+                if (!atZN(wx, wz) && cell >= w && dist[cell - w] < 0) {
+                    int n = CoordToIndex(wx, y, wz - 1);
+                    unsigned short s2 = n >= 0 ? cellStates[n] : 0xffff;
+                    if (n >= 0 && ((s2 & STATE_LIQUID_ANY) == 0 || (s2 & STATE_LEVEL_MASK) != 0))
+                        tryVisit(cell - w, n, cx, cz - 1, (uint8_t)((cz <= maxDepth) ? 8 : 0));
+                }
             }
-        } else if (d < maxDepth) {
-            auto tryVisit = [&](int ndx, int ndz, uint8_t bit) {
-                int ncx = cx + ndx, ncz = cz + ndz;
-                if (ncx < -R || ncx > R || ncz < -R || ncz > R) return;
-                int pi = pack(ncx, ncz);
-                if (dist[pi] >= 0) return;
-                int ni = CoordToIndex(x + ncx, y, z + ncz);
-                if (ni < 0) return;
-                unsigned short s2 = cellStates[ni];
-                // blocked by solid full liquid source
-                if ((s2 & STATE_LIQUID_ANY) != 0 && (s2 & STATE_LEVEL_MASK) == 0) return;
-                FlowType outF = FlowXP, inF = FlowXN;
-                if (ndx > 0) { outF = FlowXP; inF = FlowXN; }
-                else if (ndx < 0) { outF = FlowXN; inF = FlowXP; }
-                else if (ndz > 0) { outF = FlowZP; inF = FlowZN; }
-                else { outF = FlowZN; inF = FlowZP; }
-                if ((IsFlowAllowed(cur, outF) & IsFlowAllowed(ni, inF)) == 0) return;
-                if (!WaterThresholdTest(cur, ni, d + 1)) return;
-                dist[pi] = (signed char)(d + 1);
-                dir[pi] = (uint8_t)(bit | dir[pack(cx, cz)]);
-                queue.push_back(ni);
-                qx.push_back((int8_t)ncx);
-                qz.push_back((int8_t)ncz);
-            };
-            tryVisit( 1, 0, 1);
-            tryVisit( 0, 1, 2);
-            tryVisit(-1, 0, 4);
-            tryVisit( 0,-1, 8);
+            if (count <= head + 1) return (unsigned short)result;
+        } else {
+            if (d == best && canFall)
+                result |= (unsigned)dir[cell] << 6;
+            if (count <= head + 1) return (unsigned short)result;
         }
         ++head;
+        if (head >= count) return (unsigned short)result;
+        cx = qx[head];
+        cur = queue[head];
+        cz = qz[head];
     }
-    return (unsigned short)result;
 }
 
 int GridData::GetWaterBlockHeight(int x, int y, int z, int dx, int dz) const {
-    // Binary GetWaterBlockHeight @ 0x8b4a0 / kiloblocks port.
-    // Returns flag + height*8 in 0..0x80 units (0x80 = full cell).
-    // Samples the cell at (x+dx,y,z+dz) and averages connected same-liquid
-    // neighbours along the (dx,dz) corner so surfaces join seamlessly.
-    int sx = x + dx, sz = z + dz;
-    int index = CoordToIndex(sx, y, sz);
-    if (index < 0) return 0;
-    unsigned short st = cellStates[index];
+    // kiloblocks GetWaterBlockHeight: center = (x,y,z); dx,dz select corner neighbours.
+    // Return flag + h*8 in 0..0x80 (0x80 = full cell covered from above).
+    const int index = CoordToIndex(x, y, z);
+    if (index < 0 || index >= (int)cellStates.size()) return 0;
+    const unsigned short st = cellStates[index];
     bool lava = false;
     if ((st & STATE_BIT_2000) == 0) {
         if ((st & STATE_BIT_3C0) == 0) return 0;
         lava = true;
     }
 
-    // Covered by same liquid above → full cell (0x80)
-    int above = CoordToIndex(sx, y + 1, sz);
-    if (above >= 0) {
-        unsigned short ast = cellStates[above];
-        bool same = lava
-            ? ((ast & STATE_BIT_3C0) != 0 && (ast & STATE_BIT_2000) == 0)
-            : ((ast & STATE_BIT_2000) != 0);
-        if (same && (IsFlowAllowed(index, FlowYP) & IsFlowAllowed(above, FlowYN)) != 0)
-            return 0x80;
+    // covered by same liquid above
+    {
+        int above = CoordToIndex(x, y + 1, z);
+        if (above >= 0) {
+            unsigned short ast = cellStates[above];
+            bool same = lava
+                ? ((ast & STATE_BIT_3C0) != 0 && (ast & STATE_BIT_2000) == 0)
+                : ((ast & STATE_BIT_2000) != 0);
+            if (same && (IsFlowAllowed(index, FlowYP) & IsFlowAllowed(above, FlowYN)) != 0)
+                return 0x80;
+        }
     }
 
     int sum = 14;
     unsigned floorH = 14;
-    int level = LiquidLevel(st);
+    const int level = LiquidLevel(st);
     if (level != 0) {
         floorH = 0;
         sum = 15 - level * 2;
@@ -2520,35 +2545,21 @@ int GridData::GetWaterBlockHeight(int x, int y, int z, int dx, int dz) const {
         if (lava) return (s & STATE_BIT_3C0) != 0 && (s & STATE_BIT_2000) == 0;
         return (s & STATE_BIT_2000) != 0;
     };
+    auto minHAt = [&](int c, unsigned short s) -> unsigned {
+        if (materials.empty() || c < 0 || c >= (int)cellTypes.size()) return 0;
+        unsigned char ty = cellTypes[c];
+        if (ty >= materials.size()) return 0;
+        return (unsigned)MinWaterHeight(materials[ty].raw[1], materials[ty].raw[3], s);
+    };
     auto visit = [&](int c) -> bool {
         if (c < 0 || c >= (int)cellStates.size()) return false;
         unsigned short s = cellStates[c];
-        if (!isSameLiq(s)) {
-            // non-liquid: only continue if MinWaterHeight==0 (passable)
-            if (!materials.empty() && c < (int)cellTypes.size()) {
-                unsigned char ty = cellTypes[c];
-                if (ty < materials.size()) {
-                    unsigned mh = (unsigned)MinWaterHeight(materials[ty].raw[1], materials[ty].raw[3], s);
-                    return mh == 0;
-                }
-            }
-            return false;
-        }
+        if (!isSameLiq(s)) return minHAt(c, s) == 0;
         int l = LiquidLevel(s);
-        int h;
-        if (l == 0) {
-            h = 14;
-            if (floorH < 14) floorH = 14;
-        } else {
-            h = 15 - l * 2;
-        }
+        int h = (l == 0) ? 14 : (15 - l * 2);
+        if (l == 0 && floorH < 14) floorH = 14;
         sum += h;
-        unsigned mh = 0;
-        if (!materials.empty() && c < (int)cellTypes.size()) {
-            unsigned char ty = cellTypes[c];
-            if (ty < materials.size())
-                mh = (unsigned)MinWaterHeight(materials[ty].raw[1], materials[ty].raw[3], s);
-        }
+        unsigned mh = minHAt(c, s);
         if (floorH < mh) {
             flag = 2;
             floorH = mh;
@@ -2568,13 +2579,16 @@ int GridData::GetWaterBlockHeight(int x, int y, int z, int dx, int dz) const {
             : (IsFlowAllowed(a, FlowZN) & IsFlowAllowed(b, FlowZP)) != 0;
     };
 
-    // Neighbours in the corner direction (dx,dz). Bounds via CoordToIndex.
-    const int x1 = sx + (dx > 0 ? 1 : (dx < 0 ? -1 : 0));
-    const int z1 = sz + (dz > 0 ? 1 : (dz < 0 ? -1 : 0));
-    const bool xStep = dx != 0;
-    const bool zStep = dz != 0;
-    const int i10 = xStep ? CoordToIndex(x1, y, sz) : -1;
-    const int i01 = zStep ? CoordToIndex(sx, y, z1) : -1;
+    const bool atXP = (x >= originX + sizeX - 1);
+    const bool atXN = (x <= originX);
+    const bool atZP = (z >= originZ + sizeZ - 1);
+    const bool atZN = (z <= originZ);
+    const bool xStep = dx != 0 && !(dx > 0 ? atXP : atXN);
+    const bool zStep = dz != 0 && !(dz > 0 ? atZP : atZN);
+    const int x1 = dx > 0 ? x + 1 : x - 1;
+    const int z1 = dz > 0 ? z + 1 : z - 1;
+    const int i10 = xStep ? CoordToIndex(x1, y, z) : -1;
+    const int i01 = zStep ? CoordToIndex(x, y, z1) : -1;
     const int i11 = (xStep && zStep) ? CoordToIndex(x1, y, z1) : -1;
 
     int count = 1;
@@ -2610,46 +2624,8 @@ int GridData::GetWaterBlockHeight(int x, int y, int z, int dx, int dz) const {
     } else {
         flag = 0;
     }
-
-    // Terminal edge: can fall into empty below → force thin surface (level 7/6)
-    {
-        int bel = CoordToIndex(sx, y - 1, sz);
-        if (bel >= 0) {
-            int f9 = IsFlowAllowed(index, FlowYN);
-            if (f9 != 0 && (IsFlowAllowed(bel, FlowYP) & f9) != 0) {
-                unsigned short bs = cellStates[bel];
-                if ((bs & STATE_LIQUID_ANY) == 0) {
-                    // thin: water ~1 unit, lava ~3 units in 0..16 → *8 scale
-                    int thin = lava ? 3 : 1;
-                    int thinScaled = thin * 8;
-                    if (h * 8 > thinScaled) {
-                        // keep flag, clamp height
-                        return flag + thinScaled;
-                    }
-                }
-            }
-        }
-    }
-
     return flag + h * 8;
 }
-
-// Flow direction sector tables (kiloblocks / binary GetWaterFlowDirection)
-static const int8_t kFlowDirection[25] = {
-    10, 11, 12, 13, 14,
-     9, 10, 12, 14, 15,
-     8,  8, -1,  0,  0,
-     7,  6,  4,  2,  1,
-     6,  5,  4,  3,  2
-};
-static const float kFlowVector[16][2] = {
-    { 1.0f, 0.0f }, { 0.92388f, 0.382683f }, { 0.707107f, 0.707107f },
-    { 0.382683f, 0.92388f }, { 0.0f, 1.0f }, { -0.382684f, 0.92388f },
-    { -0.707107f, 0.707107f }, { -0.92388f, 0.382683f }, { -1.0f, 0.0f },
-    { -0.92388f, -0.382683f }, { -0.707107f, -0.707107f }, { -0.382683f, -0.92388f },
-    { 0.0f, -1.0f }, { 0.382684f, -0.923879f }, { 0.707107f, -0.707107f },
-    { 0.92388f, -0.382683f }
-};
 
 int GridData::GetWaterFlowDirection(int x, int y, int z) const {
     int index = CoordToIndex(x, y, z);
