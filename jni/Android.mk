@@ -24,7 +24,6 @@ LOCAL_SRC_FILES := \
     ../src/InputMgr.cpp \
     ../src/Mesh.cpp \
     ../src/Texture.cpp \
-    ../src/TextureEffects.cpp \
     ../src/Lighting.cpp \
     ../src/Clouds.cpp \
     ../src/Font.cpp \

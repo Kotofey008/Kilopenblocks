@@ -16,8 +16,6 @@ public:
     // ARGB packed uint32 rows top-first (DDS order) → internal RGBA
     bool LoadFromARGB(int width, int height, const uint32_t* argbPixels);
     bool LoadFromRGBA(int width, int height, const uint8_t* rgbaPixels);
-    // Re-upload ARGB32 pixels (Water/Lava TextureEffect frame)
-    bool UpdateFromARGB(int width, int height, const uint32_t* argbPixels);
     void Bind() const;
     void Unbind() const;
     // Android: EGL context lost → glId invalid. Keep pixels_, drop id, re-upload on Bind.
