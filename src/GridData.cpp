@@ -2627,6 +2627,23 @@ int GridData::GetWaterBlockHeight(int x, int y, int z, int dx, int dz) const {
     return flag + h * 8;
 }
 
+
+static const int8_t kFlowDirection[25] = {
+    10, 11, 12, 13, 14,
+     9, 10, 12, 14, 15,
+     8,  8, -1,  0,  0,
+     7,  6,  4,  2,  1,
+     6,  5,  4,  3,  2
+};
+static const float kFlowVector[16][2] = {
+    { 1.0f, 0.0f }, { 0.92388f, 0.382683f }, { 0.707107f, 0.707107f },
+    { 0.382683f, 0.92388f }, { 0.0f, 1.0f }, { -0.382684f, 0.92388f },
+    { -0.707107f, 0.707107f }, { -0.92388f, 0.382683f }, { -1.0f, 0.0f },
+    { -0.92388f, -0.382683f }, { -0.707107f, -0.707107f }, { -0.382683f, -0.92388f },
+    { 0.0f, -1.0f }, { 0.382684f, -0.923879f }, { 0.707107f, -0.707107f },
+    { 0.92388f, -0.382683f }
+};
+
 int GridData::GetWaterFlowDirection(int x, int y, int z) const {
     int index = CoordToIndex(x, y, z);
     if (index < 0) return -1;
