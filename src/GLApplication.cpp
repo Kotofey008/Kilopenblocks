@@ -202,7 +202,13 @@ void GLApplication::EnsureRegionMeshes() {
     // Host keeps 16³ mesh slabs in regionMeshes_; a dirty XZ column rebuilds
     // every existing Y-slab for that column (binary column spans full height).
 
-    if (lightMap_.Empty())
+    // Re-Init when empty OR when the streaming window origin moved (SetView).
+    // Without this, light samples stay tied to the previous originX/Z and new
+    // columns get wrong sky/block light until a full restart.
+    if (lightMap_.Empty()
+        || lightMap_.OriginX() != grid.originX
+        || lightMap_.OriginY() != grid.originY
+        || lightMap_.OriginZ() != grid.originZ)
         lightMap_.Init(grid);
 
     struct Key { int ox, oy, oz; };

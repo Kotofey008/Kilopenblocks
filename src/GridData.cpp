@@ -3600,19 +3600,156 @@ bool GridData::SetView(float worldX, float worldZ) {
     }
     if (newOx == originX && newOz == originZ) return false;
 
-    // Flush current resident columns to disk
+    // Binary / kiloblocks SetView: fixed resident array, circular-ish column
+    // slots. Only columns that leave the window are saved; only columns that
+    // enter are loaded. Overlap is kept in place (shifted) — never full
+    // AllocateResident + full reload.
+    //
+    // Our storage is a flat [X,Y,Z] slab (index = lx + sizeX*(ly + sizeY*lz)),
+    // not modular regions, so we memmove the overlap then load the new strips.
+
+    const int oldOx = originX;
+    const int oldOz = originZ;
     const int rxCount = (rsx + 15) / 16;
     const int rzCount = (rsz + 15) / 16;
-    for (int rz = 0; rz < rzCount; ++rz)
-        for (int rx = 0; rx < rxCount; ++rx) SaveColumn(rx, rz);
+    const int dColX = (newOx - oldOx) / 16;   // column delta (can be ±1, ±2, …)
+    const int dColZ = (newOz - oldOz) / 16;
 
-    AllocateResident(rsx, rsy, rsz, newOx, originY, newOz);
-    for (int rz = 0; rz < rzCount; ++rz)
-        for (int rx = 0; rx < rxCount; ++rx)
-            LoadColumn(rx, rz, originX + rx * 16, originZ + rz * 16);
+    // 1) Save columns that fall completely outside the new window
+    for (int rz = 0; rz < rzCount; ++rz) {
+        for (int rx = 0; rx < rxCount; ++rx) {
+            const int wx = oldOx + rx * 16;
+            const int wz = oldOz + rz * 16;
+            if (wx < newOx || wx >= newOx + rsx || wz < newOz || wz >= newOz + rsz)
+                SaveColumn(rx, rz);
+        }
+    }
+
+    // 2) Shift overlapping cell data inside the flat buffers.
+    //    Layout: idx = lx + sizeX * (ly + sizeY * lz)
+    //    A pure Z-shift is one contiguous memmove of whole X*Y slabs.
+    //    An X-shift needs per-slice moves (or a temp row). Combined XZ is
+    //    done as Z then X (or vice-versa) on the overlap rectangle.
+    const int oldMaxX = oldOx + rsx;
+    const int oldMaxZ = oldOz + rsz;
+    const int newMaxX = newOx + rsx;
+    const int newMaxZ = newOz + rsz;
+    // World-space overlap
+    const int ovMinX = (oldOx > newOx) ? oldOx : newOx;
+    const int ovMinZ = (oldOz > newOz) ? oldOz : newOz;
+    const int ovMaxX = (oldMaxX < newMaxX) ? oldMaxX : newMaxX;
+    const int ovMaxZ = (oldMaxZ < newMaxZ) ? oldMaxZ : newMaxZ;
+    const bool hasOverlap = (ovMinX < ovMaxX) && (ovMinZ < ovMaxZ);
+
+    if (hasOverlap) {
+        // Source local coords (relative to old origin)
+        const int srcLx0 = ovMinX - oldOx;
+        const int srcLz0 = ovMinZ - oldOz;
+        const int ovW = ovMaxX - ovMinX;   // width in cells
+        const int ovD = ovMaxZ - ovMinZ;   // depth in cells
+        // Destination local coords (relative to NEW origin — we update origin
+        // after the copy, so for now write into a temp or shift carefully).
+        // Easiest robust path: allocate temp for the overlap volume, copy out
+        // from old, then write into place after origin change. Overlap of a
+        // 128×128×128 resident is 2 MiB of u8+u16 ≈ 6 MiB — acceptable.
+        const size_t ovCells = (size_t)ovW * (size_t)rsy * (size_t)ovD;
+        std::vector<uint8_t>  tmpTypes(ovCells);
+        std::vector<uint16_t> tmpStates(ovCells);
+        for (int lz = 0; lz < ovD; ++lz) {
+            for (int ly = 0; ly < rsy; ++ly) {
+                const size_t srcBase = (size_t)srcLx0
+                    + (size_t)sizeX * ((size_t)ly + (size_t)sizeY * (size_t)(srcLz0 + lz));
+                const size_t dstBase = (size_t)ovW * ((size_t)ly + (size_t)rsy * (size_t)lz);
+                std::memcpy(tmpTypes.data()  + dstBase, cellTypes.data()  + srcBase, (size_t)ovW);
+                std::memcpy(tmpStates.data() + dstBase, cellStates.data() + srcBase, (size_t)ovW * sizeof(uint16_t));
+            }
+        }
+
+        // Clear entire resident (cheap) then paste overlap at new local coords
+        std::fill(cellTypes.begin(),  cellTypes.end(),  0);
+        std::fill(cellStates.begin(), cellStates.end(), 0);
+        // aux4000 hierarchy will be rebuilt by SyncHierarchyFromStates below
+
+        originX = newOx;
+        originZ = newOz;
+
+        const int dstLx0 = ovMinX - newOx;
+        const int dstLz0 = ovMinZ - newOz;
+        for (int lz = 0; lz < ovD; ++lz) {
+            for (int ly = 0; ly < rsy; ++ly) {
+                const size_t srcBase = (size_t)ovW * ((size_t)ly + (size_t)rsy * (size_t)lz);
+                const size_t dstBase = (size_t)dstLx0
+                    + (size_t)sizeX * ((size_t)ly + (size_t)sizeY * (size_t)(dstLz0 + lz));
+                std::memcpy(cellTypes.data()  + dstBase, tmpTypes.data()  + srcBase, (size_t)ovW);
+                std::memcpy(cellStates.data() + dstBase, tmpStates.data() + srcBase, (size_t)ovW * sizeof(uint16_t));
+            }
+        }
+    } else {
+        // No overlap — full clear then load everything (rare large jump)
+        std::fill(cellTypes.begin(),  cellTypes.end(),  0);
+        std::fill(cellStates.begin(), cellStates.end(), 0);
+        originX = newOx;
+        originZ = newOz;
+    }
+
+    // 3) Rebind region control blocks to the new world origins (same count)
+    regionOriginRx_ = (originX & ~15) >> 4;
+    regionOriginRz_ = (originZ & ~15) >> 4;
+    dirtyRegionIndices_.clear();
+    dirtyRegions_.clear();
+    for (int rz = 0; rz < regionCountZ_; ++rz) {
+        for (int rx = 0; rx < regionCountX_; ++rx) {
+            Region& r = regions_[(size_t)rz * (size_t)regionCountX_ + (size_t)rx];
+            int wx = (regionOriginRx_ + rx) * 16;
+            int wz = (regionOriginRz_ + rz) * 16;
+            r.Init(wx, 0, wz);
+            r.active() = 1;
+            r.dirty()  = 0;
+        }
+    }
+
+    // 4) Load only columns that were NOT in the old window
+    for (int rz = 0; rz < rzCount; ++rz) {
+        for (int rx = 0; rx < rxCount; ++rx) {
+            const int wx = originX + rx * 16;
+            const int wz = originZ + rz * 16;
+            if (wx < oldOx || wx >= oldOx + rsx || wz < oldOz || wz >= oldOz + rsz) {
+                if (!LoadColumn(rx, rz, wx, wz)) {
+                    // Missing chunk → leave as air (already zeroed)
+                }
+                // New column needs mesh + light
+                MarkRegionDirty(wx, 0, wz);
+            }
+        }
+    }
+
+    // Borders of the shifted overlap also need re-mesh (neighbouring face cull)
+    if (hasOverlap && (dColX != 0 || dColZ != 0)) {
+        // Mark a one-column strip along the side that slid
+        if (dColX > 0) {
+            // Window moved +X → left edge is new relative to old right
+            for (int rz = 0; rz < rzCount; ++rz)
+                MarkRegionDirty(originX, 0, originZ + rz * 16);
+        } else if (dColX < 0) {
+            for (int rz = 0; rz < rzCount; ++rz)
+                MarkRegionDirty(originX + (rxCount - 1) * 16, 0, originZ + rz * 16);
+        }
+        if (dColZ > 0) {
+            for (int rx = 0; rx < rxCount; ++rx)
+                MarkRegionDirty(originX + rx * 16, 0, originZ);
+        } else if (dColZ < 0) {
+            for (int rx = 0; rx < rxCount; ++rx)
+                MarkRegionDirty(originX + rx * 16, 0, originZ + (rzCount - 1) * 16);
+        }
+    }
 
     SyncHierarchyFromStates();
-    meshesDirty_ = true;
+    // Do NOT set meshesDirty_ = true — that forced full-world remesh.
+    // EnsureRegionMeshes will rebuild only dirty XZ columns + stream new ones.
+    // Lightmap is origin-tied; force a re-Init on next EnsureRegionMeshes via
+    // the empty check (caller / GLApplication already does lightMap_.Init when
+    // Empty). Mark it dirty so the next Frame rebuilds sky for new columns.
+    // (Full light rebuild only on window move — acceptable cost.)
     return true;
 }
 
