@@ -563,29 +563,21 @@ void GLApplication::RenderWorld() {
     drawLayer(4);
 
 #if defined(__ANDROID__)
-    // Lava (layers 5–6): nearly opaque — depth prepass + cull so outer faces
-    // occlude internal geometry (fixes "see internals through outer faces").
+    // Lava (layers 5–6): same face set as water. Internal faces already omitted
+    // by WaterNeedFace — do NOT enable GL_CULL_FACE (it dropped two opposite
+    // outer faces when winding disagreed with the current front-face mode).
     glMatrixMode(GL_TEXTURE);
     glLoadIdentity();
     glMatrixMode(GL_MODELVIEW);
-    glEnable(GL_CULL_FACE);
-    glCullFace(GL_BACK);
+    glDisable(GL_CULL_FACE);
     glDepthFunc(GL_LEQUAL);
     glDepthMask(GL_TRUE);
-    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
-    glDisable(GL_BLEND);
-#endif
-    if (lavaTex_.GLId()) lavaTex_.Bind();
-    else blocksAtlas_.Bind();
-#if defined(__ANDROID__)
-    drawLayer(5); // depth prepass
-    drawLayer(6);
-    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glDepthMask(GL_FALSE);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 #endif
-    drawLayer(5); // color
+    if (lavaTex_.GLId()) lavaTex_.Bind();
+    else blocksAtlas_.Bind();
+    drawLayer(5);
     drawLayer(6);
 #if defined(__ANDROID__)
     glDepthMask(GL_TRUE);
