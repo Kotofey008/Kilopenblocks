@@ -2900,90 +2900,86 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
 
     // ---- Liquid interaction (kiloblocks UpdateOneWaterState) ----
     // 1.3.3 ids: cobble=23, obsidian=81 (2.0 used 0x5c / 0x51).
-    // Water source + adjacent lava → cobble.
-    // Lava source + adjacent water → obsidian.
-    // Water with lava above / lava with water above → same products.
-    if (isWater && LiquidLevel(st) == 0) {
-        bool convert = false;
+    //
+    // Rules (any level, not only sources):
+    //   • water + adjacent lava  → this water cell becomes cobble (23)
+    //   • lava source + water    → obsidian (81)
+    //   • flowing lava + water   → cobble (23)
+    //   • water with lava above / lava with water above → same products
+    auto hasAdjLava = [&]() -> bool {
         for (int d = 0; d < 4; ++d) {
-            int nx = x + Hoff[d][0], nz = z + Hoff[d][1];
-            int ni = CoordToIndex(nx, y, nz);
+            int ni = CoordToIndex(x + Hoff[d][0], y, z + Hoff[d][1]);
             if (ni < 0) continue;
             unsigned short s = cellStates[ni];
-            // flowing or source lava
             if ((s & STATE_BIT_3C0) == 0 || (s & STATE_BIT_2000) != 0) continue;
             if (!mutual(idx, ni, OutF[d], InF[d])) continue;
-            int nl = LiquidLevel(s);
-            // kiloblocks: level==1 flowing toward us + cannotFall, or any lava source
-            if (nl == 0) {
-                convert = true;
-                break;
-            }
-            if (nl == 1 && cannotFall(ni, nx, y, nz)) {
-                convert = true;
-                break;
-            }
+            return true;
         }
-        // lava above water source
-        if (!convert && above >= 0) {
-            unsigned short as = cellStates[above];
-            if ((as & STATE_BIT_3C0) != 0 && (as & STATE_BIT_2000) == 0
-                && mutual(idx, above, FlowYP, FlowYN))
-                convert = true;
-        }
-        if (convert) {
-            SetCell(x, y, z, 23, (unsigned short)(st & 0xC03F)); // cobble
-            for (int d = 0; d < 4; ++d) {
-                int ni = CoordToIndex(x + Hoff[d][0], y, z + Hoff[d][1]);
-                if (ni >= 0 && (cellStates[ni] & STATE_BIT_3C0) && !(cellStates[ni] & STATE_BIT_2000))
-                    SetState(ni, (unsigned short)(cellStates[ni] | STATE_BIT_4000));
-            }
-            if (above >= 0 && (cellStates[above] & STATE_BIT_3C0) && !(cellStates[above] & STATE_BIT_2000))
-                SetState(above, (unsigned short)(cellStates[above] | STATE_BIT_4000));
-            return;
-        }
-    }
-    if (isLava && LiquidLevel(st) == 0) {
-        bool convert = false;
-        for (int d = 0; d < 4; ++d) {
-            int nx = x + Hoff[d][0], nz = z + Hoff[d][1];
-            int ni = CoordToIndex(nx, y, nz);
-            if (ni < 0) continue;
-            if ((cellStates[ni] & STATE_BIT_2000) == 0) continue;
-            if (!mutual(idx, ni, OutF[d], InF[d])) continue;
-            convert = true;
-            break;
-        }
-        if (!convert && above >= 0 && (cellStates[above] & STATE_BIT_2000)
-            && mutual(idx, above, FlowYP, FlowYN))
-            convert = true;
-        if (convert) {
-            SetCell(x, y, z, 81, (unsigned short)(st & 0xC03F)); // obsidian
-            for (int d = 0; d < 4; ++d) {
-                int ni = CoordToIndex(x + Hoff[d][0], y, z + Hoff[d][1]);
-                if (ni >= 0 && (cellStates[ni] & STATE_BIT_2000))
-                    SetState(ni, (unsigned short)(cellStates[ni] | STATE_BIT_4000));
-            }
-            if (above >= 0 && (cellStates[above] & STATE_BIT_2000))
-                SetState(above, (unsigned short)(cellStates[above] | STATE_BIT_4000));
-            return;
-        }
-    }
-    // Flowing water under/next to lava also solidifies (kiloblocks feed path → 0x5c)
-    if (isWater && LiquidLevel(st) != 0) {
-        bool convert = false;
         if (above >= 0) {
             unsigned short as = cellStates[above];
             if ((as & STATE_BIT_3C0) != 0 && (as & STATE_BIT_2000) == 0
                 && mutual(idx, above, FlowYP, FlowYN))
-                convert = true;
+                return true;
         }
-        if (convert) {
-            SetCell(x, y, z, 23, (unsigned short)(st & 0xC03F));
-            if (above >= 0)
-                SetState(above, (unsigned short)(cellStates[above] | STATE_BIT_4000));
-            return;
+        if (below >= 0) {
+            unsigned short bs = cellStates[below];
+            if ((bs & STATE_BIT_3C0) != 0 && (bs & STATE_BIT_2000) == 0
+                && mutual(idx, below, FlowYN, FlowYP))
+                return true;
         }
+        return false;
+    };
+    auto hasAdjWater = [&]() -> bool {
+        for (int d = 0; d < 4; ++d) {
+            int ni = CoordToIndex(x + Hoff[d][0], y, z + Hoff[d][1]);
+            if (ni < 0) continue;
+            if ((cellStates[ni] & STATE_BIT_2000) == 0) continue;
+            if (!mutual(idx, ni, OutF[d], InF[d])) continue;
+            return true;
+        }
+        if (above >= 0 && (cellStates[above] & STATE_BIT_2000)
+            && mutual(idx, above, FlowYP, FlowYN))
+            return true;
+        if (below >= 0 && (cellStates[below] & STATE_BIT_2000)
+            && mutual(idx, below, FlowYN, FlowYP))
+            return true;
+        return false;
+    };
+    auto wakeLavaNeigh = [&]() {
+        for (int d = 0; d < 4; ++d) {
+            int ni = CoordToIndex(x + Hoff[d][0], y, z + Hoff[d][1]);
+            if (ni >= 0 && (cellStates[ni] & STATE_BIT_3C0) && !(cellStates[ni] & STATE_BIT_2000))
+                SetState(ni, (unsigned short)(cellStates[ni] | STATE_BIT_4000));
+        }
+        if (above >= 0 && (cellStates[above] & STATE_BIT_3C0) && !(cellStates[above] & STATE_BIT_2000))
+            SetState(above, (unsigned short)(cellStates[above] | STATE_BIT_4000));
+        if (below >= 0 && (cellStates[below] & STATE_BIT_3C0) && !(cellStates[below] & STATE_BIT_2000))
+            SetState(below, (unsigned short)(cellStates[below] | STATE_BIT_4000));
+    };
+    auto wakeWaterNeigh = [&]() {
+        for (int d = 0; d < 4; ++d) {
+            int ni = CoordToIndex(x + Hoff[d][0], y, z + Hoff[d][1]);
+            if (ni >= 0 && (cellStates[ni] & STATE_BIT_2000))
+                SetState(ni, (unsigned short)(cellStates[ni] | STATE_BIT_4000));
+        }
+        if (above >= 0 && (cellStates[above] & STATE_BIT_2000))
+            SetState(above, (unsigned short)(cellStates[above] | STATE_BIT_4000));
+        if (below >= 0 && (cellStates[below] & STATE_BIT_2000))
+            SetState(below, (unsigned short)(cellStates[below] | STATE_BIT_4000));
+    };
+
+    if (isWater && hasAdjLava()) {
+        // Any water (source or flowing) contacting lava → cobble
+        SetCell(x, y, z, 23, (unsigned short)(st & 0xC03F));
+        wakeLavaNeigh();
+        return;
+    }
+    if (isLava && hasAdjWater()) {
+        // Lava source → obsidian; flowing lava → cobble
+        unsigned char solid = (LiquidLevel(st) == 0) ? (unsigned char)81 : (unsigned char)23;
+        SetCell(x, y, z, solid, (unsigned short)(st & 0xC03F));
+        wakeWaterNeigh();
+        return;
     }
 
     //
