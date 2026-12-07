@@ -3065,13 +3065,9 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
             if (sourceNeigh >= 2 && supported)
                 newLevel = 0;
         } else if (wasSource || (isWater && LiquidLevel(st) == 0)) {
-            // Infinite source: stay level 0 if ≥2 source neighbours OR supported
-            if (sourceNeigh >= 2 || supported)
-                newLevel = 0;
-            else if (minLevel < 7)
-                newLevel = minLevel + 1;
-            else
-                newLevel = 8;
+            // Existing source always stays (kiloblocks/MC): does not fall like SAU.
+            // sourceNeigh>=2 is only for promoting flowing→source, not demoting.
+            newLevel = 0;
         } else if (!isWater) {
             // air → water from feed
             if (minLevel < 7)
@@ -3128,12 +3124,8 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
             newLevel = 1;
             if (sourceNeigh >= 2 && supported) newLevel = 0;
         } else if (wasSource || (isLava && LiquidLevel(st) == 0)) {
-            if (sourceNeigh >= 2 || supported)
-                newLevel = 0;
-            else if (minLevel < 6)
-                newLevel = minLevel + 1 + (minLevel != 1 ? 1 : 0);
-            else
-                newLevel = 8;
+            // Existing lava source stays; does not fall when unsupported.
+            newLevel = 0;
         } else if (!isLava) {
             // air → lava
             if (minLevel < 6)
