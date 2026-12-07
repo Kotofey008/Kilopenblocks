@@ -2898,7 +2898,11 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
     int below = CoordToIndex(x, y - 1, z);
     int above = CoordToIndex(x, y + 1, z);
 
-    // ---- Source solidification (water↔lava mix) ----
+    // ---- Liquid interaction (kiloblocks UpdateOneWaterState) ----
+    // 1.3.3 ids: cobble=23, obsidian=81 (2.0 used 0x5c / 0x51).
+    // Water source + adjacent lava → cobble.
+    // Lava source + adjacent water → obsidian.
+    // Water with lava above / lava with water above → same products.
     if (isWater && LiquidLevel(st) == 0) {
         bool convert = false;
         for (int d = 0; d < 4; ++d) {
@@ -2906,21 +2910,36 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
             int ni = CoordToIndex(nx, y, nz);
             if (ni < 0) continue;
             unsigned short s = cellStates[ni];
+            // flowing or source lava
             if ((s & STATE_BIT_3C0) == 0 || (s & STATE_BIT_2000) != 0) continue;
-            if ((s & DirBit[d]) == 0) continue;
-            if ((s & STATE_LEVEL_MASK) != 0x400) continue;
             if (!mutual(idx, ni, OutF[d], InF[d])) continue;
-            if (!cannotFall(ni, nx, y, nz)) continue;
-            convert = true;
-            break;
+            int nl = LiquidLevel(s);
+            // kiloblocks: level==1 flowing toward us + cannotFall, or any lava source
+            if (nl == 0) {
+                convert = true;
+                break;
+            }
+            if (nl == 1 && cannotFall(ni, nx, y, nz)) {
+                convert = true;
+                break;
+            }
+        }
+        // lava above water source
+        if (!convert && above >= 0) {
+            unsigned short as = cellStates[above];
+            if ((as & STATE_BIT_3C0) != 0 && (as & STATE_BIT_2000) == 0
+                && mutual(idx, above, FlowYP, FlowYN))
+                convert = true;
         }
         if (convert) {
-            SetCell(x, y, z, 23, (unsigned short)(st & 0xC03F));
+            SetCell(x, y, z, 23, (unsigned short)(st & 0xC03F)); // cobble
             for (int d = 0; d < 4; ++d) {
                 int ni = CoordToIndex(x + Hoff[d][0], y, z + Hoff[d][1]);
                 if (ni >= 0 && (cellStates[ni] & STATE_BIT_3C0) && !(cellStates[ni] & STATE_BIT_2000))
                     SetState(ni, (unsigned short)(cellStates[ni] | STATE_BIT_4000));
             }
+            if (above >= 0 && (cellStates[above] & STATE_BIT_3C0) && !(cellStates[above] & STATE_BIT_2000))
+                SetState(above, (unsigned short)(cellStates[above] | STATE_BIT_4000));
             return;
         }
     }
@@ -2939,12 +2958,30 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
             && mutual(idx, above, FlowYP, FlowYN))
             convert = true;
         if (convert) {
-            SetCell(x, y, z, 81, (unsigned short)(st & 0xC03F));
+            SetCell(x, y, z, 81, (unsigned short)(st & 0xC03F)); // obsidian
             for (int d = 0; d < 4; ++d) {
                 int ni = CoordToIndex(x + Hoff[d][0], y, z + Hoff[d][1]);
                 if (ni >= 0 && (cellStates[ni] & STATE_BIT_2000))
                     SetState(ni, (unsigned short)(cellStates[ni] | STATE_BIT_4000));
             }
+            if (above >= 0 && (cellStates[above] & STATE_BIT_2000))
+                SetState(above, (unsigned short)(cellStates[above] | STATE_BIT_4000));
+            return;
+        }
+    }
+    // Flowing water under/next to lava also solidifies (kiloblocks feed path → 0x5c)
+    if (isWater && LiquidLevel(st) != 0) {
+        bool convert = false;
+        if (above >= 0) {
+            unsigned short as = cellStates[above];
+            if ((as & STATE_BIT_3C0) != 0 && (as & STATE_BIT_2000) == 0
+                && mutual(idx, above, FlowYP, FlowYN))
+                convert = true;
+        }
+        if (convert) {
+            SetCell(x, y, z, 23, (unsigned short)(st & 0xC03F));
+            if (above >= 0)
+                SetState(above, (unsigned short)(cellStates[above] | STATE_BIT_4000));
             return;
         }
     }

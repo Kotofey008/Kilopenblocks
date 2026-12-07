@@ -647,6 +647,13 @@ void GLApplication::RenderWorld() {
             Vector eye = pl->GetEyePosition();
             if (game_.GetGrid().IsUnderwater(eye)) {
                 const SceneGridModelConfig& gm = game_.GetGridModelConfig();
+                // LavaPlaneColor when eye is in lava; WaterPlaneColor otherwise.
+                const bool inLava = game_.GetGrid().IsLavaFluidCell(
+                    (int)std::floor(eye.x), (int)std::floor(eye.y), (int)std::floor(eye.z));
+                const float pr = inLava ? gm.lavaPlaneR : gm.waterPlaneR;
+                const float pg = inLava ? gm.lavaPlaneG : gm.waterPlaneG;
+                const float pb = inLava ? gm.lavaPlaneB : gm.waterPlaneB;
+                const float pa = inLava ? gm.lavaPlaneA : gm.waterPlaneA;
                 glMatrixMode(GL_PROJECTION);
                 glPushMatrix();
                 glLoadIdentity();
@@ -658,7 +665,7 @@ void GLApplication::RenderWorld() {
                 glDisable(GL_DEPTH_TEST);
                 glEnable(GL_BLEND);
                 glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-                glColor4f(gm.waterPlaneR, gm.waterPlaneG, gm.waterPlaneB, gm.waterPlaneA);
+                glColor4f(pr, pg, pb, pa);
                 const GLfloat verts[] = {
                     0,0, 1,0, 1,1,
                     0,0, 1,1, 0,1
