@@ -329,28 +329,62 @@ int RegionMesher::CellLiquidType(GridData& grid, int x, int y, int z) {
 //   water above + flow → 0x80 (full block in <<7 mesh space = 16/16)
 //   level==0 (source): height = 0x0e (14)
 //   level>0: height = 0x0f - 2*level  (13,11,…,1)
-float RegionMesher::WaterHeightFrac(GridData& grid, int x, int y, int z) {
-    // GetWaterBlockHeight returns flag + h*8 in 0..0x80 (binary / kiloblocks).
-    // 0x80 = full cell; divide by 128 for fraction.
-    int units = grid.GetWaterBlockHeight(x, y, z, 0, 0);
+// Strip low flag bits (0 or 2) from GetWaterBlockHeight; keep h*8 and 0x80 cover.
+static float WaterUnitsToFrac(int units) {
     if (units <= 0) return 0.f;
     if (units >= 0x80) return 1.f;
-    return (float)units * 0.0078125f; // /128
+    int h8 = units & ~7; // drop flag 0/2
+    if (h8 <= 0) return 0.f;
+    if (h8 >= 0x80) return 1.f;
+    return (float)h8 * 0.0078125f; // /128
 }
 
-// Corner height for seamless liquid surface (GetWaterBlockFaceYP samples
-// GetWaterBlockHeight at neighbour offsets). Corner (cx,cz) ∈ {0,1}² is the
-// max height among the up-to-4 water cells that touch that vertical edge.
+float RegionMesher::WaterHeightFrac(GridData& grid, int x, int y, int z) {
+    return WaterUnitsToFrac(grid.GetWaterBlockHeight(x, y, z, 0, 0));
+}
+
+// Corner height — kiloblocks GetWaterBlockFaceYP.
+// Also take max with the neighbour cell's sample of the same corner so horizontal
+// channels share an identical edge height (no visual seams).
 static float WaterCornerHeight(GridData& grid, int x, int y, int z, int cx, int cz) {
-    // Binary GetWaterBlockFaceYP samples GetWaterBlockHeight(x,y,z, dx, dz)
-    // with dx,dz in {-1,+1} for the four corners. Height already averages
-    // connected same-liquid neighbours along that corner direction.
     int dx = (cx == 0) ? -1 : 1;
     int dz = (cz == 0) ? -1 : 1;
     int units = grid.GetWaterBlockHeight(x, y, z, dx, dz);
-    if (units <= 0) return 0.f;
-    if (units >= 0x80) return 1.f;
-    return (float)units * 0.0078125f;
+
+    auto pure = [](int u) -> int {
+        if (u <= 0) return 0;
+        if (u >= 0x80) return 0x80;
+        return u & ~7;
+    };
+    auto sameLiqAt = [&](int ix, int iz) -> bool {
+        int i0 = grid.CoordToIndex(x, y, z);
+        int i1 = grid.CoordToIndex(ix, y, iz);
+        if (i0 < 0 || i1 < 0) return false;
+        if (i0 >= (int)grid.cellStates.size() || i1 >= (int)grid.cellStates.size()) return false;
+        unsigned short s0 = grid.cellStates[i0], s1 = grid.cellStates[i1];
+        bool w0 = (s0 & 0x2000) != 0, w1 = (s1 & 0x2000) != 0;
+        if (w0 && w1) return true;
+        bool l0 = (s0 & 0x3c0) != 0 && !w0;
+        bool l1 = (s1 & 0x3c0) != 0 && !w1;
+        return l0 && l1;
+    };
+
+    int best = pure(units);
+    int sx = x + (dx > 0 ? 1 : -1);
+    int sz = z + (dz > 0 ? 1 : -1);
+    if (sameLiqAt(sx, z)) {
+        int u = pure(grid.GetWaterBlockHeight(sx, y, z, -dx, dz));
+        if (u > best) best = u;
+    }
+    if (sameLiqAt(x, sz)) {
+        int u = pure(grid.GetWaterBlockHeight(x, y, sz, dx, -dz));
+        if (u > best) best = u;
+    }
+    if (sameLiqAt(sx, sz)) {
+        int u = pure(grid.GetWaterBlockHeight(sx, y, sz, -dx, -dz));
+        if (u > best) best = u;
+    }
+    return WaterUnitsToFrac(best);
 }
 
 // WaterNeedFace* family @ 0x855c0–0x867f0
@@ -1325,34 +1359,75 @@ void RegionMesher::EmitWaterFace(GridData& grid, MeshBuffer& out, int x, int y, 
         uD = 0.f;  vD = 1.f;
     };
 
+    // kiloblocks AddWaterFace: covered (liquid above) + side neighbour liquid → dual slab
+    auto isWaterYP = [&]() -> bool {
+        int a = grid.CoordToIndex(x, y, z);
+        int b = grid.CoordToIndex(x, y + 1, z);
+        if (a < 0 || b < 0) return false;
+        if (a >= (int)grid.cellStates.size() || b >= (int)grid.cellStates.size()) return false;
+        unsigned short sa = grid.cellStates[a], sb = grid.cellStates[b];
+        bool same = ((sa & 0x2000) && (sb & 0x2000)) ||
+            (((sa & 0x3c0) && !(sa & 0x2000)) && ((sb & 0x3c0) && !(sb & 0x2000)));
+        if (!same) return false;
+        return (grid.IsFlowAllowed(a, GridData::FlowYP) &
+                grid.IsFlowAllowed(b, GridData::FlowYN)) != 0;
+    };
+    auto isLiqNeighbor = [&](int nx, int ny, int nz) -> bool {
+        int i = grid.CoordToIndex(nx, ny, nz);
+        int self = grid.CoordToIndex(x, y, z);
+        if (i < 0 || self < 0) return false;
+        if (i >= (int)grid.cellStates.size() || self >= (int)grid.cellStates.size()) return false;
+        unsigned short s = grid.cellStates[i];
+        unsigned short ss = grid.cellStates[self];
+        bool selfW = (ss & 0x2000) != 0;
+        if (selfW) return (s & 0x2000) != 0;
+        return (s & 0x3c0) != 0 && (s & 0x2000) == 0;
+    };
+    const bool covered = isWaterYP();
+
     switch (face) {
-        case 0: { // XP — CCW from +X (outward)
-            float t0 = fy + h10, t1 = fy + h11;
-            float b = fy + bottom;
+        case 0: { // XP
+            float t0, t1, b0, b1;
+            if (!covered) {
+                t0 = fy + h10; t1 = fy + h11;
+                b0 = b1 = fy + bottom;
+            } else if (isLiqNeighbor(x + 1, y, z)) {
+                t0 = t1 = fy + 1.f;
+                b0 = fy + h10; b1 = fy + h11;
+            } else {
+                t0 = t1 = fy + 1.f;
+                b0 = b1 = fy + bottom;
+            }
             float ua,va,ub,vb,uc,vc,ud,vd;
-            sideUV(h10, h11, ua,va, ub,vb, uc,vc, ud,vd);
-            set(0, fx+1, b,  fz+1, uc, vc); set(1, fx+1, t1, fz+1, ub, vb);
-            set(2, fx+1, t0, fz,   ua, va); set(3, fx+1, b,  fz,   ud, vd);
+            sideUV(t0 - fy, t1 - fy, ua,va, ub,vb, uc,vc, ud,vd);
+            set(0, fx+1, b1, fz+1, uc, vc); set(1, fx+1, t1, fz+1, ub, vb);
+            set(2, fx+1, t0, fz,   ua, va); set(3, fx+1, b0, fz,   ud, vd);
             push(); break;
         }
-        case 1: { // XN — CCW from -X (outward)
-            float t0 = fy + h01, t1 = fy + h00;
-            float b = fy + bottom;
+        case 1: { // XN
+            float t0, t1, b0, b1;
+            if (!covered) {
+                t0 = fy + h01; t1 = fy + h00;
+                b0 = b1 = fy + bottom;
+            } else if (isLiqNeighbor(x - 1, y, z)) {
+                t0 = t1 = fy + 1.f;
+                b0 = fy + h01; b1 = fy + h00;
+            } else {
+                t0 = t1 = fy + 1.f;
+                b0 = b1 = fy + bottom;
+            }
             float ua,va,ub,vb,uc,vc,ud,vd;
-            sideUV(h01, h00, ua,va, ub,vb, uc,vc, ud,vd);
-            set(0, fx, b,  fz,   uc, vc); set(1, fx, t1, fz,   ub, vb);
-            set(2, fx, t0, fz+1, ua, va); set(3, fx, b,  fz+1, ud, vd);
+            sideUV(t0 - fy, t1 - fy, ua,va, ub,vb, uc,vc, ud,vd);
+            set(0, fx, b1, fz,   uc, vc); set(1, fx, t1, fz,   ub, vb);
+            set(2, fx, t0, fz+1, ua, va); set(3, fx, b0, fz+1, ud, vd);
             push(); break;
         }
-        case 2: { // YP — flow UV; dual only for water (lava is opaque-ish)
-            // corners: 0=(x0,z0)=h00, 1=(x0,z1)=h01, 2=(x1,z1)=h11, 3=(x1,z0)=h10
+        case 2: { // YP
             set(0, fx,   fy+h00, fz,   fu[0], fv[0]);
             set(1, fx,   fy+h01, fz+1, fu[1], fv[1]);
             set(2, fx+1, fy+h11, fz+1, fu[2], fv[2]);
             set(3, fx+1, fy+h10, fz,   fu[3], fv[3]);
             push();
-            // Water: dual-sided surface so underside is visible when submerged.
-            // Lava: single-sided — dual causes "see internals through outer faces".
             int lt = CellLiquidType(grid, x, y, z);
             if (lt == 0) {
                 set(0, fx+1, fy+h10, fz,   fu[3], fv[3]);
@@ -1363,33 +1438,52 @@ void RegionMesher::EmitWaterFace(GridData& grid, MeshBuffer& out, int x, int y, 
             }
             break;
         }
-        case 3: { // YN bottom — CCW from -Y (outward/down)
+        case 3: { // YN
             float b = fy + bottom;
             set(0, fx,   b, fz,   0.f, 0.f); set(1, fx,   b, fz+1, 0.f, 1.f);
             set(2, fx+1, b, fz+1, 1.f, 1.f); set(3, fx+1, b, fz,   1.f, 0.f);
             push(); break;
         }
-        case 4: { // ZP — CCW from +Z (outward)
-            float t0 = fy + h01, t1 = fy + h11;
-            float b = fy + bottom;
+        case 4: { // ZP
+            float t0, t1, b0, b1;
+            if (!covered) {
+                t0 = fy + h01; t1 = fy + h11;
+                b0 = b1 = fy + bottom;
+            } else if (isLiqNeighbor(x, y, z + 1)) {
+                t0 = t1 = fy + 1.f;
+                b0 = fy + h01; b1 = fy + h11;
+            } else {
+                t0 = t1 = fy + 1.f;
+                b0 = b1 = fy + bottom;
+            }
             float ua,va,ub,vb,uc,vc,ud,vd;
-            sideUV(h01, h11, ua,va, ub,vb, uc,vc, ud,vd);
-            set(0, fx+1, b,  fz+1, uc, vc); set(1, fx+1, t1, fz+1, ub, vb);
-            set(2, fx,   t0, fz+1, ua, va); set(3, fx,   b,  fz+1, ud, vd);
+            sideUV(t0 - fy, t1 - fy, ua,va, ub,vb, uc,vc, ud,vd);
+            set(0, fx+1, b1, fz+1, uc, vc); set(1, fx+1, t1, fz+1, ub, vb);
+            set(2, fx,   t0, fz+1, ua, va); set(3, fx,   b0, fz+1, ud, vd);
             push(); break;
         }
-        case 5: { // ZN — CCW from -Z (outward)
-            float t0 = fy + h00, t1 = fy + h10;
-            float b = fy + bottom;
+        case 5: { // ZN
+            float t0, t1, b0, b1;
+            if (!covered) {
+                t0 = fy + h00; t1 = fy + h10;
+                b0 = b1 = fy + bottom;
+            } else if (isLiqNeighbor(x, y, z - 1)) {
+                t0 = t1 = fy + 1.f;
+                b0 = fy + h00; b1 = fy + h10;
+            } else {
+                t0 = t1 = fy + 1.f;
+                b0 = b1 = fy + bottom;
+            }
             float ua,va,ub,vb,uc,vc,ud,vd;
-            sideUV(h00, h10, ua,va, ub,vb, uc,vc, ud,vd);
-            set(0, fx,   b,  fz, ud, vd); set(1, fx,   t0, fz, ua, va);
-            set(2, fx+1, t1, fz, ub, vb); set(3, fx+1, b,  fz, uc, vc);
+            sideUV(t0 - fy, t1 - fy, ua,va, ub,vb, uc,vc, ud,vd);
+            set(0, fx,   b0, fz, ud, vd); set(1, fx,   t0, fz, ua, va);
+            set(2, fx+1, t1, fz, ub, vb); set(3, fx+1, b1, fz, uc, vc);
             push(); break;
         }
         default: break;
     }
 }
+
 
 void RegionMesher::Build(GridData& grid, int ox, int oy, int oz,
                          const std::vector<BlockDef>& defs, MeshBuffer layers[7],
