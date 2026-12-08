@@ -813,8 +813,8 @@ void Game::Play(int slot) {
     // was already reassigned) and shows a stolen preview for worlds with no DDS.
     if (screenshot_.width > 0 && !screenshot_.pixels.empty()) {
         int prev = screenshotSlot_;
-        if (prev < 0 || prev > 9) prev = activeSaveSlot_;
-        if (prev >= 0 && prev <= 9 && prev != slot) {
+        if (prev < 0 || prev >= kNumSaveSlots) prev = activeSaveSlot_;
+        if (prev >= 0 && prev < kNumSaveSlots && prev != slot) {
             screenshotSlot_ = prev;
             SaveScreenshot();
         }
@@ -822,6 +822,7 @@ void Game::Play(int slot) {
     }
     screenshotPending_ = false;
     screenshotValid_ = false;
+    autoScreenshotFrames_ = -1;
     state_ = GameState::Loading;
     activeSaveSlot_ = slot;
     screenshotSlot_ = slot;
@@ -888,6 +889,8 @@ void Game::Play(int slot) {
             state_ = GameState::Playing;
             UpdateAndSaveGameSettings(GameState::Playing);
             menuOpen_ = false;
+            // Capture thumb after meshes/light settle (~0.75s @ 60fps)
+            autoScreenshotFrames_ = 45;
             for (auto& p : uiPanels_) {
                 if (!p.loaded) continue;
                 if (p.sceneName == "hud_ui") {
@@ -973,6 +976,8 @@ void Game::Play(int slot) {
     // Create/play paths in start.scene often omit "hud_* SetVisible 1"; binary shows HUD
     // when entering Playing. Close menus and reveal on-screen controls.
     menuOpen_ = false;
+    // New world: schedule auto thumb so save%02d.dds is created without pause menu
+    autoScreenshotFrames_ = 45;
     for (auto& p : uiPanels_) {
         if (!p.loaded) continue;
         if (p.sceneName == "hud_ui") {
@@ -988,6 +993,12 @@ void Game::Play(int slot) {
 
 void Game::Update() {
     if (state_ != GameState::Playing) return;
+    // Auto thumbnail after Play/Create once the world has rendered for a bit
+    if (autoScreenshotFrames_ > 0) {
+        --autoScreenshotFrames_;
+        if (autoScreenshotFrames_ == 0)
+            RequestScreenshotCapture();
+    }
     // Resolve original HUD layout from ui/hud.txt
     if (hudLoaded_) {
         // screen size from input
@@ -1395,7 +1406,10 @@ void Game::LeaveGameList() {
 }
 
 void Game::EnterGameList() {
-    // Keep/request thumb for the world we are leaving/pausing
+    // Persist any completed capture (kiloblocks Stop → SaveScreenshot)
+    if (screenshotValid_)
+        SaveScreenshot();
+    // And request a fresh one if still Playing (async → next Frame)
     RequestScreenshotCapture();
 
     // 3rd-party EnterGameList — full GameItem scan + sort by modificationTime
@@ -2454,7 +2468,8 @@ void Game::FinishScreenshot() {
 void Game::RequestScreenshotCapture() {
     // Binary Pause path: mark pending while still Playing so next Frame captures 3D FBO
     if (state_ != GameState::Playing) return;
-    if (activeSaveSlot_ < 0 || activeSaveSlot_ > 9) return;
+    // save%02d supports 00..99 (kNumSaveSlots); old >9 check blocked most slots
+    if (activeSaveSlot_ < 0 || activeSaveSlot_ >= kNumSaveSlots) return;
     screenshotWidth_ = 330;
     screenshotHeight_ = 198;
     for (auto& p : uiPanels_) {
@@ -2472,6 +2487,7 @@ void Game::RequestScreenshotCapture() {
     }
     screenshotSlot_ = activeSaveSlot_;
     screenshotPending_ = true;
+    screenshotBlackRetries_ = 0;
     GAME_LOGI("Screenshot pending slot=%d size=%dx%d", screenshotSlot_,
               screenshotWidth_, screenshotHeight_);
 }
@@ -2479,49 +2495,47 @@ void Game::RequestScreenshotCapture() {
 void Game::CaptureScreenshotIfPending(int screenW, int screenH) {
     // After RenderWorld, before HUD — glReadPixels + box-filter downscale → save%02d.dds
     if (!screenshotPending_) return;
-    const int slot = (screenshotSlot_ >= 0 && screenshotSlot_ <= 9)
-                         ? screenshotSlot_ : activeSaveSlot_;
+    int slot = screenshotSlot_;
+    if (slot < 0 || slot >= kNumSaveSlots) slot = activeSaveSlot_;
 #if !defined(__ANDROID__) && !defined(ANDROID)
-    // Host builds have no real GL framebuffer — still clear pending so we don't spin.
     (void)screenW; (void)screenH; (void)slot;
     screenshotPending_ = false;
     return;
 #else
-    // Keep pending until a successful capture so transient 0-size frames don't
-    // permanently lose the request (worlds without an existing DDS never got one).
+    // Keep pending until success — transient 0-size / black frames must not drop the request.
     if (screenW <= 0 || screenH <= 0 || screenshotWidth_ <= 0 || screenshotHeight_ <= 0)
         return;
-    if (slot < 0 || slot > 9) {
+    if (slot < 0 || slot >= kNumSaveSlots) {
         screenshotPending_ = false;
         return;
     }
 
-    std::vector<unsigned char> pixels((size_t)screenW * (size_t)screenH * 4);
+    // Ensure all pending draws hit the default framebuffer before readback.
+    glFlush();
+    glFinish();
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
+
+    std::vector<unsigned char> pixels((size_t)screenW * (size_t)screenH * 4, 0);
     glReadPixels(0, 0, screenW, screenH, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
 
-    // Sanity: reject fully black/empty buffers (context not ready / wrong FBO)
     unsigned long long sum = 0;
     const size_t sampleN = (size_t)screenW * (size_t)screenH;
     for (size_t i = 0; i < sampleN; i += 16) {
         const unsigned char* p = &pixels[i * 4];
         sum += (unsigned)p[0] + p[1] + p[2];
     }
-    static int s_blackRetries = 0;
     if (sum == 0) {
-        if (s_blackRetries < 8) {
-            ++s_blackRetries;
-            GAME_LOGE("Screenshot glReadPixels all-black retry=%d slot=%d", s_blackRetries, slot);
-            // leave screenshotPending_ true
+        ++screenshotBlackRetries_;
+        if (screenshotBlackRetries_ < 60) {
+            // world/meshes may not be drawn yet — try again next frame
             return;
         }
-        // Give up without writing a black DDS (would poison the slot forever)
-        s_blackRetries = 0;
         screenshotPending_ = false;
-        GAME_LOGE("Screenshot aborted (black) slot=%d — DDS not written", slot);
+        screenshotBlackRetries_ = 0;
+        GAME_LOGE("Screenshot aborted (black x60) slot=%d — DDS not written", slot);
         return;
     }
-    s_blackRetries = 0;
+    screenshotBlackRetries_ = 0;
     screenshotPending_ = false;
 
     screenshot_.width = screenshotWidth_;
@@ -2559,14 +2573,15 @@ void Game::CaptureScreenshotIfPending(int screenW, int screenH) {
     }
     screenshotSlot_ = slot;
     screenshotValid_ = true;
-    // Always create/overwrite save%02d.dds for this slot
+    // kiloblocks writes on Stop; we also write immediately so the file exists
+    // even if the user never hits Select Terrain.
     char path[512];
     GetSaveName(path, "save%02d.dds", slot);
     if (SaveDDS(path, screenshot_))
         GAME_LOGI("SaveScreenshot → %s (%dx%d) slot=%d", path,
                   screenshot_.width, screenshot_.height, slot);
     else
-        GAME_LOGE("SaveScreenshot FAILED → %s", path);
+        GAME_LOGE("SaveScreenshot FAILED → %s (files=%s)", path, Assets::FilesPath());
 #endif
 }
 
@@ -3002,15 +3017,15 @@ void Game::SaveScreenshot() {
     if (screenshot_.width <= 0 || screenshot_.height <= 0 || screenshot_.pixels.empty())
         return;
     int slot = screenshotSlot_;
-    if (slot < 0 || slot > 9) slot = activeSaveSlot_;
-    if (slot < 0 || slot > 9) return;
+    if (slot < 0 || slot >= kNumSaveSlots) slot = activeSaveSlot_;
+    if (slot < 0 || slot >= kNumSaveSlots) return;
     char path[512];
     GetSaveName(path, "save%02d.dds", slot);
     if (SaveDDS(path, screenshot_))
         GAME_LOGI("SaveScreenshot → %s (%dx%d) slot=%d", path,
                   screenshot_.width, screenshot_.height, slot);
     else
-        GAME_LOGE("SaveScreenshot FAILED → %s", path);
+        GAME_LOGE("SaveScreenshot FAILED → %s files=%s", path, Assets::FilesPath());
 }
 
 void Game::SetAnimatedWater(bool on) {
