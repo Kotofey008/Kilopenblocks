@@ -417,6 +417,13 @@ void Game::SetPanelVisiblePattern(const std::string& pattern, bool visible) {
                     continue;
                 p.doc.LayoutSliders();
             }
+            // Leaving play → new terrain menu: one thumb of the current world
+            if (state_ == GameState::Playing)
+                RequestScreenshotCapture();
+        }
+        if (MatchNamePattern("select_terrain_ui", pattern) || pattern == "select_terrain_*") {
+            if (state_ == GameState::Playing)
+                RequestScreenshotCapture();
         }
     }
     // Legacy fallback members if panels not used
@@ -822,7 +829,7 @@ void Game::Play(int slot) {
     }
     screenshotPending_ = false;
     screenshotValid_ = false;
-    autoScreenshotFrames_ = -1;
+    createScreenshotFrames_ = -1;
     state_ = GameState::Loading;
     activeSaveSlot_ = slot;
     screenshotSlot_ = slot;
@@ -889,8 +896,7 @@ void Game::Play(int slot) {
             state_ = GameState::Playing;
             UpdateAndSaveGameSettings(GameState::Playing);
             menuOpen_ = false;
-            // Capture thumb after meshes/light settle (~0.75s @ 60fps)
-            autoScreenshotFrames_ = 45;
+            // No background capture on load — only Create / menu / app pause.
             for (auto& p : uiPanels_) {
                 if (!p.loaded) continue;
                 if (p.sceneName == "hud_ui") {
@@ -976,8 +982,7 @@ void Game::Play(int slot) {
     // Create/play paths in start.scene often omit "hud_* SetVisible 1"; binary shows HUD
     // when entering Playing. Close menus and reveal on-screen controls.
     menuOpen_ = false;
-    // New world: schedule auto thumb so save%02d.dds is created without pause menu
-    autoScreenshotFrames_ = 45;
+    // Create() sets createScreenshotFrames_ for a one-shot thumb; normal Play does not.
     for (auto& p : uiPanels_) {
         if (!p.loaded) continue;
         if (p.sceneName == "hud_ui") {
@@ -993,10 +998,10 @@ void Game::Play(int slot) {
 
 void Game::Update() {
     if (state_ != GameState::Playing) return;
-    // Auto thumbnail after Play/Create once the world has rendered for a bit
-    if (autoScreenshotFrames_ > 0) {
-        --autoScreenshotFrames_;
-        if (autoScreenshotFrames_ == 0)
+    // Create-only: one capture after a few rendered frames (not during normal play)
+    if (createScreenshotFrames_ > 0) {
+        --createScreenshotFrames_;
+        if (createScreenshotFrames_ == 0)
             RequestScreenshotCapture();
     }
     // Resolve original HUD layout from ui/hud.txt
@@ -1306,6 +1311,8 @@ void Game::Create() {
     GAME_LOGI("Create slot=%d terrainSizeIndex=%d files=%s",
               activeSaveSlot_, terrainSizeIndex_, Assets::FilesPath());
     Play(activeSaveSlot_);
+    // One thumb after first rendered frames — only for brand-new worlds
+    createScreenshotFrames_ = 5;
     UpdateAndSaveGameHeader();
     UpdateAndSaveGameSettings(state_);
     if (!SaveWorld(activeSaveSlot_))
@@ -2460,9 +2467,12 @@ void Game::SetUINeedFastResponse() {
 
 // Scene::FinishScreenshot @ 0xd3e20 (16 B) — completes async screenshot capture
 void Game::FinishScreenshot() {
-    // Scene::FinishScreenshot @ 0xe3e20 is a tiny clear of a scene flag.
-    // Scene messages call this when opening Select Terrain / New Terrain — MUST NOT
-    // cancel screenshotPending_, or the next Frame never glReadPixels / never writes DDS.
+    // Scene messages: open Select Terrain / New Terrain.
+    // Persist any completed capture; if still Playing, request one more from the 3D view.
+    if (screenshotValid_)
+        SaveScreenshot();
+    if (state_ == GameState::Playing)
+        RequestScreenshotCapture();
 }
 
 void Game::RequestScreenshotCapture() {
@@ -2526,13 +2536,12 @@ void Game::CaptureScreenshotIfPending(int screenW, int screenH) {
     }
     if (sum == 0) {
         ++screenshotBlackRetries_;
-        if (screenshotBlackRetries_ < 60) {
-            // world/meshes may not be drawn yet — try again next frame
+        // Few retries only — never spin glReadPixels for dozens of frames in-game
+        if (screenshotBlackRetries_ < 3)
             return;
-        }
         screenshotPending_ = false;
         screenshotBlackRetries_ = 0;
-        GAME_LOGE("Screenshot aborted (black x60) slot=%d — DDS not written", slot);
+        GAME_LOGE("Screenshot aborted (black) slot=%d — DDS not written", slot);
         return;
     }
     screenshotBlackRetries_ = 0;
@@ -3105,8 +3114,8 @@ void Game::LoadGameSettingsFile() {
 }
 
 bool Game::SaveWorld(int slot) {
-    RequestScreenshotCapture();
-
+    // Do not glReadPixels here — SaveWorld runs mid-play / on Create.
+    // Thumbnails: Create countdown, OpenMenu, EnterGameList, app pause.
     char path[256];
     // Binary: save%02d.dat is EXP1 (StorageFile) of LZ4 columns
     GetSaveName(path, "save%02d.dat", slot);

@@ -1001,3 +1001,43 @@ void GLApplication::Frame() {
     if (mDisplay != EGL_NO_DISPLAY && mSurface != EGL_NO_SURFACE)
         eglSwapBuffers(mDisplay, mSurface);
 }
+
+void GLApplication::CaptureThumbnailNow() {
+    // Used on app pause / home / back — must finish while GL context is alive.
+    if (!worldReady_) return;
+    if (game_.GetState() != Game::GameState::Playing) return;
+    if (mDisplay == EGL_NO_DISPLAY || mSurface == EGL_NO_SURFACE || mContext == EGL_NO_CONTEXT)
+        return;
+    if (!eglMakeCurrent(mDisplay, mSurface, mSurface, mContext)) return;
+
+    int w = 800, h = 480;
+    if (mApp && mApp->window) {
+        w = ANativeWindow_getWidth(mApp->window);
+        h = ANativeWindow_getHeight(mApp->window);
+    }
+    if (w <= 0 || h <= 0) return;
+
+    // Fresh 3D frame without HUD, then immediate readback → save%02d.dds
+    game_.RequestScreenshotCapture();
+    RenderWorld();
+    game_.CaptureScreenshotIfPending(w, h);
+    LOGI("CaptureThumbnailNow slot=%d", game_.GetActiveSaveSlot());
+}
+
+void GLApplication::OnAppCmd(struct android_app* app, int32_t cmd) {
+    switch (cmd) {
+        case APP_CMD_PAUSE:
+        case APP_CMD_STOP:
+        case APP_CMD_LOST_FOCUS:
+            // Home / overview / sleep — write thumb before process is backgrounded
+            CaptureThumbnailNow();
+            break;
+        case APP_CMD_TERM_WINDOW:
+            // Last chance before GL teardown
+            CaptureThumbnailNow();
+            break;
+        default:
+            break;
+    }
+    ApplicationBase::OnAppCmd(app, cmd);
+}

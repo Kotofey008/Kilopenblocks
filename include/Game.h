@@ -301,9 +301,8 @@ private:
     int listThumbSlot_ = -1;  // which slot listThumbTex_ currently shows (-1 = none)
     int screenshotWidth_ = 330;
     int screenshotHeight_ = 198;
-    // After Play/Create: countdown then auto RequestScreenshotCapture so every
-    // new world gets save%02d.dds even without opening the pause menu.
-    int autoScreenshotFrames_ = -1;
+    // Create() only: wait a few rendered frames, then one capture. Never during play.
+    int createScreenshotFrames_ = -1;
     int screenshotBlackRetries_ = 0;
     ScreenshotImage screenshot_;
     Texture screenshotTex_; // current slot preview

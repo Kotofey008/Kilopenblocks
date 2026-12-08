@@ -38,8 +38,13 @@ public:
     void RenderHUD(int screenW, int screenH);
     void DrawMenuMaterialSlots(int screenW, int screenH);
     void EnsureRegionMeshes();
+    // Synchronous 3D capture → save%02d.dds (pause / home / back / TERM_WINDOW)
+    void CaptureThumbnailNow();
 
     Game& GetGame() { return game_; }
+
+    // ApplicationBase lifecycle
+    void OnAppCmd(struct android_app* app, int32_t cmd) override;
 
 private:
     Game game_;
