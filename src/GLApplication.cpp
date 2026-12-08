@@ -1010,8 +1010,10 @@ void GLApplication::CaptureThumbnailNow() {
         return;
     if (!eglMakeCurrent(mDisplay, mSurface, mSurface, mContext)) return;
 
-    // Pose first — survives process death even if screenshot fails
-    game_.UpdateAndSaveGameHeader();
+    // Full world flush (columns + EXPS header) before process is killed
+    int slot = game_.GetActiveSaveSlot();
+    if (slot >= 0)
+        game_.SaveWorld(slot);
 
     int w = 800, h = 480;
     if (mApp && mApp->window) {

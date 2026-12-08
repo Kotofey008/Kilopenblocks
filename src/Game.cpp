@@ -499,9 +499,12 @@ Game::UIPanel* Game::FindVisiblePanelHit(float x, float y, UIElement** outHit) {
 
 void Game::OpenMenu() {
     RequestScreenshotCapture(); // capture 3D before UI covers it
-    // Persist pose before leaving 3D (blocks already flush via columns; header is separate)
-    if (state_ == GameState::Playing)
-        UpdateAndSaveGameHeader();
+    // Block edits stay in RAM until SaveColumn/SaveWorld. SetView only flushes
+    // columns that leave the window — quit without moving lost all builds.
+    if (state_ == GameState::Playing && activeSaveSlot_ >= 0 &&
+        activeSaveSlot_ < kNumSaveSlots) {
+        SaveWorld(activeSaveSlot_);
+    }
 
     // start.scene hud_menu message: hud_* SetVisible 0; menu_* SetVisible 1
     SetPanelVisiblePattern("hud_*", false);
@@ -817,6 +820,11 @@ void Game::InitSceneConnections() {
 
 void Game::Play(int slot) {
     // Original @ 0x6c720 — load/create world, spawn player
+    // Persist the world we are leaving (blocks + pose) before swapping slots.
+    if (state_ == GameState::Playing && activeSaveSlot_ >= 0 &&
+        activeSaveSlot_ < kNumSaveSlots && activeSaveSlot_ != slot) {
+        SaveWorld(activeSaveSlot_);
+    }
     // Flush previous world's thumbnail to disk before switching slots.
     // MUST clear the RAM buffer afterward — otherwise UpdateGameListUI falls
     // back to the previous world's pixels under the NEW slot (screenshotSlot_
@@ -1453,9 +1461,11 @@ void Game::EnterGameList() {
     // Persist any completed capture (kiloblocks Stop → SaveScreenshot)
     if (screenshotValid_)
         SaveScreenshot();
-    // Save pose when leaving play for the list
-    if (state_ == GameState::Playing)
-        UpdateAndSaveGameHeader();
+    // Full column + header flush (same as OpenMenu / Stop)
+    if (state_ == GameState::Playing && activeSaveSlot_ >= 0 &&
+        activeSaveSlot_ < kNumSaveSlots) {
+        SaveWorld(activeSaveSlot_);
+    }
     // And request a fresh one if still Playing (async → next Frame)
     RequestScreenshotCapture();
 
