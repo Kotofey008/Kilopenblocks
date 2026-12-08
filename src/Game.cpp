@@ -1887,67 +1887,58 @@ void Game::ApplyGraphicsSettings() {
     bool dirty = false;
 
     // --- Draw distance change: pending +0xd30 vs applied +0x84 ---
+    // Compare against RESIDENT window (sizeX/Z), not logical worldMin/Max.
+    // Old path called Resize(±table) which overwrote logical bounds with the
+    // draw-distance box, zeroed columns outside the RAM snapshot, and left
+    // permanent holes (chunks that never load/generate again).
     if (drawDistancePending_ != drawDistance_) {
         int level = (int)drawDistancePending_;
         if (level < 0) level = 0;
         if (level > 3) level = 3;
-        const int hx = s_DrawDistanceSize[level][0];
-        const int hy = s_DrawDistanceSize[level][1];
-        const int hz = s_DrawDistanceSize[level][2];
-        // Current world half-extents from bounds
-        int curHx = (int)((grid_.worldMax.x - grid_.worldMin.x) * 0.5f);
-        int curHz = (int)((grid_.worldMax.z - grid_.worldMin.z) * 0.5f);
-        // Binary compares table x/z with stored size fields; if mismatch → Store + Resize
-        if (hx != curHx || hz != curHz) {
-            grid_.Store();
-            // Resize args recovered from stack setup around 0x64288:
-            // min/max derived from ± table extents (y uses table y / world y)
-            int minX = -hx, maxX = hx;
-            int minZ = -hz, maxZ = hz;
-            int minY = (int)grid_.worldMin.y;
-            int maxY = (int)grid_.worldMax.y;
-            // Prefer table y if it defines full height band
-            if (hy > 0) {
-                minY = -hy / 2;
-                maxY = hy / 2;
-            }
-            bool ok = grid_.Resize(minX, minY, minZ, maxX, maxY, maxZ, 0);
-            if (ok) {
-                drawDistance_ = drawDistancePending_; // +0x84 = +0xd30
-                // view distance cells: (table.x - 0x20) / 2  @ grid+0x22c
-                int vd = (hx - 0x20) / 2;
-                if (vd < 1) vd = 1;
-                grid_.SetViewDistanceCells(vd);
-                // Restore near local player
-                if (EntityPlayer* pl = playerSet_.GetLocalPlayer())
-                    grid_.Restore(pl->GetPosition());
-                grid_.InvalidateLighting();
-            } else {
-                // Binary retries with lower pending levels (decrement +0xd30) — 0x642cc
-                while (level > 0) {
-                    --level;
-                    drawDistancePending_ = (DrawDistance)level;
-                    const int hx2 = s_DrawDistanceSize[level][0];
-                    const int hz2 = s_DrawDistanceSize[level][2];
-                    if (grid_.Resize(-hx2, minY, -hz2, hx2, maxY, hz2, 0)) {
-                        drawDistance_ = drawDistancePending_;
-                        grid_.SetViewDistanceCells((hx2 - 0x20) / 2);
-                        if (EntityPlayer* pl = playerSet_.GetLocalPlayer())
-                            grid_.Restore(pl->GetPosition());
-                        grid_.InvalidateLighting();
-                        break;
-                    }
+        const int nx = s_DrawDistanceSize[level][0];
+        const int ny = s_DrawDistanceSize[level][1];
+        const int nz = s_DrawDistanceSize[level][2];
+        float fx = 0.f, fz = 0.f;
+        if (EntityPlayer* pl = playerSet_.GetLocalPlayer()) {
+            Vector pp = pl->GetPosition();
+            fx = pp.x;
+            fz = pp.z;
+        } else {
+            fx = (float)(grid_.originX + grid_.sizeX / 2);
+            fz = (float)(grid_.originZ + grid_.sizeZ / 2);
+        }
+        bool ok = true;
+        if (nx != grid_.sizeX || nz != grid_.sizeZ ||
+            (ny > 0 && ny != grid_.sizeY && !grid_.IsStreamingWorld())) {
+            ok = grid_.ResizeResidentWindow(nx, ny > 0 ? ny : grid_.sizeY, nz, fx, fz);
+        }
+        if (ok) {
+            drawDistance_ = drawDistancePending_;
+            int vd = (nx - 0x20) / 2;
+            if (vd < 1) vd = 1;
+            grid_.SetViewDistanceCells(vd);
+            grid_.InvalidateLighting();
+            // Force mesh/light rebuild for the new window
+            ++worldEpoch_;
+        } else {
+            // Step down pending levels until resize succeeds
+            while (level > 0) {
+                --level;
+                drawDistancePending_ = (DrawDistance)level;
+                const int nx2 = s_DrawDistanceSize[level][0];
+                const int ny2 = s_DrawDistanceSize[level][1];
+                const int nz2 = s_DrawDistanceSize[level][2];
+                if (grid_.ResizeResidentWindow(nx2, ny2 > 0 ? ny2 : grid_.sizeY, nz2, fx, fz)) {
+                    drawDistance_ = drawDistancePending_;
+                    grid_.SetViewDistanceCells((nx2 - 0x20) / 2);
+                    grid_.InvalidateLighting();
+                    ++worldEpoch_;
+                    ok = true;
+                    break;
                 }
             }
-        } else {
-            drawDistance_ = drawDistancePending_;
-            // Still refresh +0x22c when extents already match table size
-            int vd = (hx - 0x20) / 2;
-            if (vd < 16) vd = 16;
-            grid_.SetViewDistanceCells(vd);
         }
         dirty = true;
-        // ShowMessage with localized draw-distance name (0x64340 path) — optional
         UpdateSkyBox();
     }
 

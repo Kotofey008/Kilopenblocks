@@ -489,6 +489,11 @@ public:
     // Allocate only a resident window (draw-distance size)
     void AllocateResident(int sx, int sy, int sz, int ox, int oy, int oz);
 
+    // Draw-distance change: reallocate resident window around focus; keep logical
+    // bounds + column storage. Saves old columns, loads/generates the new footprint.
+    // Do NOT use Resize(±table) for this — that overwrites logical worldMin/Max.
+    bool ResizeResidentWindow(int newSX, int newSY, int newSZ, float focusX, float focusZ);
+
     // Re-center window on world XZ; flush outgoing columns, queue incoming loads.
     // Binary/kiloblocks: SetView only queues; ProcessChunk drains 1 column/frame.
     bool SetView(float worldX, float worldZ);

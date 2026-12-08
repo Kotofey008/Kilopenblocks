@@ -3582,6 +3582,91 @@ void GridData::AllocateResident(int sx, int sy, int sz, int ox, int oy, int oz) 
     meshesDirty_ = true;
 }
 
+bool GridData::ResizeResidentWindow(int newSX, int newSY, int newSZ,
+                                    float focusX, float focusZ) {
+    // Change only the in-RAM window. Logical world + column storage stay intact.
+    if (newSX < 16) newSX = 16;
+    if (newSY < 16) newSY = 16;
+    if (newSZ < 16) newSZ = 16;
+    newSX = (newSX + 15) & ~15;
+    newSZ = (newSZ + 15) & ~15;
+    if (newSY > 256) newSY = 256;
+
+    // 1) Persist every column still in the current window (edits must not vanish)
+    if (storage_ && sizeX >= 16 && sizeZ >= 16) {
+        const int rxCount = sizeX / 16;
+        const int rzCount = sizeZ / 16;
+        for (int rz = 0; rz < rzCount; ++rz)
+            for (int rx = 0; rx < rxCount; ++rx)
+                SaveColumn(rx, rz);
+    }
+    pendingLoads_.clear();
+    pendingSaves_.clear();
+    storeTypes_.clear();
+    storeStates_.clear();
+
+    // 2) New origin centred on focus, clamped to logical bounds when streaming
+    const int oy = originY; // keep vertical origin (terrain height band)
+    int sy = newSY;
+    // Prefer existing height band when it already matches the world
+    if (sizeY > 0 && (logicalMaxY_ - logicalMinY_) == sizeY)
+        sy = sizeY;
+    else if (logicalMaxY_ > logicalMinY_)
+        sy = logicalMaxY_ - logicalMinY_;
+    if (sy < 16) sy = newSY;
+
+    int newOx = ((int)focusX - newSX / 2) & ~15;
+    int newOz = ((int)focusZ - newSZ / 2) & ~15;
+    if (logicalMaxX_ > logicalMinX_ + newSX) {
+        if (newOx < logicalMinX_) newOx = logicalMinX_ & ~15;
+        if (newOx + newSX > logicalMaxX_) newOx = (logicalMaxX_ - newSX) & ~15;
+    }
+    if (logicalMaxZ_ > logicalMinZ_ + newSZ) {
+        if (newOz < logicalMinZ_) newOz = logicalMinZ_ & ~15;
+        if (newOz + newSZ > logicalMaxZ_) newOz = (logicalMaxZ_ - newSZ) & ~15;
+    }
+    const int newOy = (logicalMaxY_ > logicalMinY_) ? logicalMinY_ : oy;
+
+    AllocateResident(newSX, sy, newSZ, newOx, newOy, newOz);
+
+    // 3) Restore logical world AABB (AllocateResident does not touch these)
+    if (logicalMaxX_ > logicalMinX_) {
+        worldMin = Vector((float)logicalMinX_, (float)logicalMinY_, (float)logicalMinZ_);
+        worldMax = Vector((float)logicalMaxX_, (float)logicalMaxY_, (float)logicalMaxZ_);
+        streamingWorld_ = (logicalMaxX_ - logicalMinX_ > sizeX) ||
+                          (logicalMaxZ_ - logicalMinZ_ > sizeZ);
+    }
+
+    // 4) Fill window from storage / generator — never leave permanent air holes
+    const int rxCount = sizeX / 16;
+    const int rzCount = sizeZ / 16;
+    SetBatchFlag(1);
+    for (int rz = 0; rz < rzCount; ++rz) {
+        for (int rx = 0; rx < rxCount; ++rx) {
+            const int wx = originX + rx * 16;
+            const int wz = originZ + rz * 16;
+            if (logicalMaxX_ > logicalMinX_) {
+                if (wx < logicalMinX_ || wx >= logicalMaxX_ ||
+                    wz < logicalMinZ_ || wz >= logicalMaxZ_)
+                    continue;
+            }
+            if (!LoadColumn(rx, rz, wx, wz)) {
+                if (streamGenFn_) {
+                    streamGenFn_(streamGenUser_, *this, wx, wz, wx + 16, wz + 16);
+                    if (storage_)
+                        SaveColumn(rx, rz);
+                }
+            }
+            SyncHierarchyColumn(rx, rz);
+            MarkColumnAndNeighborsDirty(wx, wz);
+        }
+    }
+    SetBatchFlag(0);
+    SyncHierarchyFromStates();
+    meshesDirty_ = true;
+    return true;
+}
+
 void GridData::SyncHierarchyColumn(int rx, int rz) {
     const int wx0 = originX + rx * 16;
     const int wz0 = originZ + rz * 16;
