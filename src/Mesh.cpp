@@ -1194,13 +1194,21 @@ void RegionMesher::AddBlockFace(MeshBuffer& out, GridData& grid, int x, int y, i
     }
 
     // ---- BMT 8 lamp ----
+    // emitBox() only draws the caller's ourFace; AddMesh invokes this once with
+    // face 0, so only +X appeared. Emit the full attach box on all six sides.
     if (cls == 8) {
         int attach = st & 7;
         int w = (int)mat.sizeW();
         int h = (int)mat.sizeH();
         int b[6];
         LampBox128(b, attach, w, h);
-        emitBox(b);
+        for (int of = 0; of < 6; ++of) {
+            int bf = OurToBin(of);
+            float uv[8], u0, v0, u1, v1;
+            BoxCropUV(mat, bf, b, u0, v0, u1, v1, uv);
+            uint32_t c = FaceColor(lights, x, y, z, of);
+            EmitBoxOurFace(out, fx, fy, fz, b, of, uv, c);
+        }
         return;
     }
 
