@@ -312,6 +312,9 @@ private:
     float testFlyingBlocks_ = 0.5f;
     int terrainSizeIndex_ = 3; // binary +0x238 — index into world-size table
     int64_t worldSeed_ = 0;    // EXPS seed; drives on-demand column gen
+    // Live EXPS header (binary header_) — position/rotation written on pause/save
+    GameHeader header_;
+    bool headerLoaded_ = false; // true after Play loaded EXPS from save%02d.dat
     // Applied settings (binary +0x84 / +0x88 / +0x8c / +0x8d)
     DrawDistance drawDistance_ = DrawDistance::Normal;
     GridData::LeavesQuality leavesQualityApplied_ = GridData::LeavesQuality::Fancy;

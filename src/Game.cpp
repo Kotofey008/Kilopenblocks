@@ -499,6 +499,9 @@ Game::UIPanel* Game::FindVisiblePanelHit(float x, float y, UIElement** outHit) {
 
 void Game::OpenMenu() {
     RequestScreenshotCapture(); // capture 3D before UI covers it
+    // Persist pose before leaving 3D (blocks already flush via columns; header is separate)
+    if (state_ == GameState::Playing)
+        UpdateAndSaveGameHeader();
 
     // start.scene hud_menu message: hud_* SetVisible 0; menu_* SetVisible 1
     SetPanelVisiblePattern("hud_*", false);
@@ -854,17 +857,19 @@ void Game::Play(int slot) {
     FILE* probe = std::fopen(savePath, "rb");
     if (probe) {
         std::fclose(probe);
-        // Restore generator type from EXPS header before any UI refresh
+        // Restore EXPS header (pose, terrain, seed, time) before SpawnPlayer
+        header_ = GameHeader();
+        headerLoaded_ = false;
         {
-            GameHeader hdr;
             int fsz = 0;
-            if (LoadGameHeaderFromSaveFile(savePath, hdr, &fsz) &&
-                hdr.magic == GameHeader::kMagic) {
-                int tt = hdr.terrainType;
+            if (LoadGameHeaderFromSaveFile(savePath, header_, &fsz) &&
+                header_.magic == GameHeader::kMagic) {
+                headerLoaded_ = true;
+                int tt = header_.terrainType;
                 if (tt < 0 || tt >= (int)TerrainType::Count) tt = (int)TerrainType::Earth;
                 SelectTerrainType((TerrainType)tt);
-                if (hdr.timeOfDay > 0)
-                    worldTimeMs_ = hdr.timeOfDay;
+                if (header_.timeOfDay > 0)
+                    worldTimeMs_ = header_.timeOfDay;
             }
         }
         grid_.AllocateResident(resX, resY, resZ, 0, 0, 0);  // size hint before LoadWorld
@@ -873,16 +878,12 @@ void Game::Play(int slot) {
                 worldTimeMs_ = 8LL * 50304LL;
             timeOfDay_ = (float)worldTimeMs_ / 1209600.f;
             // Re-init generators for on-demand columns still missing from EXP1
-            // (worlds created before full-area gen, or large logical size).
             {
-                GameHeader hdr2;
-                int fsz2 = 0;
                 int64_t seed = 0;
                 int tidx = terrainSizeIndex_;
                 if (tidx < 0) tidx = 0;
-                if (LoadGameHeaderFromSaveFile(savePath, hdr2, &fsz2) &&
-                    hdr2.magic == GameHeader::kMagic && hdr2.seed != 0)
-                    seed = (int64_t)hdr2.seed;
+                if (headerLoaded_ && header_.seed != 0)
+                    seed = (int64_t)header_.seed;
                 else
                     seed = (int64_t)slot * 0x1234ABCDLL + (int64_t)tidx * 0x9E3779B1LL;
                 worldSeed_ = seed;
@@ -893,6 +894,15 @@ void Game::Play(int slot) {
                 grid_.SetStreamGenerator(&Game::StreamGenThunk, this);
             }
             SpawnPlayer();
+            if (headerLoaded_ && (header_.flags & 1))
+                SetFlying(true);
+            // Window may still be at (0,0) from AllocateResident — re-center on saved pose
+            if (player_ && grid_.IsStreamingWorld()) {
+                Vector pp = player_->GetPosition();
+                grid_.SetView(pp.x, pp.z);
+                while (grid_.HasPendingStreaming())
+                    grid_.ProcessStreaming(8);
+            }
             state_ = GameState::Playing;
             UpdateAndSaveGameSettings(GameState::Playing);
             menuOpen_ = false;
@@ -917,6 +927,8 @@ void Game::Play(int slot) {
     // never spawns in a void. Logical size comes from the terrain_size slider.
     // Columns outside the window are generated on demand when SetView streams
     // them in (kiloblocks FillRegions: LoadChunk miss → generator → SaveChunk).
+    header_ = GameHeader();
+    headerLoaded_ = false; // SpawnPlayer uses generator start, not a stale pose
     const int (*table)[3] = ActiveWorldSizeTable();
     int tidx = terrainSizeIndex_;
     if (tidx < 0) tidx = 0;
@@ -1072,47 +1084,72 @@ void Game::Update() {
 }
 
 void Game::SpawnPlayer() {
-    int x = 0, y = 64, z = 0;
-    bool got = false;
-    if (terrainType_ == TerrainType::Earth) got = genEarth_.GetStartPosition(x, y, z);
-    else if (terrainType_ == TerrainType::Shore) got = genShore_.GetStartPosition(x, y, z);
-    else if (terrainType_ == TerrainType::Test) got = genTest_.GetStartPosition(x, y, z);
-    else got = genFlat_.GetStartPosition(x, y, z);
-    if (!got) {
-        x = 0; z = 0;
-        y = grid_.originY + grid_.sizeY / 2;
-    }
-    // Local start Y is relative to region Y0; convert to world
-    if (y < grid_.originY || y >= grid_.originY + grid_.sizeY)
-        y = grid_.originY + y; // generators use 0..sizeY-1 local
+    // kiloblocks/binary: position + xRotation/yRotation come from EXPS header when
+    // loading a save. Only brand-new worlds use generator start + surface scan.
+    const bool fromHeader = headerLoaded_ && header_.magic == GameHeader::kMagic;
 
-    // Scan upward for feet in air above solid — never spawn inside terrain
-    auto isSolid = [&](int bx, int by, int bz) -> bool {
-        int idx = grid_.CoordToIndex(bx, by, bz);
-        if (idx < 0) return false;
-        unsigned char t = grid_.cellTypes[idx];
-        return t != 0 && t != 5 && t != 11 && t != 10 && t != 20
-            && t != 12 && t != 13 && t != 14 && t != 17 && t != 18;
-    };
-    int maxY = (int)grid_.worldMax.y - 2;
-    int minY = (int)grid_.worldMin.y + 1;
-    if (y < minY) y = minY;
-    // If feet solid, climb; then ensure head room
-    while (y < maxY && isSolid(x, y, z)) ++y;
-    while (y > minY && !isSolid(x, y - 1, z)) --y; // drop onto ground
-    if (isSolid(x, y, z)) ++y; // one more if still blocked
-    // Head clearance
-    while (y < maxY && (isSolid(x, y, z) || isSolid(x, y + 1, z))) ++y;
+    float px = 0.f, py = 64.f, pz = 0.f;
+    float yaw = 0.f, pitch = 0.f;
+
+    if (fromHeader) {
+        px = header_.position[0];
+        py = header_.position[1];
+        pz = header_.position[2];
+        // Binary: xRotation = pitch (look up/down), yRotation = yaw (turn)
+        pitch = header_.xRotation;
+        yaw = header_.yRotation;
+    } else {
+        int x = 0, y = 64, z = 0;
+        bool got = false;
+        if (terrainType_ == TerrainType::Earth) got = genEarth_.GetStartPosition(x, y, z);
+        else if (terrainType_ == TerrainType::Shore) got = genShore_.GetStartPosition(x, y, z);
+        else if (terrainType_ == TerrainType::Test) got = genTest_.GetStartPosition(x, y, z);
+        else got = genFlat_.GetStartPosition(x, y, z);
+        if (!got) {
+            x = 0; z = 0;
+            y = grid_.originY + grid_.sizeY / 2;
+        }
+        if (y < grid_.originY || y >= grid_.originY + grid_.sizeY)
+            y = grid_.originY + y;
+
+        auto isSolid = [&](int bx, int by, int bz) -> bool {
+            int idx = grid_.CoordToIndex(bx, by, bz);
+            if (idx < 0) return false;
+            unsigned char t = grid_.cellTypes[idx];
+            return t != 0 && t != 5 && t != 11 && t != 10 && t != 20
+                && t != 12 && t != 13 && t != 14 && t != 17 && t != 18;
+        };
+        int maxY = (int)grid_.worldMax.y - 2;
+        int minY = (int)grid_.worldMin.y + 1;
+        if (y < minY) y = minY;
+        while (y < maxY && isSolid(x, y, z)) ++y;
+        while (y > minY && !isSolid(x, y - 1, z)) --y;
+        if (isSolid(x, y, z)) ++y;
+        while (y < maxY && (isSolid(x, y, z) || isSolid(x, y + 1, z))) ++y;
+
+        px = (float)x + 0.5f;
+        py = (float)y;
+        pz = (float)z + 0.5f;
+        yaw = 0.f;
+        pitch = 0.f;
+    }
 
     if (!player_) {
         player_ = new EntityPlayer(&playerSet_);
         playerSet_.SetLocalPlayer(player_);
     }
     player_->SetGrid(&grid_);
-    // Push EntityPlayerSet config (ParamSets, BBox, reach, eye height) onto player
     playerSet_.ApplyToLocalPlayer();
-    player_->SetPosition(Vector((float)x + 0.5f, (float)y, (float)z + 0.5f));
+    player_->SetPosition(Vector(px, py, pz));
+    // Binary xRotation↔pitch, yRotation↔yaw
+    player_->SetYawPitch(yaw, pitch);
     player_->Init();
+    // Keep header_ in sync so first pause saves the spawn pose for new worlds
+    header_.position[0] = px;
+    header_.position[1] = py;
+    header_.position[2] = pz;
+    header_.xRotation = pitch;
+    header_.yRotation = yaw;
     // Camera projection from start.scene Camera section (not hard-coded 70/0.1/256)
     if (scene_.camera.present) {
         camera_.SetPerspective(scene_.camera.fieldOfView, 1.777f, scene_.camera.nearPlane);
@@ -1416,6 +1453,9 @@ void Game::EnterGameList() {
     // Persist any completed capture (kiloblocks Stop → SaveScreenshot)
     if (screenshotValid_)
         SaveScreenshot();
+    // Save pose when leaving play for the list
+    if (state_ == GameState::Playing)
+        UpdateAndSaveGameHeader();
     // And request a fresh one if still Playing (async → next Frame)
     RequestScreenshotCapture();
 
@@ -2949,11 +2989,12 @@ void Game::UpdateAndSaveGameHeader() {
     // EXPS only inside save%02d.dat StorageFile header object — never a separate file.
     StorageFile* st = grid_.GetStorage();
     if (!st || !st->IsOpen()) return;
-    GameHeader hdr;
+    GameHeader& hdr = header_;
     hdr.magic = GameHeader::kMagic;
     hdr.version = GameHeader::kVersion;
-    hdr.creationTime = (int)std::time(nullptr);
-    hdr.modificationTime = hdr.creationTime;
+    if (hdr.creationTime == 0)
+        hdr.creationTime = (int)std::time(nullptr);
+    hdr.modificationTime = (int)std::time(nullptr);
     hdr.sizeY = grid_.sizeY > 0 ? grid_.sizeY : 128;
     if (grid_.IsStreamingWorld()) {
         hdr.minX = grid_.LogicalMinX();
@@ -2977,6 +3018,13 @@ void Game::UpdateAndSaveGameHeader() {
         hdr.position[0] = sp.x;
         hdr.position[1] = sp.y;
         hdr.position[2] = sp.z;
+        // Binary: xRotation = pitch, yRotation = yaw
+        hdr.xRotation = player_->GetPitch();
+        hdr.yRotation = player_->GetYaw();
+        if (playerSet_.GetFlying())
+            hdr.flags |= 1;
+        else
+            hdr.flags &= ~1;
     }
     std::vector<uint8_t> blob;
     MemStream ms(blob, true);
@@ -2987,6 +3035,7 @@ void Game::UpdateAndSaveGameHeader() {
         return;
     }
     st->CommitTransaction();
+    headerLoaded_ = true;
 }
 
 void Game::UpdateAndSaveGameSettings(GameState st) {
