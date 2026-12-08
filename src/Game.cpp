@@ -807,7 +807,10 @@ void Game::InitSceneConnections() {
 
 void Game::Play(int slot) {
     // Original @ 0x6c720 — load/create world, spawn player
-    // Flush previous world's thumbnail to disk before switching slots
+    // Flush previous world's thumbnail to disk before switching slots.
+    // MUST clear the RAM buffer afterward — otherwise UpdateGameListUI falls
+    // back to the previous world's pixels under the NEW slot (screenshotSlot_
+    // was already reassigned) and shows a stolen preview for worlds with no DDS.
     if (screenshot_.width > 0 && !screenshot_.pixels.empty()) {
         int prev = screenshotSlot_;
         if (prev < 0 || prev > 9) prev = activeSaveSlot_;
@@ -815,7 +818,10 @@ void Game::Play(int slot) {
             screenshotSlot_ = prev;
             SaveScreenshot();
         }
+        screenshot_.Clear();
     }
+    screenshotPending_ = false;
+    screenshotValid_ = false;
     state_ = GameState::Loading;
     activeSaveSlot_ = slot;
     screenshotSlot_ = slot;
@@ -1540,35 +1546,39 @@ void Game::UpdateGameListUI() {
     if (frame) frame->text.clear(); // title empty when list non-empty (3rd-party)
     if (screenshot) {
         screenshot->visible = true;
-        // Texture lives on UIStyle (DrawImage uses st.texture), not UIElement
+        // Always drop bindings first so a missing DDS cannot keep the previous
+        // world's GPU texture on this element.
         screenshot->styleDefault.texture = nullptr;
         screenshot->stylePressed.texture = nullptr;
         screenshot->styleSelected.texture = nullptr;
         screenshot->styleSelectedPressed.texture = nullptr;
-        // Prefer live capture for the currently playing slot, else load save%02d.dds
         char ddsPath[512];
         GetSaveName(ddsPath, "save%02d.dds", item.slot);
         bool loaded = false;
-        // Prefer on-disk DDS so thumbs survive world switches
+        // Prefer on-disk DDS (authoritative per-slot thumb)
         {
             ScreenshotImage img;
             if (LoadDDS(ddsPath, img) && img.width > 0)
                 loaded = listThumbTex_.LoadFromARGB(img.width, img.height, img.pixels.data());
         }
-        // Fallback: live buffer only for the slot it was captured for
+        // RAM fallback ONLY when buffer was captured for THIS slot AND file missing
+        // (e.g. just captured this frame before SaveDDS landed). Never reuse a
+        // buffer whose screenshotSlot_ was merely reassigned on Play().
         if (!loaded && screenshot_.width > 0 && !screenshot_.pixels.empty()
-            && screenshotSlot_ == item.slot) {
+            && screenshotSlot_ == item.slot && screenshotValid_) {
             loaded = listThumbTex_.LoadFromARGB(screenshot_.width, screenshot_.height,
                                                 screenshot_.pixels.data());
         }
         if (loaded) {
             listThumbTex_.EnsureUploaded();
-            // TextureView stretches image to element rect (DrawImage path)
+            listThumbSlot_ = item.slot;
             screenshot->type = UIElement::Type::TextureView;
             screenshot->styleDefault.texture = &listThumbTex_;
             screenshot->stylePressed.texture = &listThumbTex_;
             screenshot->styleSelected.texture = &listThumbTex_;
             screenshot->styleSelectedPressed.texture = &listThumbTex_;
+        } else {
+            listThumbSlot_ = -1;
         }
     }
     if (file) {
@@ -2469,22 +2479,28 @@ void Game::RequestScreenshotCapture() {
 void Game::CaptureScreenshotIfPending(int screenW, int screenH) {
     // After RenderWorld, before HUD — glReadPixels + box-filter downscale → save%02d.dds
     if (!screenshotPending_) return;
-    screenshotPending_ = false;
     const int slot = (screenshotSlot_ >= 0 && screenshotSlot_ <= 9)
                          ? screenshotSlot_ : activeSaveSlot_;
 #if !defined(__ANDROID__) && !defined(ANDROID)
+    // Host builds have no real GL framebuffer — still clear pending so we don't spin.
     (void)screenW; (void)screenH; (void)slot;
+    screenshotPending_ = false;
     return;
 #else
+    // Keep pending until a successful capture so transient 0-size frames don't
+    // permanently lose the request (worlds without an existing DDS never got one).
     if (screenW <= 0 || screenH <= 0 || screenshotWidth_ <= 0 || screenshotHeight_ <= 0)
         return;
-    if (slot < 0 || slot > 9) return;
+    if (slot < 0 || slot > 9) {
+        screenshotPending_ = false;
+        return;
+    }
 
     std::vector<unsigned char> pixels((size_t)screenW * (size_t)screenH * 4);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(0, 0, screenW, screenH, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
 
-    // Sanity: reject fully black/empty buffers (context not ready)
+    // Sanity: reject fully black/empty buffers (context not ready / wrong FBO)
     unsigned long long sum = 0;
     const size_t sampleN = (size_t)screenW * (size_t)screenH;
     for (size_t i = 0; i < sampleN; i += 16) {
@@ -2492,13 +2508,21 @@ void Game::CaptureScreenshotIfPending(int screenW, int screenH) {
         sum += (unsigned)p[0] + p[1] + p[2];
     }
     static int s_blackRetries = 0;
-    if (sum == 0 && s_blackRetries < 3) {
-        ++s_blackRetries;
-        GAME_LOGE("Screenshot glReadPixels all-black retry=%d slot=%d", s_blackRetries, slot);
-        screenshotPending_ = true; // retry next frame
+    if (sum == 0) {
+        if (s_blackRetries < 8) {
+            ++s_blackRetries;
+            GAME_LOGE("Screenshot glReadPixels all-black retry=%d slot=%d", s_blackRetries, slot);
+            // leave screenshotPending_ true
+            return;
+        }
+        // Give up without writing a black DDS (would poison the slot forever)
+        s_blackRetries = 0;
+        screenshotPending_ = false;
+        GAME_LOGE("Screenshot aborted (black) slot=%d — DDS not written", slot);
         return;
     }
     s_blackRetries = 0;
+    screenshotPending_ = false;
 
     screenshot_.width = screenshotWidth_;
     screenshot_.height = screenshotHeight_;
@@ -2534,7 +2558,8 @@ void Game::CaptureScreenshotIfPending(int screenW, int screenH) {
         }
     }
     screenshotSlot_ = slot;
-    // Always write DDS for this slot (binary Stop + Pause path)
+    screenshotValid_ = true;
+    // Always create/overwrite save%02d.dds for this slot
     char path[512];
     GetSaveName(path, "save%02d.dds", slot);
     if (SaveDDS(path, screenshot_))
@@ -2973,6 +2998,7 @@ void Game::UpdateAndSaveGameSettings(GameState st) {
 
 void Game::SaveScreenshot() {
     // Binary Game::SaveScreenshot @ 0x7c4a0 — DDSFile::Save(save%02d.dds)
+    if (!screenshotValid_) return;
     if (screenshot_.width <= 0 || screenshot_.height <= 0 || screenshot_.pixels.empty())
         return;
     int slot = screenshotSlot_;

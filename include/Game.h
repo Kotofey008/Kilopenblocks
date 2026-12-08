@@ -296,7 +296,9 @@ private:
     GameState state_ = GameState::Menu;
     TerrainType terrainType_ = TerrainType::Earth;
     bool screenshotPending_ = false;
+    bool screenshotValid_ = false; // true only after a successful glReadPixels capture
     int screenshotSlot_ = -1; // slot the pending/last capture belongs to
+    int listThumbSlot_ = -1;  // which slot listThumbTex_ currently shows (-1 = none)
     int screenshotWidth_ = 330;
     int screenshotHeight_ = 198;
     ScreenshotImage screenshot_;
