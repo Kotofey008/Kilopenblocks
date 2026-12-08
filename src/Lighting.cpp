@@ -141,6 +141,81 @@ void LightMap::SetBlock(int wx, int wy, int wz, int block) {
     data_[(size_t)i] = LightPack::Make(sky, block);
 }
 
+bool LightMap::RebaseToGrid(GridData& grid, int oldOx, int oldOz) {
+    if (data_.empty()) return false;
+    if (sizeX_ != grid.sizeX || sizeY_ != grid.sizeY || sizeZ_ != grid.sizeZ)
+        return false;
+    if (oy_ != grid.originY) return false;
+
+    const int newOx = grid.originX;
+    const int newOz = grid.originZ;
+    if (newOx == oldOx && newOz == oldOz) {
+        ox_ = newOx;
+        oz_ = newOz;
+        return true;
+    }
+
+    const int rsx = sizeX_, rsy = sizeY_, rsz = sizeZ_;
+    const int oldMaxX = oldOx + rsx, oldMaxZ = oldOz + rsz;
+    const int newMaxX = newOx + rsx, newMaxZ = newOz + rsz;
+    const int ovMinX = (oldOx > newOx) ? oldOx : newOx;
+    const int ovMinZ = (oldOz > newOz) ? oldOz : newOz;
+    const int ovMaxX = (oldMaxX < newMaxX) ? oldMaxX : newMaxX;
+    const int ovMaxZ = (oldMaxZ < newMaxZ) ? oldMaxZ : newMaxZ;
+    if (ovMinX >= ovMaxX || ovMinZ >= ovMaxZ) {
+        // No overlap — caller should full Init
+        return false;
+    }
+
+    const int srcLx0 = ovMinX - oldOx;
+    const int srcLz0 = ovMinZ - oldOz;
+    const int dstLx0 = ovMinX - newOx;
+    const int dstLz0 = ovMinZ - newOz;
+    const int ovW = ovMaxX - ovMinX;
+    const int ovD = ovMaxZ - ovMinZ;
+
+    std::vector<uint16_t> tmp((size_t)ovW * (size_t)rsy * (size_t)ovD);
+    for (int lz = 0; lz < ovD; ++lz) {
+        for (int ly = 0; ly < rsy; ++ly) {
+            const size_t src = (size_t)srcLx0
+                + (size_t)rsx * ((size_t)ly + (size_t)rsy * (size_t)(srcLz0 + lz));
+            const size_t dst = (size_t)ovW * ((size_t)ly + (size_t)rsy * (size_t)lz);
+            std::memcpy(tmp.data() + dst, data_.data() + src, (size_t)ovW * sizeof(uint16_t));
+        }
+    }
+    std::fill(data_.begin(), data_.end(), 0);
+    for (int lz = 0; lz < ovD; ++lz) {
+        for (int ly = 0; ly < rsy; ++ly) {
+            const size_t src = (size_t)ovW * ((size_t)ly + (size_t)rsy * (size_t)lz);
+            const size_t dst = (size_t)dstLx0
+                + (size_t)rsx * ((size_t)ly + (size_t)rsy * (size_t)(dstLz0 + lz));
+            std::memcpy(data_.data() + dst, tmp.data() + src, (size_t)ovW * sizeof(uint16_t));
+        }
+    }
+
+    // skyHeight_ is XZ only
+    if (!skyHeight_.empty() && (int)skyHeight_.size() >= rsx * rsz) {
+        std::vector<uint16_t> tmpH((size_t)ovW * (size_t)ovD);
+        for (int lz = 0; lz < ovD; ++lz) {
+            std::memcpy(tmpH.data() + (size_t)lz * (size_t)ovW,
+                        skyHeight_.data() + (size_t)(srcLz0 + lz) * (size_t)rsx + (size_t)srcLx0,
+                        (size_t)ovW * sizeof(uint16_t));
+        }
+        std::fill(skyHeight_.begin(), skyHeight_.end(), 0);
+        for (int lz = 0; lz < ovD; ++lz) {
+            std::memcpy(skyHeight_.data() + (size_t)(dstLz0 + lz) * (size_t)rsx + (size_t)dstLx0,
+                        tmpH.data() + (size_t)lz * (size_t)ovW,
+                        (size_t)ovW * sizeof(uint16_t));
+        }
+    }
+
+    ox_ = newOx;
+    oz_ = newOz;
+    updates_.clear();
+    dirty_ = true;
+    return true;
+}
+
 void LightMap::Init(GridData& grid) {
     // Lightmap tracks the *resident window* only (same as GridData sizeX/Y/Z).
     // Never fall back to full logical world bounds — that OOMs on 512+ worlds

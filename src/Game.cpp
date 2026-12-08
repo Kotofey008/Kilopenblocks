@@ -997,6 +997,9 @@ void Game::Update() {
             if (grid_.IsStreamingWorld()) {
                 const Vector& pp = player_->GetPosition();
                 grid_.SetView(pp.x, pp.z);
+                // Drain 1–2 columns/frame (kiloblocks ProcessChunk) to avoid hitch
+                if (grid_.HasPendingStreaming())
+                    grid_.ProcessStreaming(2);
             }
             // DrawCursor uses this frame's hit only (cellIndex < 0 → no cursor)
             crosshairHit_ = player_->GetHitTrace();

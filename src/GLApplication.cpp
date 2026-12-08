@@ -202,14 +202,18 @@ void GLApplication::EnsureRegionMeshes() {
     // Host keeps 16³ mesh slabs in regionMeshes_; a dirty XZ column rebuilds
     // every existing Y-slab for that column (binary column spans full height).
 
-    // Re-Init when empty OR when the streaming window origin moved (SetView).
-    // Without this, light samples stay tied to the previous originX/Z and new
-    // columns get wrong sky/block light until a full restart.
-    if (lightMap_.Empty()
-        || lightMap_.OriginX() != grid.originX
-        || lightMap_.OriginY() != grid.originY
-        || lightMap_.OriginZ() != grid.originZ)
+    // When SetView moved the resident window: try a cheap light rebase (shift
+    // overlap samples) instead of full Init. Fall back to Init if size/empty.
+    if (lightMap_.Empty()) {
         lightMap_.Init(grid);
+    } else if (lightMap_.OriginX() != grid.originX
+            || lightMap_.OriginY() != grid.originY
+            || lightMap_.OriginZ() != grid.originZ) {
+        const int oldOx = lightMap_.OriginX();
+        const int oldOz = lightMap_.OriginZ();
+        if (!lightMap_.RebaseToGrid(grid, oldOx, oldOz))
+            lightMap_.Init(grid);
+    }
 
     struct Key { int ox, oy, oz; };
     struct KeyHash {
@@ -333,8 +337,9 @@ void GLApplication::EnsureRegionMeshes() {
         for (int i = 0; i < nRebuild; ++i) {
             const int ox = dirtyOx[i];
             const int oz = dirtyOz[i];
-            // Sky already updated in 2a (PropagateBlockLightsLocal) when lightDirty.
-            // Re-walking every column here doubled place cost for no gain.
+            // Sky for newly streamed columns (SetView rebase leaves new strips dark).
+            if (!lightMap_.Empty())
+                lightMap_.RefreshColumnSky(grid, ox, oz, 1, 1);
             // Rebuild every Y-slab already resident for this XZ column.
             for (size_t mi = 0; mi < regionMeshes_.size(); ++mi) {
                 if (regionMeshes_[mi].ox == ox && regionMeshes_[mi].oz == oz)

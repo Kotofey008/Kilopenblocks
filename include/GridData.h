@@ -488,8 +488,17 @@ public:
     // Allocate only a resident window (draw-distance size)
     void AllocateResident(int sx, int sy, int sz, int ox, int oy, int oz);
 
-    // Re-center window on world XZ; flush outgoing columns, load incoming from EXP1
+    // Re-center window on world XZ; flush outgoing columns, queue incoming loads.
+    // Binary/kiloblocks: SetView only queues; ProcessChunk drains 1 column/frame.
     bool SetView(float worldX, float worldZ);
+
+    // Drain pending save/load queue. budget = max columns processed this call.
+    // Returns number of columns processed. Call every frame while streaming.
+    int ProcessStreaming(int budget = 2);
+
+    bool HasPendingStreaming() const {
+        return !pendingLoads_.empty() || !pendingSaves_.empty();
+    }
 
     // Generate full logical world column-by-column into EXP1, then load window at center
     typedef void (*ColumnGenFn)(void* user, GridData& grid, int x0, int z0, int x1, int z1);
@@ -497,6 +506,14 @@ public:
                                   int residentSX, int residentSY, int residentSZ);
 
 private:
+    struct PendingColumn {
+        int rx = 0, rz = 0;
+        int worldX = 0, worldZ = 0;
+    };
+
+    void SyncHierarchyColumn(int rx, int rz);
+    void MarkColumnAndNeighborsDirty(int worldX, int worldZ);
+
     StorageFile* storage_ = nullptr;
     std::unique_ptr<StorageFile> ownedStorage_;
     std::vector<uint8_t> chunk_;
@@ -508,4 +525,8 @@ private:
     int logicalMinX_ = 0, logicalMinY_ = 0, logicalMinZ_ = 0;
     int logicalMaxX_ = 0, logicalMaxY_ = 0, logicalMaxZ_ = 0;
     bool streamingWorld_ = false;
+
+    // Deferred streaming (binary ProcessChunk / kiloblocks pendingChunks_)
+    std::vector<PendingColumn> pendingSaves_;
+    std::vector<PendingColumn> pendingLoads_;
 };

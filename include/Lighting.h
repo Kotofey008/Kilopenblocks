@@ -66,6 +66,11 @@ class LightMap {
 public:
     void Init(GridData& grid);
 
+    // After GridData::SetView shifted the resident window: update ox_/oz_ and
+    // slide light samples for the overlap so we avoid a full Init hitch.
+    // Returns false if size mismatch / empty → caller should Init instead.
+    bool RebaseToGrid(GridData& grid, int oldOx, int oldOz);
+
     // Full rebuild (world load). Also seeds queue cleared.
     void PropagateBlockLights(GridData& grid);
     // Legacy entry: enqueues sky+block for AABB (processed by ProcessLightQueue).
