@@ -882,6 +882,9 @@ bool GridData::ActivateCell(int cellIndex, const Vector* viewDir) {
         case 40: return swapType(39);
         case 44: return swapType(45);
         case 45: return swapType(44);
+        // BMT=8 Small Lamp ↔ Active Small Lamp (blocks.txt 68 / 69)
+        case 68: return swapType(69);
+        case 69: return swapType(68);
         // Binary/kiloblocks ActivateCell: sponge-like liquid sources
         // type 70 → water source (state 0xE000), type 81 → lava source (0xC3C0).
         // If flow can leave downward → pure source; else air then flowing + FindFlow.
@@ -999,6 +1002,12 @@ bool GridData::IsActiveCellType(unsigned char blockType) const {
     };
     for (unsigned char t : kActive)
         if (t == blockType) return true;
+    // BMT 7/8/9/10 also activate via material class (doors / small lamps / gates)
+    const Material* m = GetMaterial((int)blockType);
+    if (m) {
+        uint8_t bmt = m->prop01();
+        if (bmt == 7 || bmt == 8 || bmt == 9 || bmt == 10) return true;
+    }
     return false;
 }
 

@@ -211,18 +211,39 @@ int RegionMesher::NeedFace(GridData& grid, int x, int y, int z, int face) {
     if (selfBmt != 0)
         return 1; // safety for any stray class
 
+    const int leavesQ = (int)grid.GetLeavesQuality();
+    // kiloblocks SameTypeBack / Hidden: All=1 non-leaf always keeps faces;
+    // leaf types (10/20/85) only keep same-type faces on Fancy (2).
+    // Fast (1) treats leaf All=1 like ordinary MBI=1 (cull same-type / EqualGroup).
+    auto isLeafType = [](unsigned char t) {
+        return t == 10 || t == 20 || t == 0x14 || t == 0x55 || t == 85 ||
+               t == 119 || t == 120 || t == 121;
+    };
+    // Hidden(g, type, ntype, n): opaque (pass/MBI==0) occludes; transparent only
+    // occludes if EqualGroup (Off leaves among leaf types). Same type → occlude
+    // unless SameTypeBack already forced a visible result.
+    auto neighbourOccludes = [&](unsigned char nType, const Material* nMat) -> bool {
+        if (nType == 0 || !nMat) return false;
+        if (nType == selfType) return true;
+        // pass == MBI (prop02): 0 = opaque solid
+        if (nMat->prop02() == 0) return true;
+        // EqualGroup only when LeavesQuality==Off
+        if (leavesQ == (int)GridData::LeavesQuality::Off &&
+            isLeafType(selfType) && isLeafType(nType))
+            return true;
+        return false; // MBI1/2 glass etc. do not hide adjacent solid faces
+    };
+
     if (nIdx < 0) {
-        // World edge
-        if (face == 2) { // +Y
-            if (selfHt > 0x0f) return selfAll ? 2 : 2;
+        if (face == 2) {
+            if (selfHt > 0x0f) return 2;
             return selfUpside ? 2 : 1;
         }
-        if (face == 3) { // -Y
+        if (face == 3) {
             if (selfHt > 0x0f) return 2;
             return selfUpside ? 1 : 2;
         }
-        // Horizontal edge: partial if slab else full
-        return (selfHt < 0x10) ? 2 : (selfAll ? 2 : 1);
+        return (selfHt < 0x10) ? 2 : 1;
     }
 
     unsigned char nType = grid.cellTypes[nIdx];
@@ -230,57 +251,53 @@ int RegionMesher::NeedFace(GridData& grid, int x, int y, int z, int face) {
     unsigned short nSt = (nIdx < (int)grid.cellStates.size()) ? grid.cellStates[nIdx] : 0;
     uint8_t nBmt = nMat ? nMat->prop01() : 0;
     uint8_t nHt = nMat ? nMat->height() : 0x10;
-    bool nUpside = (nSt & 4) != 0;
 
-    // Same type leaves-style inner cull when LeavesQuality==Off and All faces
-    if (nType == selfType && selfType != 0) {
-        if (grid.GetLeavesQuality() == GridData::LeavesQuality::Off &&
-            (selfType == 10 || selfType == 0x14 || selfType == 0x55)) {
-            // Fast leaves: cull internal faces
-            if (!selfAll) return 0;
-        }
+    // Same-type All faces (kiloblocks SameTypeBack)
+    if (nType == selfType && selfType != 0 && selfAll) {
+        if (!isLeafType(selfType))
+            return 2; // glass etc. — always keep faces
+        // Leaves: Fancy → keep; Fast/Off → fall through to Hidden (cull)
+        if (leavesQ == (int)GridData::LeavesQuality::Fancy)
+            return 2;
+        return 0;
     }
 
     if (nType == 0)
-        return (selfHt < 0x10) ? 2 : (selfAll ? 2 : 1);
+        return (selfHt < 0x10) ? 2 : 1;
 
-    // Neighbour non-solid mesh class → always show (with partial flag)
+    // Neighbour non-solid mesh class → always show
     if (nBmt != 0) {
         if (nBmt == 6) {
-            // Against stairs: if stair faces away and covers full height mid
             int nDir = nSt & 3;
             static const int kHighFace[4] = { 4, 5, 0, 1 };
             int nHigh = kHighFace[nDir];
-            // If looking into the solid back of the stair and heights cover → cull
             if (face != nHigh && nHt > 8 && selfHt <= 8)
-                return 0;
+                return neighbourOccludes(nType, nMat) ? 0 : 2;
             return 2;
         }
-        if (nBmt == 7) return 2;
         return 2;
     }
 
-    // Both BMT 0 — height + upside comparison (binary 0x835eb..)
+    // Both BMT 0 — height + upside (binary 0x835eb) with MBI-aware Hidden
     if (nHt > 0x0f) {
-        // Full neighbour covers this face for equal/full self
-        if (selfHt > 0x0f) return selfAll ? 2 : 0;
-        // Self slab against full block
-        if (face == 2) return selfUpside ? 2 : 0; // top of bottom-slab covered
-        if (face == 3) return selfUpside ? 0 : 2;
-        // Side: show if slab thinner or opposite upside
+        if (selfHt > 0x0f)
+            return neighbourOccludes(nType, nMat) ? 0 : 2;
+        if (face == 2) return selfUpside ? 2 : (neighbourOccludes(nType, nMat) ? 0 : 2);
+        if (face == 3) return selfUpside ? (neighbourOccludes(nType, nMat) ? 0 : 2) : 2;
         if (selfHt < 0x10) {
-            if (((selfSt ^ nSt) & 4) == 0) return 0;
+            if (((selfSt ^ nSt) & 4) == 0)
+                return neighbourOccludes(nType, nMat) ? 0 : 2;
             return 2;
         }
-        return 0;
+        return neighbourOccludes(nType, nMat) ? 0 : 2;
     }
     if (nHt < selfHt)
         return 2;
     if (nHt == selfHt) {
-        if (((selfSt ^ nSt) & 4) == 0) return selfAll ? 2 : 0;
+        if (((selfSt ^ nSt) & 4) == 0)
+            return neighbourOccludes(nType, nMat) ? 0 : 2;
         return 2;
     }
-    // Neighbour shorter
     return 2;
 }
 
@@ -1541,11 +1558,11 @@ void RegionMesher::Build(GridData& grid, int ox, int oy, int oz,
         int mbi = (int)mat->prop02();
         if (mbi < 0) mbi = 0;
         if (mbi > 6) mbi = 6;
-        // Binary AddBlockFace: when LeavesQuality(+0xec)==0 (Off), force layer 0
-        // for leaf types 10 / 0x14 / 0x55 (All=1 MBI=1 in stock blocks.txt).
+        // LeavesQuality Off: force opaque pass for stock leaf types (kiloblocks)
         if (leavesQ == (int)GridData::LeavesQuality::Off &&
-            (t == 10 || t == 0x14 || t == 0x55))
+            (t == 10 || t == 0x14 || t == 0x55 || t == 20 || t == 85))
             mbi = 0;
+        // Fast: keep MBI=1 layer (cutout) — occlusion already matches MBI=1 in NeedFace
 
         MeshBuffer& dst = layers[mbi];
         // MBI 3–6: still solid block geometry (AddBlockFace / models). No liquid
@@ -1559,8 +1576,12 @@ void RegionMesher::Build(GridData& grid, int ox, int oy, int oz,
             AddTorch(dst, grid, wx, wy, wz, *mat, lights);
         } else if (cls == 3) {
             AddLadder(dst, grid, wx, wy, wz, *mat, lights);
-        } else if (cls == 0 || cls == 5 || cls == 6 || cls == 7 ||
-                   cls == 8 || cls == 9 || cls == 10) {
+        } else if (cls == 5 || cls == 7 || cls == 8 || cls == 9 || cls == 10) {
+            // Multi-box models: emit once. Per-face NeedFace can be 0 on face0
+            // (door against solid) while other faces are visible — old path only
+            // drew when ourFace==0, so BMT7 never got texture/geometry.
+            AddBlockFace(dst, grid, wx, wy, wz, *mat, /*ourFace=*/0, /*nf=*/1, lights);
+        } else if (cls == 0 || cls == 6) {
             for (int face = 0; face < 6; ++face) {
                 int nf = NeedFace(grid, wx, wy, wz, face);
                 if (nf == 0) continue;
