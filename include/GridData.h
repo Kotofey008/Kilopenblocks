@@ -484,6 +484,7 @@ public:
     int LogicalMinZ() const { return logicalMinZ_; }
     int LogicalMaxZ() const { return logicalMaxZ_; }
     bool IsStreamingWorld() const { return streamingWorld_; }
+    void SetStreamingWorld(bool v) { streamingWorld_ = v; }
 
     // Allocate only a resident window (draw-distance size)
     void AllocateResident(int sx, int sy, int sz, int ox, int oy, int oz);
@@ -500,8 +501,16 @@ public:
         return !pendingLoads_.empty() || !pendingSaves_.empty();
     }
 
-    // Generate full logical world column-by-column into EXP1, then load window at center
+    // On-demand terrain for columns missing from EXP1 (kiloblocks FillRegions).
+    // When LoadColumn fails, ProcessStreaming calls this for the 16×16 strip.
     typedef void (*ColumnGenFn)(void* user, GridData& grid, int x0, int z0, int x1, int z1);
+    void SetStreamGenerator(ColumnGenFn fn, void* user) {
+        streamGenFn_ = fn;
+        streamGenUser_ = user;
+    }
+    void ClearStreamGenerator() { streamGenFn_ = nullptr; streamGenUser_ = nullptr; }
+
+    // Pre-generate full logical world column-by-column into EXP1, then load window
     bool GenerateWorldStreamingFn(ColumnGenFn fn, void* user, int centerX, int centerZ,
                                   int residentSX, int residentSY, int residentSZ);
 
@@ -529,4 +538,7 @@ private:
     // Deferred streaming (binary ProcessChunk / kiloblocks pendingChunks_)
     std::vector<PendingColumn> pendingSaves_;
     std::vector<PendingColumn> pendingLoads_;
+
+    ColumnGenFn streamGenFn_ = nullptr;
+    void* streamGenUser_ = nullptr;
 };

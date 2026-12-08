@@ -10,6 +10,7 @@
 #include "GameUIMetrics.h"
 #include "Font.h"
 #include "Stream.h"
+#include <cstdint>
 #include <string>
 #include <vector>
 #include <functional>
@@ -207,6 +208,8 @@ public:
     void LoadGameSettingsFile();  // game.dat
     // Used by streaming world gen (one column range)
     void GenerateColumnRange(GridData& g, int x0, int z0, int x1, int z1, int slot);
+    // GridData stream callback (C linkage shape)
+    static void StreamGenThunk(void* user, GridData& grid, int x0, int z0, int x1, int z1);
     void SaveScreenshot();
     // After RenderWorld, before HUD: glReadPixels + downsample if pending
     void CaptureScreenshotIfPending(int screenW, int screenH);
@@ -303,6 +306,7 @@ private:
     float testGroundLevel_ = 0.5f;
     float testFlyingBlocks_ = 0.5f;
     int terrainSizeIndex_ = 3; // binary +0x238 — index into world-size table
+    int64_t worldSeed_ = 0;    // EXPS seed; drives on-demand column gen
     // Applied settings (binary +0x84 / +0x88 / +0x8c / +0x8d)
     DrawDistance drawDistance_ = DrawDistance::Normal;
     GridData::LeavesQuality leavesQualityApplied_ = GridData::LeavesQuality::Fancy;

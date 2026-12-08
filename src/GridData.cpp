@@ -3642,8 +3642,21 @@ int GridData::ProcessStreaming(int budget) {
             ++done;
             continue;
         }
+        // Outside logical world → leave air
+        if (pc.worldX < logicalMinX_ || pc.worldX >= logicalMaxX_ ||
+            pc.worldZ < logicalMinZ_ || pc.worldZ >= logicalMaxZ_) {
+            ++done;
+            continue;
+        }
         if (!LoadColumn(rx, rz, pc.worldX, pc.worldZ)) {
-            // Missing chunk → air (already zeroed at shift)
+            // kiloblocks FillRegions: missing object → generator, then persist
+            if (streamGenFn_) {
+                SetBatchFlag(1);
+                streamGenFn_(streamGenUser_, *this, pc.worldX, pc.worldZ,
+                             pc.worldX + 16, pc.worldZ + 16);
+                SetBatchFlag(0);
+                SaveColumn(rx, rz);
+            }
         }
         SyncHierarchyColumn(rx, rz);
         MarkColumnAndNeighborsDirty(pc.worldX, pc.worldZ);

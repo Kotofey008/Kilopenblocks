@@ -858,6 +858,26 @@ void Game::Play(int slot) {
             if (worldTimeMs_ <= 0)
                 worldTimeMs_ = 8LL * 50304LL;
             timeOfDay_ = (float)worldTimeMs_ / 1209600.f;
+            // Re-init generators for on-demand columns still missing from EXP1
+            // (worlds created before full-area gen, or large logical size).
+            {
+                GameHeader hdr2;
+                int fsz2 = 0;
+                int64_t seed = 0;
+                int tidx = terrainSizeIndex_;
+                if (tidx < 0) tidx = 0;
+                if (LoadGameHeaderFromSaveFile(savePath, hdr2, &fsz2) &&
+                    hdr2.magic == GameHeader::kMagic && hdr2.seed != 0)
+                    seed = (int64_t)hdr2.seed;
+                else
+                    seed = (int64_t)slot * 0x1234ABCDLL + (int64_t)tidx * 0x9E3779B1LL;
+                worldSeed_ = seed;
+                genTest_.Init(grid_, seed, testGroundLevel_, testFlyingBlocks_);
+                genFlat_.Init(grid_, seed, flatGroundLevel_);
+                genEarth_.Init(grid_, seed);
+                genShore_.Init(grid_, seed);
+                grid_.SetStreamGenerator(&Game::StreamGenThunk, this);
+            }
             SpawnPlayer();
             state_ = GameState::Playing;
             UpdateAndSaveGameSettings(GameState::Playing);
@@ -878,8 +898,10 @@ void Game::Play(int slot) {
     }
 
     // —— New world ——
-    // Always generate the *resident window* first so the player never spawns in a void.
-    // Logical size (slider) is stored in EXPS header; columns beyond the window stream later.
+    // Resident window (draw-distance) is generated immediately so the player
+    // never spawns in a void. Logical size comes from the terrain_size slider.
+    // Columns outside the window are generated on demand when SetView streams
+    // them in (kiloblocks FillRegions: LoadChunk miss → generator → SaveChunk).
     const int (*table)[3] = ActiveWorldSizeTable();
     int tidx = terrainSizeIndex_;
     if (tidx < 0) tidx = 0;
@@ -898,15 +920,23 @@ void Game::Play(int slot) {
     // Keep worldMin/Max as logical for terrain height sampling
     grid_.worldMin = Vector((float)(-half), (float)ymin, (float)(-half));
     grid_.worldMax = Vector((float)half, (float)ymax, (float)half);
+    // CRITICAL: without this SetView never runs and the world stays at
+    // draw-distance size even when the slider asked for 512/1024/…
+    if (worldXZ > resX || worldXZ > resZ)
+        grid_.SetStreamingWorld(true);
 
-    GAME_LOGI("Play NEW slot=%d logicalXZ=%d Y=%d window=%dx%dx%d@(%d,%d) path=%s",
-              slot, worldXZ, worldY, resX, worldY, resZ, ox, oz, savePath);
+    GAME_LOGI("Play NEW slot=%d logicalXZ=%d Y=%d window=%dx%dx%d@(%d,%d) stream=%d path=%s",
+              slot, worldXZ, worldY, resX, worldY, resZ, ox, oz,
+              grid_.IsStreamingWorld() ? 1 : 0, savePath);
 
     int64_t seed = (int64_t)slot * 0x1234ABCDLL + (int64_t)tidx * 0x9E3779B1LL;
+    worldSeed_ = seed;
     genTest_.Init(grid_, seed, testGroundLevel_, testFlyingBlocks_);
     genFlat_.Init(grid_, seed, flatGroundLevel_);
     genEarth_.Init(grid_, seed);
     genShore_.Init(grid_, seed);
+    // On-demand columns for the rest of the logical world
+    grid_.SetStreamGenerator(&Game::StreamGenThunk, this);
     grid_.SetBatchFlag(1);
     if (terrainType_ == TerrainType::Flat) {
         genFlat_.Generate(grid_, ox, oz, ox + resX, oz + resZ);
@@ -2899,6 +2929,7 @@ void Game::UpdateAndSaveGameHeader() {
         hdr.maxZ = grid_.originZ + grid_.sizeZ;
     }
     hdr.terrainType = (int)terrainType_;
+    hdr.seed = (uint64_t)worldSeed_;
     hdr.timeOfDay = worldTimeMs_;
     hdr.timeShift = worldTimeMs_;
     if (player_) {
@@ -3001,6 +3032,12 @@ void Game::GenerateColumnRange(GridData& g, int x0, int z0, int x1, int z1, int 
         genTest_.Generate(g, x0, z0, x1, z1);
     else if (terrainType_ == TerrainType::Shore)
         genShore_.Generate(g, x0, z0, x1, z1);
+}
+
+void Game::StreamGenThunk(void* user, GridData& grid, int x0, int z0, int x1, int z1) {
+    if (!user) return;
+    Game* self = static_cast<Game*>(user);
+    self->GenerateColumnRange(grid, x0, z0, x1, z1, self->activeSaveSlot_);
 }
 
 void Game::LoadGameSettingsFile() {
