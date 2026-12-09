@@ -1530,20 +1530,46 @@ void RegionMesher::Build(GridData& grid, int ox, int oy, int oz,
         unsigned char t = grid.cellTypes[cidx];
         unsigned short st = (cidx < (int)grid.cellStates.size()) ? grid.cellStates[cidx] : 0;
         const int liquidType = CellLiquidType(grid, wx, wy, wz);
+        // Pure air with no fluid → skip. Waterlogged solids (t≠0 + fluid) still mesh.
         if (t == 0 && liquidType < 0) continue;
 
-        // World liquids → layers 3/4 (water still/flow) or 5/6 (lava still/flow).
-        // Binary: still when GetWaterFlowDirection < 0 (or source level 0 with no slope).
+        // 1) Solid / model geometry (including waterlogged hosts).
+        // Old path: liquidType>=0 → water faces only + continue → host invisible.
+        if (t != 0) {
+            const Material* mat = grid.GetMaterial((int)t);
+            if (mat) {
+                int mbi = (int)mat->prop02();
+                if (mbi < 0) mbi = 0;
+                if (mbi > 6) mbi = 6;
+                if (leavesQ == (int)GridData::LeavesQuality::Off &&
+                    (t == 10 || t == 0x14 || t == 0x55 || t == 20 || t == 85))
+                    mbi = 0;
+                MeshBuffer& dst = layers[mbi];
+                uint8_t cls = mat->prop01();
+                if (cls == 1 || cls == 4) {
+                    AddCross(dst, wx, wy, wz, *mat, lights);
+                } else if (cls == 2) {
+                    AddTorch(dst, grid, wx, wy, wz, *mat, lights);
+                } else if (cls == 3) {
+                    AddLadder(dst, grid, wx, wy, wz, *mat, lights);
+                } else if (cls == 5 || cls == 7 || cls == 8 || cls == 9 || cls == 10) {
+                    AddBlockFace(dst, grid, wx, wy, wz, *mat, /*ourFace=*/0, /*nf=*/1, lights);
+                } else {
+                    for (int face = 0; face < 6; ++face) {
+                        int nf = NeedFace(grid, wx, wy, wz, face);
+                        if (nf == 0) continue;
+                        AddBlockFace(dst, grid, wx, wy, wz, *mat, face, nf, lights);
+                    }
+                }
+            }
+        }
+
+        // 2) Liquid surface (pure fluid cell OR waterlogged host).
         if (liquidType >= 0) {
             int flowDir = grid.GetWaterFlowDirection(wx, wy, wz);
-            int level = (int)((st & 0x1c00) >> 10);
-            bool still = (flowDir < 0) || (level == 0 && flowDir < 0);
-            // Prefer flowDir: -1 → still layer; else flowing layer
-            still = (flowDir < 0);
-            int layer = (liquidType == 0)
-                ? (still ? 3 : 4)
-                : (still ? 5 : 6);
-            MeshBuffer& dst = layers[layer];
+            bool still = (flowDir < 0);
+            int layer = (liquidType == 0) ? (still ? 3 : 4) : (still ? 5 : 6);
+            MeshBuffer& wdst = layers[layer];
             float h = WaterHeightFrac(grid, wx, wy, wz);
             if (h > 0.f) {
                 for (int face = 0; face < 6; ++face) {
@@ -1554,54 +1580,11 @@ void RegionMesher::Build(GridData& grid, int ox, int oy, int oz,
                         uint32_t lc = lights->GetLightColor(lights->GetFaceLight(wx, wy, wz, face));
                         col = (lc & 0x00FFFFFFu) | ((liquidType == 0) ? 0xA0000000u : 0xE0000000u);
                     }
-                    EmitWaterFace(grid, dst, wx, wy, wz, face, u0, v0, u1, v1, col);
+                    EmitWaterFace(grid, wdst, wx, wy, wz, face, u0, v0, u1, v1, col);
                 }
             }
-            continue;
         }
-
-        const Material* mat = grid.GetMaterial((int)t);
-        if (!mat) continue;
-
-        int mbi = (int)mat->prop02();
-        if (mbi < 0) mbi = 0;
-        if (mbi > 6) mbi = 6;
-        // LeavesQuality Off: force opaque pass for stock leaf types (kiloblocks)
-        if (leavesQ == (int)GridData::LeavesQuality::Off &&
-            (t == 10 || t == 0x14 || t == 0x55 || t == 20 || t == 85))
-            mbi = 0;
-        // Fast: keep MBI=1 layer (cutout) — occlusion already matches MBI=1 in NeedFace
-
-        MeshBuffer& dst = layers[mbi];
-        // MBI 3–6: still solid block geometry (AddBlockFace / models). No liquid
-        // meshing (WaterNeedFace / height field). Draw binds water/lava texture
-        // for those layers — texture override only (binary layer routing).
-
-        uint8_t cls = mat->prop01();
-        if (cls == 1 || cls == 4) {
-            AddCross(dst, wx, wy, wz, *mat, lights);
-        } else if (cls == 2) {
-            AddTorch(dst, grid, wx, wy, wz, *mat, lights);
-        } else if (cls == 3) {
-            AddLadder(dst, grid, wx, wy, wz, *mat, lights);
-        } else if (cls == 5 || cls == 7 || cls == 8 || cls == 9 || cls == 10) {
-            // Multi-box models: emit once. Per-face NeedFace can be 0 on face0
-            // (door against solid) while other faces are visible — old path only
-            // drew when ourFace==0, so BMT7 never got texture/geometry.
-            AddBlockFace(dst, grid, wx, wy, wz, *mat, /*ourFace=*/0, /*nf=*/1, lights);
-        } else if (cls == 0 || cls == 6) {
-            for (int face = 0; face < 6; ++face) {
-                int nf = NeedFace(grid, wx, wy, wz, face);
-                if (nf == 0) continue;
-                AddBlockFace(dst, grid, wx, wy, wz, *mat, face, nf, lights);
-            }
-        } else {
-            for (int face = 0; face < 6; ++face) {
-                int nf = NeedFace(grid, wx, wy, wz, face);
-                if (nf == 0) continue;
-                AddBlockFace(dst, grid, wx, wy, wz, *mat, face, nf, lights);
-            }
-        }
+        (void)st;
     }
 }
 
