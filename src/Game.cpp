@@ -613,7 +613,8 @@ void Game::HandleTouchMove(int x, int y) {
                     UpdateTimeOfDay();
                     timeSliderApplyClock_ = false;
                 }
-                else if (slider->name == "terrain_size" || slider->name == "terrain_size_i")
+                else if (slider->name == "terrain_size" || slider->name == "terrain_size_i"
+                         || slider->name == "test_terrain_size" || slider->name == "test_terrain_size_i")
                     UpdateTerrainSize();
                 else if (slider->name == "test_flying_blocks" || slider->name == "test_flying_blocks_i")
                     UpdateTestFlyingBlocks();
@@ -1241,8 +1242,8 @@ void Game::SelectTerrainType(TerrainType t) {
 
     const bool showFlat = (t == TerrainType::Flat); // type == 1
     const bool showTest = (t == TerrainType::Test); // type == 2
-    // Binary 0x65fc3 setbe after cmp: show terrain_size when type <= 1 (Earth/Flat).
-    // Test has fixed world size — no size slider.
+    // Shared terrain_size: Earth / Flat / Shore only (binary). Test uses its own
+    // test_terrain_size group so other generators stay unchanged.
     const bool showSize = (t != TerrainType::Test);
 
     auto showGroup = [](UIDocument& doc, const char* base, bool vis) {
@@ -1264,6 +1265,7 @@ void Game::SelectTerrainType(TerrainType t) {
             showGroup(p.doc, "flat_ground_level", showFlat);
             showGroup(p.doc, "test_ground_level", showTest);
             showGroup(p.doc, "test_flying_blocks", showTest);
+            showGroup(p.doc, "test_terrain_size", showTest);
             showGroup(p.doc, "terrain_size", showSize);
         }
     }
@@ -1278,16 +1280,25 @@ void Game::UpdateTerrainType() {
 }
 
 // Game::UpdateTerrainSize @ 0x65c90
-// index = (int)((1-v)*(n-1) + 0.5); clamp; sprintf(terrain_size_v, "%d", table[i].x)
+// index = (int)((1-v)*(n-1) + 0.5); clamp; sprintf(*_v, "%d", table[i].x)
 // Vertical slider: v=0 at TOP → index n-1 → 4096; v=1 at BOTTOM → 128.
+// Test uses dedicated test_terrain_size (same table / mapping); shared terrain_size
+// stays Earth/Flat/Shore only.
 void Game::UpdateTerrainSize() {
-    if (terrainType_ == TerrainType::Test)
-        return; // no size slider for Test
     const int (*table)[3] = ActiveWorldSizeTable();
+    const bool isTest = (terrainType_ == TerrainType::Test);
     for (auto& p : uiPanels_) {
         if (!p.loaded) continue;
-        UIElement* s = p.doc.Find("terrain_size");
-        if (!s) s = p.doc.Find("terrain_size_i");
+        UIElement* s = nullptr;
+        const char* valueName = "terrain_size_v";
+        if (isTest) {
+            s = p.doc.Find("test_terrain_size");
+            if (!s) s = p.doc.Find("test_terrain_size_i");
+            valueName = "test_terrain_size_v";
+        } else {
+            s = p.doc.Find("terrain_size");
+            if (!s) s = p.doc.Find("terrain_size_i");
+        }
         if (!s || s->type != UIElement::Type::Slider) continue;
         float v = s->currentValue;
         if (v < 0.f) v = 0.f;
@@ -1299,8 +1310,8 @@ void Game::UpdateTerrainSize() {
         terrainSizeIndex_ = idx;
         int dim = table[idx][0]; // X
         char buf[32];
-        std::snprintf(buf, sizeof(buf), "%d", dim); // binary "%d"
-        if (UIElement* lab = p.doc.Find("terrain_size_v"))
+        std::snprintf(buf, sizeof(buf), "%d", dim);
+        if (UIElement* lab = p.doc.Find(valueName))
             lab->text = buf;
     }
 }
