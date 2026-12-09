@@ -1745,6 +1745,31 @@ static void SetLiquidStateMerge(GridData& g, unsigned char dstType, unsigned sho
     outState = (unsigned short)(outState | (srcState & 0x3fc0));
 }
 
+void GridData::MergeLiquidFromCell(unsigned char placeType, unsigned short& outState,
+                                   int cellIndex) const {
+    if (cellIndex < 0 || cellIndex >= (int)cellTypes.size()) return;
+    unsigned char srcType = cellTypes[cellIndex];
+    unsigned short srcState = (cellIndex < (int)cellStates.size()) ? cellStates[cellIndex] : 0;
+    SetLiquidStateMerge(*const_cast<GridData*>(this), placeType, outState, srcType, srcState);
+    // Force: fluid dest + place FTW → keep liquid (lone source must not vanish)
+    if (HasLiquidState(srcState) && !materials.empty() && placeType < materials.size()
+        && materials[placeType].flowFlags() != 0 && !HasLiquidState(outState)) {
+        outState = (unsigned short)(outState | (srcState & STATE_LIQUID_ANY));
+    }
+}
+
+void GridData::ScheduleLiquidAfterPlace(int wx, int wy, int wz, unsigned short state) {
+    if (!HasLiquidState(state)) return;
+    int lvl = LiquidLevel(state);
+    if (IsWaterFluidState(state))
+        SpreadWater(wx, wy, wz, lvl);
+    else if (IsLavaFluidState(state))
+        SpreadLava(wx, wy, wz, lvl);
+    int idx = CoordToIndex(wx, wy, wz);
+    if (idx >= 0 && idx < (int)cellStates.size())
+        SetState(idx, (unsigned short)(cellStates[idx] | STATE_BIT_4000));
+}
+
 // Binary facing from look: argmin of {look.x, look.z, -look.x, -look.z}
 // → local_12 in {1, 2, 3, 0} respectively (ConfigureState @ 0x997f0 else-branch).
 static unsigned short BinaryLookFacingXZ(float lx, float lz) {
@@ -1943,32 +1968,13 @@ bool GridData::PlaceBlock(const GridDataTraceResult& tr, unsigned char blockType
         state = (unsigned short)(WATER_SOURCE_STATE | STATE_BIT_4000);
     } else {
         // SetLiquidState merge from destination cell (binary end of ConfigureState)
-        if (idx >= 0 && idx < (int)cellTypes.size()) {
-            unsigned char destT = cellTypes[idx];
-            unsigned short destS = (idx < (int)cellStates.size()) ? cellStates[idx] : 0;
-            SetLiquidStateMerge(*this, placeType, state, destT, destS);
-            // Force keep liquid when placing into a fluid cell and mat allows waterlog —
-            // prevents a lone source from being wiped if threshold edge-cases fire.
-            if (HasLiquidState(destS) && !materials.empty() && placeType < materials.size()
-                && materials[placeType].flowFlags() != 0
-                && !HasLiquidState(state)) {
-                state = (unsigned short)(state | (destS & STATE_LIQUID_ANY));
-            }
-        }
+        if (idx >= 0)
+            MergeLiquidFromCell(placeType, state, idx);
     }
     int wx = originX + lx, wy = originY + ly, wz = originZ + lz;
     SetCell(wx, wy, wz, writeType, state);
-    if (placeAsWater || HasLiquidState(state)) {
-        // Wake neighbours so flow continues through waterlogged cell
-        int lvl = HasLiquidState(state) ? LiquidLevel(state) : 0;
-        if (IsWaterFluidState(state) || placeAsWater)
-            SpreadWater(wx, wy, wz, lvl);
-        else if (IsLavaFluidState(state))
-            SpreadLava(wx, wy, wz, lvl);
-        // Schedule this cell for liquid sim
-        if (idx >= 0 && idx < (int)cellStates.size())
-            SetState(idx, (unsigned short)(cellStates[idx] | STATE_BIT_4000));
-    }
+    if (placeAsWater || HasLiquidState(state))
+        ScheduleLiquidAfterPlace(wx, wy, wz, state);
     // Binary: place at target cell. SELF-MADE: schedule stepwise SAU fall if unsupported.
     ScheduleSauCheck(wx, wy, wz);
     return true;

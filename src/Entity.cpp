@@ -797,6 +797,7 @@ void EntityPlayer::FixedUpdate() {
             wy = grid_->originY + ly;
             wz = grid_->originZ + lz;
             grid_->SetCell(wx, wy, wz, pendingType_, pendingState_);
+            grid_->ScheduleLiquidAfterPlace(wx, wy, wz, pendingState_);
             if (pendingType_ == 0)
                 grid_->ScheduleSauCheck(wx, wy + 1, wz);
             else
@@ -825,6 +826,7 @@ void EntityPlayer::FixedPostUpdate() {
             int wy = grid_->originY + ly;
             int wz = grid_->originZ + lz;
             grid_->SetCell(wx, wy, wz, pendingType_, pendingState_);
+            grid_->ScheduleLiquidAfterPlace(wx, wy, wz, pendingState_);
             grid_->ScheduleSauCheck(wx, wy, wz);
         }
         pendingAction_ = 0;
@@ -922,15 +924,12 @@ void EntityPlayer::AddOrDeleteBlock(bool deleteMode, unsigned char placeType, bo
     pendingType_ = writeType;
     if (writeType == 5) {
         pendingType_ = 0;
-        pendingState_ = 0xC3C0;
+        pendingState_ = (unsigned short)(0xE000 | 0x4000); // water source + schedule
     } else {
-        // SetLiquidState merge from destination (end of ConfigureState path)
-        if (addIdx >= 0 && addIdx < (int)grid_->cellTypes.size()) {
-            // PlaceBlock already does merge via SetLiquidStateMerge — mirror here
-            unsigned short st = pendingState_;
-            // public path: re-run through PlaceBlock-equivalent state only
-            (void)st;
-        }
+        // kiloblocks ConfigureState ends with SetLiquidState(place, state, dest…)
+        // Gameplay place uses THIS path (not GridData::PlaceBlock) — merge is mandatory
+        // or a lone liquid source is overwritten and only refilled from neighbours later.
+        grid_->MergeLiquidFromCell(writeType, pendingState_, addIdx);
     }
     // Binary always sets mode from sau: confirm again with ghidra:
     // *(this+0x11c) = 2 - (uint)(local_2d == false);

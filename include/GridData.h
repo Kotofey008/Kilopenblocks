@@ -221,6 +221,10 @@ public:
     bool BreakBlock(const GridDataTraceResult& tr);
     // ConfigureAirState @ 0x99af0 — state for breaking: SetLiquidState merge then |0xC000
     void ConfigureAirState(int cellIndex, unsigned short& outState);
+    // kiloblocks SetLiquidState — OR liquid bits from cell into outState if placeType FTW
+    void MergeLiquidFromCell(unsigned char placeType, unsigned short& outState, int cellIndex) const;
+    // Wake liquid neighbours after place/waterlog (SpreadWater/Lava + 0x4000)
+    void ScheduleLiquidAfterPlace(int wx, int wy, int wz, unsigned short state);
     void GetCellSelectionBox(int cellIndex, Vector& outMin, Vector& outMax);
     // GetCellCollisionBoxArray @ 0x8xx — up to 4 world-space AABBs for physics.
     // Returns count written to outMins/outMaxs (arrays of size >= 4).
