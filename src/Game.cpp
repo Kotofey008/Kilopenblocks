@@ -965,6 +965,13 @@ void Game::Play(int slot) {
     // them in (kiloblocks FillRegions: LoadChunk miss → generator → SaveChunk).
     header_ = GameHeader();
     headerLoaded_ = false; // SpawnPlayer uses generator start, not a stale pose
+
+    // Pull latest More… slider values BEFORE reading size / Init generators.
+    // Update* used to only refresh labels — members stayed at defaults.
+    UpdateTerrainSize();
+    UpdateTestGroundLevel();
+    UpdateTestFlyingBlocks();
+
     const int (*table)[3] = ActiveWorldSizeTable();
     int tidx = terrainSizeIndex_;
     if (tidx < 0) tidx = 0;
@@ -1298,7 +1305,9 @@ void Game::UpdateTerrainSize() {
     }
 }
 
-// Game::UpdateTestFlyingBlocks @ 0x65900 — sprintf "%d %%"
+// Game::UpdateTestFlyingBlocks @ 0x65900 / kiloblocks:
+//   value = 1 - slider; testFlyingBlocks_ = value; label "%d %%"
+// Previous RE only refreshed the label → Create always used default 0.5f.
 void Game::UpdateTestFlyingBlocks() {
     for (auto& p : uiPanels_) {
         if (!p.loaded) continue;
@@ -1308,9 +1317,10 @@ void Game::UpdateTestFlyingBlocks() {
         float v = s->currentValue;
         if (v < 0.f) v = 0.f;
         if (v > 1.f) v = 1.f;
-        // Inverted with other more-sliders: left=0%, right=100% uses v directly
-        // (binary maps the same; previous build used inverted size/height).
-        int pct = (int)(v * 100.f + 0.5f);
+        // Vertical more-slider: v=0 top → 100%, v=1 bottom → 0%
+        float mapped = 1.f - v;
+        testFlyingBlocks_ = mapped;
+        int pct = (int)(mapped * 100.f + 0.5f);
         if (pct < 0) pct = 0;
         if (pct > 100) pct = 100;
         char buf[32];
@@ -1320,23 +1330,10 @@ void Game::UpdateTestFlyingBlocks() {
     }
 }
 
-// Game::UpdateFlatGroundLevel @ 0x65b40
-// inv = 1-v; mid = sizeY/2; h = (int)((mid-4)*inv + 0.5) + 4; sprintf "%d"
-// v=0 (top) → max height; v=1 (bottom) → min (~4).
-static int GroundHeightFromSlider(float v, int sizeY) {
-    if (v < 0.f) v = 0.f;
-    if (v > 1.f) v = 1.f;
-    float inv = 1.f - v;
-    int mid = sizeY / 2;
-    if (mid < 0) mid = 0;
-    int h = (int)((float)(mid - 4) * inv + 0.5f) + 4;
-    if (h < 4) h = 4;
-    if (h > mid && mid >= 4) h = mid;
-    return h;
-}
-
+// Game::UpdateFlatGroundLevel @ 0x65b40 / UpdateTestGroundLevel @ kiloblocks:
+//   value = 1 - slider; store 0..1 into *GroundLevel_; label absolute height.
+// MUST write members — generators read them in Play/Create Init().
 void Game::UpdateTestGroundLevel() {
-    // Flat + Test ground labels; binary sprintf "%d".
     const int (*table)[3] = ActiveWorldSizeTable();
     for (auto& p : uiPanels_) {
         if (!p.loaded) continue;
@@ -1344,11 +1341,19 @@ void Game::UpdateTestGroundLevel() {
             UIElement* s = p.doc.Find("flat_ground_level");
             if (!s) s = p.doc.Find("flat_ground_level_i");
             if (s && s->type == UIElement::Type::Slider) {
+                float v = s->currentValue;
+                if (v < 0.f) v = 0.f;
+                if (v > 1.f) v = 1.f;
+                float mapped = 1.f - v; // top → high ground
+                flatGroundLevel_ = mapped;
                 int idx = terrainSizeIndex_;
                 if (idx < 0) idx = 0;
                 if (idx >= kWorldSizeCount) idx = kWorldSizeCount - 1;
-                int sizeY = table[idx][1];
-                int h = GroundHeightFromSlider(s->currentValue, sizeY);
+                int maxLevel = table[idx][1] / 2;
+                if (maxLevel < 4) maxLevel = 4;
+                int h = (int)((float)(maxLevel - 4) * mapped + 0.5f) + 4;
+                if (h < 4) h = 4;
+                if (h > maxLevel) h = maxLevel;
                 char buf[32];
                 std::snprintf(buf, sizeof(buf), "%d", h);
                 if (UIElement* lab = p.doc.Find("flat_ground_level_v"))
@@ -1359,8 +1364,15 @@ void Game::UpdateTestGroundLevel() {
             UIElement* s = p.doc.Find("test_ground_level");
             if (!s) s = p.doc.Find("test_ground_level_i");
             if (s && s->type == UIElement::Type::Slider) {
-                // Test world uses fixed Y extent; binary path still integer.
-                int h = GroundHeightFromSlider(s->currentValue, 128);
+                float v = s->currentValue;
+                if (v < 0.f) v = 0.f;
+                if (v > 1.f) v = 1.f;
+                float mapped = 1.f - v;
+                testGroundLevel_ = mapped;
+                // kiloblocks: Clamp((int)(value*44+0.5)+2, 2, 46)
+                int h = (int)(mapped * 44.f + 0.5f) + 2;
+                if (h < 2) h = 2;
+                if (h > 46) h = 46;
                 char buf[32];
                 std::snprintf(buf, sizeof(buf), "%d", h);
                 if (UIElement* lab = p.doc.Find("test_ground_level_v"))
