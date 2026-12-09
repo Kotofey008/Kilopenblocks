@@ -131,6 +131,8 @@ public:
     void CreateElement();       // "Game CreateElement" — create new terrain
     void EnterGameList();
     void LeaveGameList();
+    // Menu-state only: keep select_terrain visible, or fall back to HUD
+    void EnsureStartupWorldSelectUI();
     void UpdateGameListUI();
     void InsertGame(int a, int b);
 

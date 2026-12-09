@@ -237,11 +237,11 @@ void Game::InitUI() {
     menuOpen_ = true;
     state_ = GameState::Menu;
 
-    // Always open Select Terrain on cold start (modal). No main-menu palette,
-    // no auto-resume via game.dat currentGame. Empty list is fine — user creates
-    // a world from this screen; frame*/empty tap must not dismiss (forceWorldSelect_).
+    // Cold start: always Select Terrain (modal until Play). If the panel fails
+    // to become visible, fall back to HUD so the player can open the menu.
     forceWorldSelect_ = true;
     EnterGameList();
+    EnsureStartupWorldSelectUI();
     GAME_LOGI("InitUI: select_terrain (force modal, slot hint=%d, saves=%d)",
               activeSaveSlot_, ScanSaveSlots());
 }
@@ -310,14 +310,10 @@ void Game::ApplyUIMetrics() {
             p.doc.ResolveAll((float)w, (float)h);
             if (p.sceneName == "hud_ui") {
                 hudLoaded_ = true;
-                // Metrics reload must NOT resurrect menu_ui over select_terrain.
-                // HUD only while actually playing with menus closed.
-                bool showHud = (state_ == GameState::Playing && !menuOpen_);
-                p.visible = showHud;
-                p.doc.SetAllVisible(showHud);
+                // Do not clobber panel visibility here — EnterGameList / OpenMenu
+                // own which screens are up. Only ensure hud stays loaded.
             } else if (p.sceneName == "menu_ui") {
                 menuLoaded_ = true;
-                // Leave visibility alone — InitUI/EnterGameList/OpenMenu own it.
             } else {
                 // keep prior visibility if any
             }
@@ -337,14 +333,10 @@ void Game::SelectScreenSize(ScreenSizeEnum e) {
     LoadUIPanelsFromScene();
     ApplyUIMetrics();
     for (auto& p : uiPanels_) {
-        if (p.sceneName == "hud_ui" && p.loaded) {
+        if (p.sceneName == "hud_ui" && p.loaded)
             hudLoaded_ = true;
-            bool showHud = (state_ == GameState::Playing && !menuOpen_);
-            p.visible = showHud;
-            p.doc.SetAllVisible(showHud);
-        } else if (p.sceneName == "menu_ui" && p.loaded) {
+        else if (p.sceneName == "menu_ui" && p.loaded)
             menuLoaded_ = true;
-        }
     }
     RefreshDynamicUILabels();
 }
@@ -361,16 +353,8 @@ bool Game::MatchNamePattern(const std::string& name, const std::string& pattern)
 }
 
 void Game::SetPanelVisiblePattern(const std::string& pattern, bool visible) {
-    // Outside Playing, DSL from menu.txt (frame* / menu_mtl_*) would do
-    // "hud_* SetVisible 1; menu_* SetVisible 0" and leave the player on the
-    // skybox with the block palette HUD — block that path.
-    if (state_ != GameState::Playing && visible) {
-        if (MatchNamePattern("hud_ui", pattern) || pattern == "hud_*" ||
-            pattern == "hud_ui" ||
-            (pattern.size() >= 4 && pattern.compare(0, 4, "hud_") == 0)) {
-            return;
-        }
-    }
+    // HUD is allowed in Menu state as a recovery path (hud_menu → OpenMenu /
+    // EnterGameList). Do not gate hud_* visibility on GameState.
     for (auto& p : uiPanels_) {
         if (MatchNamePattern(p.sceneName, pattern)) {
             p.visible = visible;
@@ -1017,7 +1001,12 @@ void Game::Play(int slot) {
 }
 
 void Game::Update() {
-    if (state_ != GameState::Playing) return;
+    if (state_ != GameState::Playing) {
+        // Title / world-list: keep select_terrain (or HUD fallback) alive
+        if (forceWorldSelect_)
+            EnsureStartupWorldSelectUI();
+        return;
+    }
     // Create-only: one capture after a few rendered frames (not during normal play)
     if (createScreenshotFrames_ > 0) {
         --createScreenshotFrames_;
@@ -1523,29 +1512,84 @@ void Game::EnterGameList() {
         if (!used[s]) { freeSlot_ = s; break; }
     }
 
-    // Visibility matches start.scene menu_select_terrain message
-    SetPanelVisiblePattern("hud_*", false);
-    SetPanelVisiblePattern("menu_*", false);
-    SetPanelVisiblePattern("new_terrain_*", false);
-    SetPanelVisiblePattern("full_version_*", false);
-    SetPanelVisiblePattern("options_*", false);
-    SetPanelVisiblePattern("controls_options_*", false);
-    SetPanelVisiblePattern("graphics_options_*", false);
-    SetPanelVisiblePattern("game_options_*", false);
-    SetPanelVisiblePattern("delete_terrain_*", false);
-    SetPanelVisiblePattern("select_terrain_*", true);
-    SetPanelVisiblePattern("terrain_info_*", false); // info opens via "file" button
+    // Hide everything except select_terrain. Use substring match so we do not
+    // depend solely on wildcard patterns (panel names from start.scene).
+    for (auto& p : uiPanels_) {
+        if (!p.loaded) continue;
+        const bool isSelect = p.sceneName.find("select_terrain") != std::string::npos;
+        const bool isInfo = p.sceneName.find("terrain_info") != std::string::npos;
+        p.visible = isSelect;
+        p.doc.SetAllVisible(isSelect);
+        if (isInfo) {
+            p.visible = false;
+            p.doc.SetAllVisible(false);
+        }
+    }
     menuOpen_ = true;
+    input_.SetMenuMode(true);
     UpdateGameListUI();
     // Layout hit-rects now so prev/next are clickable immediately
     for (auto& p : uiPanels_) {
         if (!p.visible || !p.loaded) continue;
-        if (p.sceneName.find("select_terrain") != std::string::npos ||
-            p.sceneName.find("terrain_info") != std::string::npos)
+        if (p.sceneName.find("select_terrain") != std::string::npos)
             p.doc.ResolveAll((float)screenW_, (float)screenH_);
     }
-    GAME_LOGI("EnterGameList count=%d free=%d index=%d force=%d",
-              gameListCount_, freeSlot_, gameListIndex_, forceWorldSelect_ ? 1 : 0);
+    GAME_LOGI("EnterGameList count=%d free=%d index=%d force=%d panels=%d",
+              gameListCount_, freeSlot_, gameListIndex_, forceWorldSelect_ ? 1 : 0,
+              (int)uiPanels_.size());
+}
+
+void Game::EnsureStartupWorldSelectUI() {
+    // Only while not in a world. Keep select_terrain up; if it is missing,
+    // show HUD so the player can still reach menus (hud_menu).
+    if (state_ == GameState::Playing) return;
+
+    bool selectUp = false;
+    bool anyNonHud = false;
+    UIPanel* selectPanel = nullptr;
+    UIPanel* hudPanel = nullptr;
+    for (auto& p : uiPanels_) {
+        if (!p.loaded) continue;
+        if (p.sceneName.find("select_terrain") != std::string::npos) {
+            selectPanel = &p;
+            if (p.visible) selectUp = true;
+        }
+        if (p.sceneName == "hud_ui")
+            hudPanel = &p;
+        if (p.visible && p.sceneName != "hud_ui")
+            anyNonHud = true;
+    }
+
+    if (!selectUp && selectPanel) {
+        // Panel exists but is hidden — force it on (modal world list)
+        for (auto& p : uiPanels_) {
+            if (!p.loaded) continue;
+            const bool isSelect = p.sceneName.find("select_terrain") != std::string::npos;
+            p.visible = isSelect;
+            p.doc.SetAllVisible(isSelect);
+        }
+        selectUp = true;
+        anyNonHud = true;
+        menuOpen_ = true;
+        input_.SetMenuMode(true);
+        UpdateGameListUI();
+        GAME_LOGI("EnsureStartupWorldSelectUI: re-showed select_terrain");
+    }
+
+    if (!selectUp && !anyNonHud) {
+        // No select panel / nothing visible — emergency HUD so UI is not blank
+        if (hudPanel) {
+            hudPanel->visible = true;
+            hudPanel->doc.SetAllVisible(true);
+            menuOpen_ = false;
+            input_.SetMenuMode(false);
+            GAME_LOGI("EnsureStartupWorldSelectUI: fallback HUD (no select panel)");
+        } else if (hudLoaded_) {
+            hud_.SetAllVisible(true);
+            menuOpen_ = false;
+            GAME_LOGI("EnsureStartupWorldSelectUI: fallback legacy HUD");
+        }
+    }
 }
 
 static void TimeStrLocal(char* out, int outSz, int unixTime) {
