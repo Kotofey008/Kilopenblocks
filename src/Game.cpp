@@ -237,20 +237,13 @@ void Game::InitUI() {
     menuOpen_ = true;
     state_ = GameState::Menu;
 
-    // Cold start: never land on main-menu material palette (menu_mtl_*) or HUD.
-    // Original Exploration shows Select Terrain whenever any save exists; the
-    // main menu with block slots is only for "no worlds yet" / explicit Back.
-    // game.dat currentGame is remembered for list highlight, not for skipping
-    // the world list (previously currentValid → menu_ui with palette only).
-    int nSaves = ScanSaveSlots();
-    if (nSaves > 0) {
-        forceWorldSelect_ = true;
-        EnterGameList();
-        GAME_LOGI("InitUI: select_terrain (%d saves, slot hint=%d)", nSaves, activeSaveSlot_);
-    } else {
-        forceWorldSelect_ = false;
-        GAME_LOGI("InitUI: main menu (no saves yet)");
-    }
+    // Always open Select Terrain on cold start (modal). No main-menu palette,
+    // no auto-resume via game.dat currentGame. Empty list is fine — user creates
+    // a world from this screen; frame*/empty tap must not dismiss (forceWorldSelect_).
+    forceWorldSelect_ = true;
+    EnterGameList();
+    GAME_LOGI("InitUI: select_terrain (force modal, slot hint=%d, saves=%d)",
+              activeSaveSlot_, ScanSaveSlots());
 }
 
 // ---------------------------------------------------------------------------
@@ -317,12 +310,14 @@ void Game::ApplyUIMetrics() {
             p.doc.ResolveAll((float)w, (float)h);
             if (p.sceneName == "hud_ui") {
                 hudLoaded_ = true;
-                p.visible = !menuOpen_;
-                p.doc.SetAllVisible(p.visible);
+                // Metrics reload must NOT resurrect menu_ui over select_terrain.
+                // HUD only while actually playing with menus closed.
+                bool showHud = (state_ == GameState::Playing && !menuOpen_);
+                p.visible = showHud;
+                p.doc.SetAllVisible(showHud);
             } else if (p.sceneName == "menu_ui") {
                 menuLoaded_ = true;
-                p.visible = menuOpen_;
-                p.doc.SetAllVisible(p.visible);
+                // Leave visibility alone — InitUI/EnterGameList/OpenMenu own it.
             } else {
                 // keep prior visibility if any
             }
@@ -344,8 +339,9 @@ void Game::SelectScreenSize(ScreenSizeEnum e) {
     for (auto& p : uiPanels_) {
         if (p.sceneName == "hud_ui" && p.loaded) {
             hudLoaded_ = true;
-            p.visible = !menuOpen_;
-            p.doc.SetAllVisible(p.visible);
+            bool showHud = (state_ == GameState::Playing && !menuOpen_);
+            p.visible = showHud;
+            p.doc.SetAllVisible(showHud);
         } else if (p.sceneName == "menu_ui" && p.loaded) {
             menuLoaded_ = true;
         }
@@ -527,16 +523,11 @@ void Game::OpenMenu() {
 }
 
 void Game::CloseMenu() {
-    // Cannot enter an empty intermediate world — only close into HUD when Playing.
+    // Not in a world: never dismiss into void / main-menu palette. Stay on
+    // select_terrain while forceWorldSelect_ (entire cold-start session until Play).
     if (state_ != GameState::Playing) {
-        if (forceWorldSelect_ || ScanSaveSlots() > 0) {
-            // Binary: stuck on select_terrain until a world is chosen
-            forceWorldSelect_ = true;
-            EnterGameList();
-            return;
-        }
-        // No saves: stay on main menu (New Terrain / Options), not void world
-        OpenMenu();
+        forceWorldSelect_ = true;
+        EnterGameList();
         return;
     }
     SetPanelVisiblePattern("hud_*", true);
@@ -731,9 +722,12 @@ void Game::HandleTouchPress(int x, int y) {
     pressedElementName_.clear();
     touchWasDragging_ = false;
 
-    // Miss on open menu → frame* close (same as clicking background frame)
+    // Miss on open menu → frame* close (same as clicking background frame).
+    // Modal world list: ignore empty-space / frame dismiss until Play.
     if (!panel || !hit) {
         if (menuOpen_) {
+            if (forceWorldSelect_ && state_ != GameState::Playing)
+                return;
             for (auto& p : uiPanels_) {
                 if (!p.visible || p.sceneName == "hud_ui") continue;
                 for (const auto& msg : p.clickMsgs) {
@@ -1439,10 +1433,12 @@ int Game::ScanSaveSlots() {
 }
 
 void Game::LeaveGameList() {
-    // 3rd-party LeaveGameList: clear list; if forced modal, stay on select_terrain
+    // Modal select_terrain (forceWorldSelect_): frame* DSL does
+    // "menu_* SetVisible 1; select_terrain_* SetVisible 0; LeaveGameList" —
+    // undo that and stay on the list until the user actually Plays a world.
     if (forceWorldSelect_ && state_ != GameState::Playing) {
-        // Re-show select (frame* would otherwise return to main menu → void)
         SetPanelVisiblePattern("menu_*", false);
+        SetPanelVisiblePattern("hud_*", false);
         SetPanelVisiblePattern("select_terrain_*", true);
         SetPanelVisiblePattern("terrain_info_*", false);
         SetPanelVisiblePattern("delete_terrain_*", false);
