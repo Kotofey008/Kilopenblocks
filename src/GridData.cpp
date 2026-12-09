@@ -3518,15 +3518,16 @@ bool GridData::LoadWorld(const char* path) {
     if (maxX <= minX) maxX = minX + 128;
     if (maxZ <= minZ) maxZ = minZ + 128;
 
-    // Play() creates worlds with ymin=-64, ymax=-64+sizeY. Chunk pack uses
-    // originY + ly — load must use the same origin or columns land in the wrong
-    // vertical band (air layers / floating slabs).
-    const int oy = -64;
+    // Binary / kiloblocks: block Y is [0, sizeY) — WorldToCell uses wy as local
+    // index with no -64 origin. Entity bounds may extend to [-64, sizeY+64] for
+    // fall/fly clamp only; grid originY must stay 0 or every column (and the
+    // player pose from EXPS) is shifted ~65 blocks vs original saves.
+    const int oy = 0;
     logicalMinX_ = minX;
-    logicalMinY_ = oy;
+    logicalMinY_ = 0;
     logicalMinZ_ = minZ;
     logicalMaxX_ = maxX;
-    logicalMaxY_ = oy + sizeY;
+    logicalMaxY_ = sizeY;
     logicalMaxZ_ = maxZ;
     streamingWorld_ = true;
     worldMin = Vector((float)logicalMinX_, (float)logicalMinY_, (float)logicalMinZ_);

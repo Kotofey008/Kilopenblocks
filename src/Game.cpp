@@ -973,8 +973,10 @@ void Game::Play(int slot) {
     int worldY = table[tidx][1];
     if (worldY < 64) worldY = 128;
     int half = worldXZ / 2;
-    int ymin = -64;
-    int ymax = ymin + worldY;
+    // Block space is Y in [0, worldY) — same as binary GridData / kiloblocks.
+    // Scene WorldSizeMin.y=-64 / Max.y=sizeY+64 is entity clamp only, not origin.
+    int ymin = 0;
+    int ymax = worldY;
     grid_.SetLogicalWorldBounds(-half, ymin, -half, half, ymax, half);
 
     int ox = (-resX / 2) & ~15;
