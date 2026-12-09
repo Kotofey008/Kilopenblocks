@@ -1665,8 +1665,9 @@ bool GridData::IsPossibleToAdd(const GridDataTraceResult& tr, unsigned char bloc
     {
         unsigned char dt = cellTypes[idx];
         unsigned short st = (idx < (int)cellStates.size()) ? cellStates[idx] : 0;
-        bool empty = (dt == 0 && !HasLiquidState(st));
-        bool liquid = (dt == 0 && HasLiquidState(st));
+        // Waterlogged solids (type≠0 + liquid bits) are replaceable like pure liquid
+        bool liquid = HasLiquidState(st);
+        bool empty = (dt == 0 && !liquid);
         bool slabMerge = (placeType != blockType);
         if (!empty && !liquid && !slabMerge) return false;
     }
@@ -1725,20 +1726,22 @@ int GridData::CellToMtlSelIndex(unsigned char cellType) const {
 // Called from ConfigureState / ConfigureAirState. World cells stay type 0;
 // this only builds the state word (type write is caller's job → 0 for liquids).
 static void SetLiquidStateMerge(GridData& g, unsigned char dstType, unsigned short& outState,
-                                unsigned char /*srcType*/, unsigned short srcState) {
+                                unsigned char srcType, unsigned short srcState) {
+    // kiloblocks SetLiquidState: flowFlags (FTW) gates waterlog into destination mat
     if (g.materials.empty() || dstType >= g.materials.size()) return;
     const Material& mat = g.materials[dstType];
-    if (mat.raw[0x1c] == 0) return; // no FTW → not a liquid-capable row
+    if (mat.flowFlags() == 0) return;
     if ((srcState & 0x3fc0) == 0) return;
     int level = (int)((srcState & 0x1c00) >> 10);
-    int matLvl = (int)mat.raw[0x04];
-    if (level <= matLvl) {
-        outState = (unsigned short)(outState | (srcState & 0x3fc0));
-        return;
+    int matLvl = (int)mat.raw[0x04]; // waterLevel companion
+    if ((unsigned)matLvl < (unsigned)level) {
+        int a = GridData::MinWaterHeight(mat.raw[0x01], mat.raw[0x03], outState);
+        int b = 0;
+        if (srcType < g.materials.size())
+            b = GridData::MinWaterHeight(g.materials[srcType].raw[0x01],
+                                         g.materials[srcType].raw[0x03], srcState);
+        if (b < a) return;
     }
-    // Binary: MinWaterHeight path then recombine — approximate with clamped level
-    int mh = GridData::MinWaterHeight(mat.raw[0x01], mat.raw[0x03], outState);
-    (void)mh;
     outState = (unsigned short)(outState | (srcState & 0x3fc0));
 }
 
@@ -1976,8 +1979,10 @@ bool GridData::BreakBlock(const GridDataTraceResult& tr) {
     int idx = CoordToIndex(tr.cellX, tr.cellY, tr.cellZ);
     // Pure liquid (type 0 + fluid state): not breakable as a block — ray already
     // skips it; guard if hit somehow lands here.
+    // Pure liquid (type 0 + fluid): not breakable. Waterlogged solids break and
+    // ConfigureAirState keeps residual liquid in the air cell.
     if (idx >= 0 && idx < (int)cellStates.size() && HasLiquidState(cellStates[idx]) &&
-        (idx >= (int)cellTypes.size() || cellTypes[idx] == 0))
+        idx < (int)cellTypes.size() && cellTypes[idx] == 0)
         return false;
     // Binary: ConfigureAirState → type 0 + state (liquid bits | 0xC000)
     unsigned short airSt = 0;
@@ -2194,66 +2199,123 @@ const Material* GridData::GetMaterial(int type) const {
 //   solid cubes → block (0)
 // Full material+0x1b table load remains open.
 // ---------------------------------------------------------------------------
-// IsFlowAllowedXP @ 0x851a0 (pdg) — canonical; other dirs share structure.
-// perm = materials[type].raw[0x1b + FlowType]
-// Returns 0 or 0x0f (and rare intermediate values for specials).
-// CONFIRMED from rz-ghidra pdg 2026-11-01.
+// ---------------------------------------------------------------------------
+// IsFlowAllowed — kiloblocks GridDataFlow SideFlow (water uses FTW/flowFlags).
+// Returns open mask (0xff full / partial nibble) or 0. Callers use bitwise &.
+// ---------------------------------------------------------------------------
+namespace {
+// Face coverage: 0 = closed, 0xff = open (kiloblocks tables)
+const uint8_t kRoofZN[4] = {0, 255, 255, 255};
+const uint8_t kRoofXN[4] = {255, 255, 255, 0};
+const uint8_t kRoofZP[4] = {255, 255, 0, 255};
+const uint8_t kRoofXP[4] = {255, 0, 255, 255};
+const uint8_t kDoorZN[16] = {255, 255, 0, 255, 255, 255, 0, 255,
+                             255, 0, 255, 255, 255, 255, 255, 0};
+const uint8_t kDoorXN[16] = {255, 0, 255, 255, 255, 0, 255, 255,
+                             0, 255, 255, 255, 255, 255, 0, 255};
+const uint8_t kDoorZP[16] = {0, 255, 255, 255, 0, 255, 255, 255,
+                             255, 255, 255, 0, 255, 0, 255, 255};
+const uint8_t kDoorXP[16] = {255, 255, 255, 0, 255, 255, 255, 0,
+                             255, 255, 0, 255, 0, 255, 255, 255};
+const uint8_t kStairsZN[8] = {0, 192, 195, 3, 0, 48, 60, 12};
+const uint8_t kStairsXN[8] = {3, 195, 192, 0, 12, 60, 48, 0};
+const uint8_t kStairsZP[8] = {195, 192, 0, 3, 60, 48, 0, 12};
+const uint8_t kStairsXP[8] = {3, 0, 192, 195, 12, 0, 48, 60};
+const uint8_t kSlope149020[16] = {0, 225, 255, 135, 0, 120, 255, 30,
+                                  0, 0, 255, 255, 0, 0, 0, 0};
+const uint8_t kSlope149030[16] = {0, 0, 0, 0, 255, 255, 255, 255,
+                                  135, 30, 120, 225, 0, 0, 0, 0};
+const uint8_t kSlope149040[16] = {135, 255, 225, 0, 30, 255, 120, 0,
+                                  0, 255, 255, 0, 0, 0, 0, 0};
+const uint8_t kSlope149050[16] = {255, 225, 0, 135, 255, 120, 0, 30,
+                                  255, 255, 0, 0, 0, 0, 0, 0};
+const uint8_t kSlope149060[16] = {255, 255, 255, 255, 0, 0, 0, 0,
+                                  135, 30, 120, 225, 0, 0, 0, 0};
+const uint8_t kSlope149070[16] = {135, 0, 225, 255, 30, 0, 120, 255,
+                                  255, 0, 0, 255, 0, 0, 0, 0};
+
+inline uint8_t SideFlowHoriz(const Material& m, uint16_t st, int rotOpen,
+                             const uint8_t* stairs, const uint8_t* door,
+                             const uint8_t* roof, const uint8_t* slope) {
+    const uint8_t f = m.flowFlags(); // FTW — water for all axes
+    if (f & 1) {
+        if (!(f & 8)) return 0xff;
+        switch (m.prop01()) { // BMT / meshType
+        case 0: // block / slab
+            if (m.height() <= 7) return 0xff;
+            return (st & 4) ? (uint8_t)0x3c : (uint8_t)0xc3;
+        case 6: return stairs[st & 7];
+        case 7: return door[st & 0xf];
+        case 10:
+            if (!(st & 8)) return 0xff;
+            return roof[st & 3];
+        case 12: return slope[st & 0xf];
+        default: return 0xff;
+        }
+    }
+    if (f & 2) return 0xff;
+    if (!(f & 4)) return 0;
+    return ((st & 3) == rotOpen) ? (uint8_t)0xff : (uint8_t)0;
+}
+
+inline uint8_t SideFlowYP(const Material& m, uint16_t st) {
+    const uint8_t f = m.flowFlags();
+    if (!(f & 1)) return (f & 2) ? 0xff : 0;
+    if (!(f & 8)) return 0xff;
+    switch (m.prop01()) {
+    case 0:
+    case 6: return (st & 4) ? (uint8_t)0 : (uint8_t)0xff;
+    case 10:
+        if (st & 8) return 0xff;
+        return (st & 4) ? (uint8_t)0 : (uint8_t)0xff;
+    case 12: return kSlope149060[st & 0xf];
+    default: return 0xff;
+    }
+}
+
+inline uint8_t SideFlowYN(const Material& m, uint16_t st) {
+    const uint8_t f = m.flowFlags();
+    if (!(f & 1)) return (f & 2) ? 0xff : 0;
+    if (!(f & 8)) return 0xff;
+    switch (m.prop01()) {
+    case 0:
+    case 6: return (st & 4) ? (uint8_t)0xff : (uint8_t)0;
+    case 10:
+        if (st & 8) return 0xff;
+        return (st & 4) ? (uint8_t)0xff : (uint8_t)0;
+    case 12: return kSlope149030[st & 0xf];
+    default: return 0xff;
+    }
+}
+} // namespace
+
 int GridData::IsFlowAllowed(int cellIndex, FlowType flow) const {
     if (cellIndex < 0 || cellIndex >= (int)cellTypes.size()) return 0;
     unsigned char t = cellTypes[cellIndex];
+    unsigned short st = (cellIndex < (int)cellStates.size()) ? cellStates[cellIndex] : 0;
     if (!materials.empty() && t < materials.size()) {
         const Material& mat = materials[t];
-        uint8_t perm = mat.flowPerm((int)flow);
-        uint32_t result = 0x0f;
-        if ((perm & 1) == 0) {
-            // not bit0: check bit1 / bit2 + state
-            if ((perm & 2) == 0) {
-                result = 0;
-                if ((perm & 4) != 0) {
-                    if (cellIndex < (int)cellStates.size() &&
-                        (cellStates[cellIndex] & 3) == 3) {
-                        result = 0x0f;
-                    }
-                }
-            } else {
-                result = 0; // bit1 set → blocked (matches Y-axis inverted path)
-            }
-        } else if ((perm & 8) != 0) {
-            // special prop01 paths (pdg):
-            uint8_t p01 = mat.prop01();
-            unsigned short st = (cellIndex < (int)cellStates.size())
-                                    ? cellStates[cellIndex] : 0;
-            if (p01 == 0) {
-                // if raw[0] > 7 → complex: (-(state&4==0) & ~7) + 0xc
-                if (mat.raw[0] > 7) {
-                    result = ((st & 4) == 0) ? (0xfffffff7u + 0xc) : 0xc;
-                    // simplifies to 4 or 0xc depending on bit; keep 0x0f/0 heuristic
-                    result = ((st & 4) == 0) ? 0x04 : 0x0c;
-                }
-            } else if (p01 == 6) {
-                // table lookup (state & 7) — table address unknown; allow full
-                result = 0x0f;
-            } else if (p01 == 7) {
-                // table lookup (state & 0xf)
-                result = 0x0f;
-            } else if (p01 == 10) {
-                if ((st & 8) != 0) {
-                    // table (state & 3)
-                    result = 0x0f;
-                } else {
-                    result = 0;
-                }
-            } else {
-                result = 0;
-            }
+        switch (flow) {
+        case FlowXP:
+            return (int)SideFlowHoriz(mat, st, 3, kStairsXP, kDoorXP, kRoofXP, kSlope149070);
+        case FlowXN:
+            return (int)SideFlowHoriz(mat, st, 1, kStairsXN, kDoorXN, kRoofXN, kSlope149040);
+        case FlowZP:
+            return (int)SideFlowHoriz(mat, st, 0, kStairsZP, kDoorZP, kRoofZP, kSlope149050);
+        case FlowZN:
+            return (int)SideFlowHoriz(mat, st, 2, kStairsZN, kDoorZN, kRoofZN, kSlope149020);
+        case FlowYP:
+            return (int)SideFlowYP(mat, st);
+        case FlowYN:
+            return (int)SideFlowYN(mat, st);
+        default:
+            return 0;
         }
-        // else (bit0 set, bit3 clear) → 0x0f (already set)
-        return (int)result;
     }
-    // Fallback when material table not loaded (air / glass / plants pass flow)
-    if (t == 0 || t == 11) return 0x0f;
-    if (t == 10 || t == 20 || t == 17 || t == 18) return 0x0f;
-    if (t == 12 || t == 13 || t == 14) return 0x0f;
+    // No materials: air / leaves / glass / plants pass
+    if (t == 0 || t == 11) return 0xff;
+    if (t == 10 || t == 20 || t == 17 || t == 18) return 0xff;
+    if (t == 12 || t == 13 || t == 14) return 0xff;
     return 0;
 }
 
@@ -2766,8 +2828,9 @@ void GridData::SpreadWater(int x, int y, int z, int level) {
     auto wake = [&](int ni, bool down) {
         if (ni < 0 || ni >= (int)cellTypes.size()) return;
         unsigned char t = cellTypes[ni];
+        // kiloblocks: only flowFlags (FTW) gates wake — waterlog hosts included
         if (!materials.empty() && t < materials.size()) {
-            if (materials[t].raw[0x1b] == 0 && materials[t].raw[0x1c] == 0)
+            if (materials[t].flowFlags() == 0)
                 return;
         } else if (t != 0) {
             return;
@@ -2800,7 +2863,7 @@ void GridData::SpreadLava(int x, int y, int z, int level) {
         if (ni < 0 || ni >= (int)cellTypes.size()) return;
         unsigned char t = cellTypes[ni];
         if (!materials.empty() && t < materials.size()) {
-            if (materials[t].raw[0x1b] == 0 && materials[t].raw[0x1c] == 0)
+            if (materials[t].flowFlags() == 0)
                 return;
         } else if (t != 0) {
             return;
@@ -2826,8 +2889,8 @@ void GridData::SpreadLava(int x, int y, int z, int level) {
 }
 
 void GridData::UpdateOneWaterState(int x, int y, int z) {
-    // kiloblocks UpdateOneWaterState — fill only into air/liquid, never solids.
-    // Lava keeps 0x4000 across non-lavaTick frames (keep=false without CLEAR).
+    // kiloblocks UpdateOneWaterState — cells with flowFlags≠0 can hold liquid
+    // (waterlog): type stays, state gets 0x3FC0 bits. flowFlags==0 → CLEAR only.
     int idx = CoordToIndex(x, y, z);
     if (idx < 0 || idx >= (int)cellStates.size()) return;
     unsigned short st = cellStates[idx];
@@ -2839,23 +2902,45 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
             SetState(idx, (unsigned short)(s & ~STATE_BIT_4000));
     };
 
-    // flowFlags==0 material → CLEAR
-    if (type != 0 && !materials.empty() && type < materials.size()) {
-        if (materials[type].raw[0x1b] == 0 && materials[type].raw[0x1c] == 0) {
+    // flowFlags==0 → cannot carry liquid (kiloblocks CLEAR)
+    bool canHoldLiquid = true;
+    if (!materials.empty() && type < materials.size()) {
+        if (materials[type].flowFlags() == 0) {
             clearUpdate();
             return;
         }
-    }
-
-    const bool isWater = (st & STATE_BIT_2000) != 0;
-    const bool isLava  = (st & STATE_BIT_3C0) != 0 && !isWater;
-
-    // Solid / non-air non-liquid: neighbour |0xC000 may set 0x4000, but we must
-    // NOT replace the block with liquid. Only air (type 0) or existing liquid.
-    if (!isWater && !isLava && type != 0) {
+        canHoldLiquid = true;
+    } else if (type != 0) {
         clearUpdate();
         return;
     }
+    (void)canHoldLiquid;
+
+    const bool isWater = (st & STATE_BIT_2000) != 0;
+    const bool isLava  = (st & STATE_BIT_3C0) != 0 && !isWater;
+    // Waterlog host: non-air type that still has FTW — keep type on write
+    const bool waterlogHost = (type != 0);
+
+    // Write liquid result: pure air → type 0; waterlog host keeps block type
+    auto writeLiquid = [&](unsigned short liquidNs, bool drying) {
+        if (drying) {
+            if (waterlogHost) {
+                unsigned short keep = (unsigned short)(st & ~STATE_LIQUID_ANY & ~STATE_BIT_4000);
+                SetCell(x, y, z, type, keep);
+            } else {
+                SetCell(x, y, z, 0, 0);
+            }
+            return;
+        }
+        if (waterlogHost) {
+            unsigned short base = (unsigned short)(st & ~STATE_LIQUID_ANY & ~STATE_BIT_4000);
+            unsigned short ns = (unsigned short)(base | (liquidNs & STATE_LIQUID_ANY)
+                                                | (liquidNs & 0xC000));
+            SetCell(x, y, z, type, ns);
+        } else {
+            SetCell(x, y, z, 0, liquidNs);
+        }
+    };
 
     static const int Hoff[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};
     static const FlowType OutF[4] = {FlowXP, FlowXN, FlowZP, FlowZN};
@@ -3130,7 +3215,7 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
         }
 
         if (newLevel >= 8) {
-            SetCell(x, y, z, 0, 0);
+            writeLiquid(0, true);
             for (int d = 0; d < 4; ++d) {
                 int ni = CoordToIndex(x + Hoff[d][0], y, z + Hoff[d][1]);
                 if (ni >= 0 && (cellStates[ni] & STATE_BIT_2000))
@@ -3147,8 +3232,7 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
             if (f8 == 0 || below < 0 || (IsFlowAllowed(below, FlowYP) & f8) == 0)
                 flowN = FindFlow(x, y, z, idx, 7 - newLevel);
         }
-        unsigned short ns = makeWater(newLevel, flowN);
-        SetCell(x, y, z, 0, ns);
+        writeLiquid(makeWater(newLevel, flowN), false);
         if (newLevel < 7)
             SpreadWater(x, y, z, newLevel);
         clearUpdate();
@@ -3187,7 +3271,7 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
         }
 
         if (newLevel >= 8) {
-            SetCell(x, y, z, 0, 0);
+            writeLiquid(0, true);
             for (int d = 0; d < 4; ++d) {
                 int ni = CoordToIndex(x + Hoff[d][0], y, z + Hoff[d][1]);
                 if (ni >= 0 && (cellStates[ni] & STATE_BIT_3C0) && !(cellStates[ni] & STATE_BIT_2000))
@@ -3204,8 +3288,7 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
                 if (fl) flowN = fl;
             }
         }
-        unsigned short ns = makeLava(newLevel, flowN);
-        SetCell(x, y, z, 0, ns);
+        writeLiquid(makeLava(newLevel, flowN), false);
         if (newLevel < 6)
             SpreadLava(x, y, z, newLevel);
         clearUpdate();

@@ -100,17 +100,15 @@ struct Material {
     uint8_t sizeW() const { return raw[0x18]; }
     uint8_t sizeH() const { return raw[0x19]; }
     uint8_t sizeL() const { return raw[0x1a]; }
-    uint8_t flowPerm(int flowType) const {
-        // blocks.txt only has FTL (+0x1b) and FTW (+0x1c).
-        // initDefault stores selIndex fragments at 0x1e/0x1f — NEVER treat as flow.
-        // FlowXP=0 → FTL; FlowXN=1 → FTW else FTL; Y/Z → FTL else FTW.
-        int ft = flowType % 6;
-        if (ft == 0) return raw[0x1b];
-        if (ft == 1) return raw[0x1c] ? raw[0x1c] : raw[0x1b];
-        // YP=2: prefer expanded 0x1d if LoadMaterials set it
-        if (ft == 2 && raw[0x1d]) return raw[0x1d];
-        return raw[0x1b] ? raw[0x1b] : raw[0x1c];
+    // kiloblocks: lightFlags=FTL (+0x1b), flowFlags=FTW (+0x1c).
+    // Water IsFlowAllowed uses flowFlags for ALL axes; light uses lightFlags.
+    uint8_t lightFlags() const { return raw[0x1b]; }
+    uint8_t flowFlags() const { return raw[0x1c]; }
+    uint8_t flowPerm(int /*flowType*/) const {
+        // Prefer FTW; fall back to FTL so air (both=1) still works.
+        return raw[0x1c] ? raw[0x1c] : raw[0x1b];
     }
+    bool allowsLiquid() const { return flowFlags() != 0 || lightFlags() != 0; }
     int16_t selIndex() const {
         return (int16_t)(raw[0x20] | (raw[0x21] << 8));
     }
