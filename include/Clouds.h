@@ -30,6 +30,7 @@ public:
     void UpdateMesh(float centerX, float centerZ);
     const MeshBuffer& GetMesh() const { return mesh_; }
     Texture& GetTexture() { return texture_; }
+    void InvalidateGL() { texture_.InvalidateGL(); }
     void Bind() { texture_.Bind(); }
 
 private:

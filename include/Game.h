@@ -133,6 +133,8 @@ public:
     void LeaveGameList();
     // Menu-state only: keep select_terrain visible, or fall back to HUD
     void EnsureStartupWorldSelectUI();
+    // After EGL context loss / ApplyUIMetrics panel reload
+    void RestoreUIAfterContextRecreate();
     void UpdateGameListUI();
     void InsertGame(int a, int b);
 

@@ -163,7 +163,10 @@ void GLApplication::OnCreateGLContext() {
             game_.SetScreenSize(ww, hh);
         }
     }
-    game_.ApplyUIMetrics();
+    game_.ApplyUIMetrics(); // preserves panel visibility; restores HUD/select if wiped
+    // Fonts may gain new sizes during metrics — upload again after UI reload
+    game_.GetFonts().EnsureAllUploaded();
+    hudFont_.GetTexture().EnsureUploaded();
     // Rebuild GPU meshes (VBOs invalid after context loss)
     regionMeshes_.clear();
     lightMap_.Init(game_.GetGrid());
@@ -190,6 +193,10 @@ void GLApplication::OnDeleteGLContext() {
     lavaPal_.InvalidateGL();
     hudFont_.GetTexture().InvalidateGL();
     game_.GetFonts().InvalidateGL();
+    // Sky/cloud textures were previously left with stale glIds → EnsureUploaded
+    // no-op'd after resume (if(glId_) return) and text/UI draws could bind junk.
+    skyBox_.InvalidateGL();
+    clouds_.InvalidateGL();
     ApplicationBase::OnDeleteGLContext();
 }
 

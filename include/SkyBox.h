@@ -42,6 +42,7 @@ public:
 
     Texture& SunTexture() { return sunTex_; }
     Texture& MoonTexture() { return moonTex_; }
+    void InvalidateGL() { sunTex_.InvalidateGL(); moonTex_.InvalidateGL(); }
     float SunScale() const { return sunScale_; }
     float MoonScale() const { return moonScale_; }
     float SkyObjectScale() const { return skyObjectScale_; }

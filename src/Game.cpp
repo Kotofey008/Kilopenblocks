@@ -23,6 +23,7 @@
 #include <cstring>
 #include <cstdio>
 #include <vector>
+#include <map>
 #include <strings.h> // strcasecmp
 
 // Memory buffer stream for EXPS header pack/unpack (used by list UI + save)
@@ -300,7 +301,14 @@ void Game::ApplyUIMetrics() {
     int w = screenW_ > 0 ? screenW_ : 800;
     int h = screenH_ > 0 ? screenH_ : 480;
     uiMetrics_.Init(w, h, screenSizeEnum_);
-    // Reload panels from design assets then scale once (ApplyMetrics is not idempotent)
+    // ApplyMetrics is not idempotent → reload design assets, but MUST preserve
+    // which panel was on screen. OnCreateGLContext calls this after every
+    // resume; previously all panels came back with visible=false → blank UI
+    // (text/HUD gone until user opened a menu and forced visibility again).
+    std::map<std::string, bool> wasVisible;
+    for (const auto& p : uiPanels_)
+        wasVisible[p.sceneName] = p.visible;
+
     if (!uiPanels_.empty()) {
         LoadUIPanelsFromScene();
         for (auto& p : uiPanels_) {
@@ -308,22 +316,59 @@ void Game::ApplyUIMetrics() {
             p.doc.ApplyMetrics(uiMetrics_);
             p.doc.SetGridData(&grid_);
             p.doc.ResolveAll((float)w, (float)h);
-            if (p.sceneName == "hud_ui") {
+            if (p.sceneName == "hud_ui")
                 hudLoaded_ = true;
-                // Do not clobber panel visibility here — EnterGameList / OpenMenu
-                // own which screens are up. Only ensure hud stays loaded.
-            } else if (p.sceneName == "menu_ui") {
+            else if (p.sceneName == "menu_ui")
                 menuLoaded_ = true;
-            } else {
-                // keep prior visibility if any
+            auto it = wasVisible.find(p.sceneName);
+            if (it != wasVisible.end() && it->second) {
+                p.visible = true;
+                p.doc.SetAllVisible(true);
             }
         }
     }
+    // If reload wiped everything (first metrics pass / unknown names), restore
+    // a sane screen from game state rather than leaving a blank framebuffer.
+    RestoreUIAfterContextRecreate();
     std::cout << "GameUIMetrics: enum=" << (int)screenSizeEnum_
               << " physical=" << w << "x" << h
               << " logicalW=" << uiMetrics_.logicalW
               << " button=" << uiMetrics_.buttonSize
               << " font=" << uiMetrics_.fontSize << std::endl;
+}
+
+void Game::RestoreUIAfterContextRecreate() {
+    // Called after EGL context rebuild / UI panel reload.
+    bool anyVisible = false;
+    for (const auto& p : uiPanels_) {
+        if (p.visible && p.loaded) {
+            anyVisible = true;
+            break;
+        }
+    }
+    if (anyVisible) {
+        SyncMenuOpenFromPanels();
+        return;
+    }
+
+    if (state_ == GameState::Playing) {
+        if (menuOpen_) {
+            // In-game pause / options — put main menu chrome back
+            OpenMenu();
+        } else {
+            SetPanelVisiblePattern("hud_*", true);
+            SetPanelVisiblePattern("menu_*", false);
+            SetPanelVisiblePattern("select_terrain_*", false);
+            SetPanelVisiblePattern("options_*", false);
+            menuOpen_ = false;
+            input_.SetMenuMode(false);
+        }
+    } else {
+        // Title / world pick
+        forceWorldSelect_ = true;
+        EnterGameList();
+        EnsureStartupWorldSelectUI();
+    }
 }
 
 void Game::SelectScreenSize(ScreenSizeEnum e) {
