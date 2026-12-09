@@ -2864,7 +2864,10 @@ Vector GridData::GetWaterFlowDirectionVec(const Vector& p) const {
 
 void GridData::SpreadWater(int x, int y, int z, int level) {
     // kiloblocks SpreadWater — wake only (set 0x4000)
+    // Horizontal: also WaterThresholdTest / MinWaterHeight so partial BH (BMT0)
+    // blocks whose floor is above this flow do not get woken.
     static const int Hoff[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};
+    int srcIdx = CoordToIndex(x, y, z);
     auto wake = [&](int ni, bool down) {
         if (ni < 0 || ni >= (int)cellTypes.size()) return;
         unsigned char t = cellTypes[ni];
@@ -2883,6 +2886,10 @@ void GridData::SpreadWater(int x, int y, int z, int level) {
         } else {
             ok = ((s & STATE_LIQUID_ANY) == 0 && level < 7)
               || ((s & STATE_BIT_2000) != 0 && level < LiquidLevel(s));
+            // Partial-height BMT0/stairs: flow must clear destination floor
+            // (kiloblocks WaterThresholdTest + MinWaterHeight).
+            if (ok && srcIdx >= 0 && !WaterThresholdTest(srcIdx, ni, level))
+                ok = false;
         }
         if (!ok) return;
         if ((s & STATE_BIT_4000) == 0)
@@ -2896,6 +2903,7 @@ void GridData::SpreadWater(int x, int y, int z, int level) {
 
 void GridData::SpreadLava(int x, int y, int z, int level) {
     static const int Hoff[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};
+    int srcIdx = CoordToIndex(x, y, z);
     auto isLava = [](unsigned short s) {
         return (s & STATE_BIT_3C0) != 0 && (s & STATE_BIT_2000) == 0;
     };
@@ -2917,6 +2925,8 @@ void GridData::SpreadLava(int x, int y, int z, int level) {
         } else {
             ok = ((s & STATE_LIQUID_ANY) == 0 && level < 6)
               || (lava && level < LiquidLevel(s));
+            if (ok && srcIdx >= 0 && !WaterThresholdTest(srcIdx, ni, level))
+                ok = false;
         }
         if (!ok) return;
         if ((s & STATE_BIT_4000) == 0)
@@ -3138,6 +3148,15 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
         level = LiquidLevel(st);
     }
 
+    // kiloblocks minH = current MinWaterHeight — gates feed onto partial BH
+    int minH = 0;
+    int selfWaterLevel = 0;
+    if (!materials.empty() && type < materials.size()) {
+        const Material& selfM = materials[type];
+        minH = MinWaterHeight(selfM.raw[0x01], selfM.raw[0x03], st);
+        selfWaterLevel = (int)selfM.raw[0x04];
+    }
+
     for (int d = 0; d < 4; ++d) {
         int nx = x + Hoff[d][0], nz = z + Hoff[d][1];
         int ni = CoordToIndex(nx, y, nz);
@@ -3150,10 +3169,22 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
         bool neighLava  = (s & STATE_BIT_3C0) != 0 && !neighWater;
         int nl = LiquidLevel(s);
 
+        // kiloblocks feed height gate (UpdateOneWaterState):
+        //   accept if nl <= self.waterLevel OR minH <= neigh.MinWaterHeight
+        // Bottom slab (BH=8 → minH≈8, waterLevel≈3): only near-source levels
+        // can flood the top of the slab; weaker flow is blocked by the solid.
+        int neighMinH = 0;
+        if (!materials.empty() && cellTypes[ni] < materials.size()) {
+            const Material& nm = materials[cellTypes[ni]];
+            neighMinH = MinWaterHeight(nm.raw[0x01], nm.raw[0x03], s);
+        }
+        bool heightOk = (nl <= selfWaterLevel) || (minH <= neighMinH);
+
         if (kind == 0 || kind == 1) {
             if (neighWater) {
                 bool ok = (nl == 0);
                 if (!ok && nl != 7 && cannotFall(ni, nx, y, nz)) ok = true;
+                if (ok && !heightOk) ok = false;
                 if (ok) {
                     if (nl == 0) ++sourceNeigh;
                     if (nl < minLevel) minLevel = nl;
@@ -3169,6 +3200,7 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
                 if (nl >= 6) continue;
                 bool ok = (nl == 0);
                 if (!ok && cannotFall(ni, nx, y, nz)) ok = true;
+                if (ok && !heightOk) ok = false;
                 if (ok) {
                     if (nl == 0) ++sourceNeigh;
                     if (nl < minLevel) minLevel = nl;
