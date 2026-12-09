@@ -32,7 +32,19 @@ int LightRules::Opacity(const GridData& grid, unsigned char type, unsigned short
     if (!m) return 15;
     int L = SignedL(m);
     uint8_t mbi = m->prop02();
-    uint8_t cls = m->prop01();
+    uint8_t cls = m->prop01(); // BMT
+    // kiloblocks lightFlags (blocks.txt FTL → Material +0x1b):
+    //   bit0 = light passes  bit1 = source  bit2 = face emits  bit3 = partial
+    // Binary uses IsFlowAllowed(*, FLOW_LIGHT) with lightFlags; our LightMap is a
+    // scalar BFS, so FTL must drive opacity. Old code ignored FTL and returned 15
+    // for every Col=1 cell → slabs/stairs/doors/fences cast solid column shadows.
+    uint8_t lf = m->lightFlags(); // FTL
+    if ((lf & 1) != 0) {
+        if ((lf & 8) != 0 || cls == 5 || cls == 6 || cls == 7 || cls == 9 || cls == 10
+            || (cls == 0 && m->height() > 0 && m->height() < 16))
+            return 1; // soft step, not full occlude
+        return 0;
+    }
     if (L > 0) return 0;
     if (L < 0) {
         int absL = -L;
