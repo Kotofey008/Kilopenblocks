@@ -20,8 +20,12 @@ int LightRules::SignedL(const Material* m) {
 }
 
 int LightRules::Opacity(const GridData& grid, unsigned char type, unsigned short state) {
+    // World liquids are type 0 + state (same as binary/kiloblocks).
+    // Water absorbs (op 2); lava is a light source — no absorption penalty here
+    // (emission is applied in EmissionAt). Waterlogged solids still use mat path.
     if (type == 0) {
-        if ((state & GridData::STATE_BIT_2000) != 0) return 2;
+        if ((state & GridData::STATE_BIT_2000) != 0) return 2; // water
+        // pure lava or air
         return 0;
     }
     const Material* m = grid.GetMaterial((int)type);
@@ -60,6 +64,11 @@ int LightRules::Emission(const GridData& grid, unsigned char type) {
 int LightRules::EmissionAt(const GridData& grid, int wx, int wy, int wz) {
     int cidx = grid.CoordToIndex(wx, wy, wz);
     if (cidx < 0) return 0;
+    unsigned short st = (cidx < (int)grid.cellStates.size()) ? grid.cellStates[cidx] : 0;
+    // kiloblocks GridDataLight: lava state → value 0xff (block light 15)
+    // Applies to pure lava (type 0) and lavalogged solids alike.
+    if (GridData::IsLavaFluidState(st))
+        return 15;
     return Emission(grid, grid.cellTypes[cidx]);
 }
 

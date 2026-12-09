@@ -180,7 +180,8 @@ void GridData::SetCell(int x, int y, int z, unsigned char type, unsigned short s
         }
 
         // Light dirty once at edit. Torch radius 15; plain solid/sky only ±1 column.
-        if (typeChanged || bit2000Changed) {
+        // bit3c0Changed: lava appear/disappear must re-emit (world lava is type 0 + state).
+        if (typeChanged || bit2000Changed || bit3c0Changed) {
             int emit = 0;
             if (const Material* m = GetMaterial((int)type)) {
                 int L = (int)(int8_t)m->sizeL();
@@ -192,6 +193,9 @@ void GridData::SetCell(int x, int y, int z, unsigned char type, unsigned short s
                     if (L > 0) emit = L > emit ? L : emit;
                 }
             }
+            // kiloblocks: lava state → block light 15
+            if (IsLavaFluidState(newState) || IsLavaFluidState(oldState))
+                emit = 15;
             // Mesh remesh for lit columns happens when light nibbles change
             // (LightMap::RunUpdate → MarkRegionDirty). Do not pre-dirty ±16
             // region grid here — that + sync prop was the torch-toggle lag spike.
