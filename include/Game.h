@@ -131,7 +131,9 @@ public:
     void CreateElement();       // "Game CreateElement" — create new terrain
     void EnterGameList();
     void LeaveGameList();
-    // Menu-state only: keep select_terrain visible, or fall back to HUD
+    // Title screen (start_ui): Select Terrain | New Terrain
+    void ShowStartScreen();
+    // Menu-state: keep start_ui / open sub-menu, or fall back to HUD
     void EnsureStartupWorldSelectUI();
     // After EGL context loss / ApplyUIMetrics panel reload
     void RestoreUIAfterContextRecreate();
