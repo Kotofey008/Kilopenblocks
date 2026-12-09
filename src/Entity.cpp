@@ -930,6 +930,13 @@ void EntityPlayer::AddOrDeleteBlock(bool deleteMode, unsigned char placeType, bo
         // Gameplay place uses THIS path (not GridData::PlaceBlock) — merge is mandatory
         // or a lone liquid source is overwritten and only refilled from neighbours later.
         grid_->MergeLiquidFromCell(writeType, pendingState_, addIdx);
+        // LavaBurns: place into lava → type 0, keep lava state (block never stays logged)
+        if (GridData::IsLavaFluidState(pendingState_) && GridData::LavaBurns(writeType)) {
+            pendingType_ = 0;
+            // keep liquid bits; clear non-liquid orient from solid
+            pendingState_ = (unsigned short)((pendingState_ & GridData::STATE_LIQUID_ANY)
+                                             | 0xC000 | GridData::STATE_BIT_4000);
+        }
     }
     // Binary always sets mode from sau: confirm again with ghidra:
     // *(this+0x11c) = 2 - (uint)(local_2d == false);

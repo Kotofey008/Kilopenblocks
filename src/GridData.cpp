@@ -1745,6 +1745,17 @@ static void SetLiquidStateMerge(GridData& g, unsigned char dstType, unsigned sho
     outState = (unsigned short)(outState | (srcState & 0x3fc0));
 }
 
+// kiloblocks GridDataWater LavaBurns — types destroyed by lava (leave pure liquid)
+bool GridData::LavaBurns(unsigned char type) {
+    switch (type) {
+    case 10: case 13: case 14: case 20: case 26: case 27: case 29: case 37:
+    case 76: case 77: case 85: case 119: case 120: case 121:
+        return true;
+    default:
+        return false;
+    }
+}
+
 void GridData::MergeLiquidFromCell(unsigned char placeType, unsigned short& outState,
                                    int cellIndex) const {
     if (cellIndex < 0 || cellIndex >= (int)cellTypes.size()) return;
@@ -1970,6 +1981,11 @@ bool GridData::PlaceBlock(const GridDataTraceResult& tr, unsigned char blockType
         // SetLiquidState merge from destination cell (binary end of ConfigureState)
         if (idx >= 0)
             MergeLiquidFromCell(placeType, state, idx);
+        // LavaBurns on place into lava: solid never persists, only pure lava remains
+        if (IsLavaFluidState(state) && LavaBurns(writeType)) {
+            writeType = 0;
+            state = (unsigned short)((state & STATE_LIQUID_ANY) | 0xC000 | STATE_BIT_4000);
+        }
     }
     int wx = originX + lx, wy = originY + ly, wz = originZ + lz;
     SetCell(wx, wy, wz, writeType, state);
@@ -2938,15 +2954,20 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
 
     const bool isWater = (st & STATE_BIT_2000) != 0;
     const bool isLava  = (st & STATE_BIT_3C0) != 0 && !isWater;
+    // kiloblocks: lavaTick_ && LavaBurns(t) → newType = 0 (block gone, liquid remains)
+    unsigned char writeType = type;
+    if (isLava && lavaTick_ && LavaBurns(type))
+        writeType = 0;
     // Waterlog host: non-air type that still has FTW — keep type on write
-    const bool waterlogHost = (type != 0);
+    // Burned hosts are not hosts: type becomes 0 with lava state only.
+    const bool waterlogHost = (writeType != 0);
 
     // Write liquid result: pure air → type 0; waterlog host keeps block type
     auto writeLiquid = [&](unsigned short liquidNs, bool drying) {
         if (drying) {
             if (waterlogHost) {
                 unsigned short keep = (unsigned short)(st & ~STATE_LIQUID_ANY & ~STATE_BIT_4000);
-                SetCell(x, y, z, type, keep);
+                SetCell(x, y, z, writeType, keep);
             } else {
                 SetCell(x, y, z, 0, 0);
             }
@@ -2956,7 +2977,7 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
             unsigned short base = (unsigned short)(st & ~STATE_LIQUID_ANY & ~STATE_BIT_4000);
             unsigned short ns = (unsigned short)(base | (liquidNs & STATE_LIQUID_ANY)
                                                 | (liquidNs & 0xC000));
-            SetCell(x, y, z, type, ns);
+            SetCell(x, y, z, writeType, ns);
         } else {
             SetCell(x, y, z, 0, liquidNs);
         }

@@ -225,6 +225,8 @@ public:
     void MergeLiquidFromCell(unsigned char placeType, unsigned short& outState, int cellIndex) const;
     // Wake liquid neighbours after place/waterlog (SpreadWater/Lava + 0x4000)
     void ScheduleLiquidAfterPlace(int wx, int wy, int wz, unsigned short state);
+    // kiloblocks LavaBurns — leaves/flowers/cane/grass etc. destroyed by lava → type 0
+    static bool LavaBurns(unsigned char type);
     void GetCellSelectionBox(int cellIndex, Vector& outMin, Vector& outMax);
     // GetCellCollisionBoxArray @ 0x8xx — up to 4 world-space AABBs for physics.
     // Returns count written to outMins/outMaxs (arrays of size >= 4).
