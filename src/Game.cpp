@@ -538,6 +538,7 @@ void Game::OpenMenu() {
 
     // start.scene hud_menu message: hud_* SetVisible 0; menu_* SetVisible 1
     SetPanelVisiblePattern("hud_*", false);
+    SetPanelVisiblePattern("start_*", false);
     SetPanelVisiblePattern("menu_*", true);
     SetPanelVisiblePattern("new_terrain_*", false);
     SetPanelVisiblePattern("full_version_*", false);
@@ -1471,11 +1472,15 @@ void Game::LeaveGameList() {
     SetPanelVisiblePattern("select_terrain_*", false);
     SetPanelVisiblePattern("terrain_info_*", false);
     SetPanelVisiblePattern("delete_terrain_*", false);
-    // Outside a world: return to title start_ui (Select | New).
-    if (state_ != GameState::Playing) {
-        ShowStartScreen();
+    SetPanelVisiblePattern("new_terrain_*", false);
+    SetPanelVisiblePattern("terrain_options_*", false);
+    // Playing → in-game pause menu (menu_ui). Title (!Playing) → start_ui.
+    // Never dump a mid-play player onto the cold-start title screen.
+    if (state_ == GameState::Playing) {
+        OpenMenu();
         return;
     }
+    ShowStartScreen();
 }
 
 void Game::EnterGameList() {

@@ -293,7 +293,7 @@ UISceneObject
   RenderInCamera:Integer = 1
   FileName:String = "Screen/ui/menu_new_terrain.txt"
   ElementClickedMessage.Size:Integer = 4
-  ElementClickedMessage[0]:String = "frame*;ClearInput;start_* SetVisible 1;terrain_options_* SetVisible 0;new_terrain_* SetVisible 0"
+  ElementClickedMessage[0]:String = "frame*;ClearInput;new_terrain_* SetVisible 0;terrain_options_* SetVisible 0;Game Call LeaveGameList"
   ElementClickedMessage[1]:String = "terrain_type;Game Call UpdateTerrainType"
   ElementClickedMessage[2]:String = "terrain_options;ClearInput;menu_* SetVisible 0;terrain_options_* SetVisible 1;new_terrain_* SetVisible 0;start_* SetVisible 0"
   ElementClickedMessage[3]:String = "terrain_create;ClearInput;menu_* SetVisible 0;terrain_options_* SetVisible 0;new_terrain_* SetVisible 0;start_* SetVisible 0;Game CreateElement"
@@ -369,7 +369,7 @@ UISceneObject
   RenderInCamera:Integer = 1
   FileName:String = "Screen/ui/menu_select_terrain.txt"
   ElementClickedMessage.Size:Integer = 5
-  ElementClickedMessage[0]:String = "frame*;ClearInput;start_* SetVisible 1;select_terrain_* SetVisible 0;terrain_info_* SetVisible 0;Game Call LeaveGameList"
+  ElementClickedMessage[0]:String = "frame*;ClearInput;select_terrain_* SetVisible 0;terrain_info_* SetVisible 0;Game Call LeaveGameList"
   ElementClickedMessage[1]:String = "file;ClearInput;menu_* SetVisible 0;select_terrain_* SetVisible 0;terrain_info_* SetVisible 1;start_* SetVisible 0"
   ElementClickedMessage[2]:String = "play;ClearInput;Game Play;Game Call LeaveGameList;hud_* SetVisible 1;menu_* SetVisible 0;select_terrain_* SetVisible 0;terrain_info_* SetVisible 0;start_* SetVisible 0"
   ElementClickedMessage[3]:String = "prev;Game SelectElement 0"
