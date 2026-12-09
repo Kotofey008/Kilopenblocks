@@ -237,23 +237,19 @@ void Game::InitUI() {
     menuOpen_ = true;
     state_ = GameState::Menu;
 
-    // Binary startup: if saves exist but no valid "current" world → modal select_terrain
-    // (cannot dismiss to empty intermediate world). currentGame==100 means "none".
+    // Cold start: never land on main-menu material palette (menu_mtl_*) or HUD.
+    // Original Exploration shows Select Terrain whenever any save exists; the
+    // main menu with block slots is only for "no worlds yet" / explicit Back.
+    // game.dat currentGame is remembered for list highlight, not for skipping
+    // the world list (previously currentValid → menu_ui with palette only).
     int nSaves = ScanSaveSlots();
-    bool currentValid = false;
-    if (activeSaveSlot_ >= 0 && activeSaveSlot_ < 64 && activeSaveSlot_ != 100) {
-        char path[512];
-        GetSaveName(path, "save%02d.dat", activeSaveSlot_);
-        FILE* f = std::fopen(path, "rb");
-        if (f) { std::fclose(f); currentValid = true; }
-    }
-    if (nSaves > 0 && !currentValid) {
+    if (nSaves > 0) {
         forceWorldSelect_ = true;
         EnterGameList();
-        GAME_LOGI("InitUI: forced select_terrain (%d saves, no valid current)", nSaves);
+        GAME_LOGI("InitUI: select_terrain (%d saves, slot hint=%d)", nSaves, activeSaveSlot_);
     } else {
         forceWorldSelect_ = false;
-        GAME_LOGI("InitUI: main menu (saves=%d currentValid=%d)", nSaves, currentValid ? 1 : 0);
+        GAME_LOGI("InitUI: main menu (no saves yet)");
     }
 }
 
@@ -369,6 +365,16 @@ bool Game::MatchNamePattern(const std::string& name, const std::string& pattern)
 }
 
 void Game::SetPanelVisiblePattern(const std::string& pattern, bool visible) {
+    // Outside Playing, DSL from menu.txt (frame* / menu_mtl_*) would do
+    // "hud_* SetVisible 1; menu_* SetVisible 0" and leave the player on the
+    // skybox with the block palette HUD — block that path.
+    if (state_ != GameState::Playing && visible) {
+        if (MatchNamePattern("hud_ui", pattern) || pattern == "hud_*" ||
+            pattern == "hud_ui" ||
+            (pattern.size() >= 4 && pattern.compare(0, 4, "hud_") == 0)) {
+            return;
+        }
+    }
     for (auto& p : uiPanels_) {
         if (MatchNamePattern(p.sceneName, pattern)) {
             p.visible = visible;
