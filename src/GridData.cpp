@@ -3298,8 +3298,15 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
                 if (ni >= 0 && (cellStates[ni] & STATE_BIT_2000))
                     SetState(ni, (unsigned short)(cellStates[ni] | STATE_BIT_4000));
             }
-            if (below >= 0 && (cellStates[below] & STATE_BIT_2000))
-                SetState(below, (unsigned short)(cellStates[below] | STATE_BIT_4000));
+            // Always wake below on dry-out so a 1×1 shaft continues settling
+            if (below >= 0) {
+                unsigned char bt = cellTypes[below];
+                bool can = (bt == 0);
+                if (!can && !materials.empty() && bt < materials.size())
+                    can = materials[bt].flowFlags() != 0;
+                if (can)
+                    SetState(below, (unsigned short)(cellStates[below] | STATE_BIT_4000));
+            }
             return;
         }
 
@@ -3312,7 +3319,20 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
         writeLiquid(makeWater(newLevel, flowN), false);
         if (newLevel < 7)
             SpreadWater(x, y, z, newLevel);
-        clearUpdate();
+        // Dead-end / drying: no waterAbove and no horizontal feed (minLevel>=7).
+        // Old path always clearUpdate() → level 1..7 stuck forever in a 1×1 pit
+        // until a neighbour SetCell re-sets 0x4000 (break adjacent block).
+        // Keep scheduled until empty or a new feed arrives.
+        bool deadEndDrying = (newLevel > 0 && newLevel < 8
+                              && !waterAbove && minLevel >= 7
+                              && !(wasSource || (isWater && LiquidLevel(st) == 0 && newLevel == 0)));
+        if (deadEndDrying) {
+            unsigned short s = cellStates[idx];
+            if ((s & STATE_BIT_4000) == 0)
+                SetState(idx, (unsigned short)(s | STATE_BIT_4000));
+        } else {
+            clearUpdate();
+        }
         return;
     }
 
@@ -3368,7 +3388,16 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
         writeLiquid(makeLava(newLevel, flowN), false);
         if (newLevel < 6)
             SpreadLava(x, y, z, newLevel);
-        clearUpdate();
+        bool lavaDeadEnd = (newLevel > 0 && newLevel < 8
+                            && !lavaAbove && minLevel >= 6
+                            && !(wasSource && newLevel == 0));
+        if (lavaDeadEnd) {
+            unsigned short s = cellStates[idx];
+            if ((s & STATE_BIT_4000) == 0)
+                SetState(idx, (unsigned short)(s | STATE_BIT_4000));
+        } else {
+            clearUpdate();
+        }
         return;
     }
 
