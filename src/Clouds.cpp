@@ -116,14 +116,6 @@ void Clouds::UpdateMesh(float centerX, float centerZ) {
 
             uint8_t cr, cg, cb;
             GetCellRGB(mx, mz, cr, cg, cb);
-            uint32_t r8 = (uint32_t)(cr * s + 0.5f);
-            uint32_t g8 = (uint32_t)(cg * s + 0.5f);
-            uint32_t b8 = (uint32_t)(cb * s + 0.5f);
-            if (r8 > 255) r8 = 255;
-            if (g8 > 255) g8 = 255;
-            if (b8 > 255) b8 = 255;
-            // GL color pointer is RGBA bytes in LE uint32 → R | G<<8 | B<<16 | A<<24
-            uint32_t col = (0xFFu << 24) | (b8 << 16) | (g8 << 8) | r8;
 
             float u, v;
             PixelUV(mx, mz, u, v);
@@ -139,7 +131,26 @@ void Clouds::UpdateMesh(float centerX, float centerZ) {
             bool zp = !Occupied(mx, mz + 1);
             bool zn = !Occupied(mx, mz - 1);
 
-            auto quad = [&](float ax, float ay, float az, float bx, float by, float bz,
+            // Per-face shade (binary / classic cloud volume look).
+            // Old path used one vertex color for every face → flat slabs and
+            // solid-color fog when the camera is inside the cloud layer.
+            //   top    1.00  (sky-facing)
+            //   sides  0.80  (XP/XN/ZP/ZN — slight direction bias below)
+            //   bottom 0.60  (self-shadow)
+            auto faceCol = [&](float faceScale) -> uint32_t {
+                float m = s * faceScale;
+                uint32_t r8 = (uint32_t)(cr * m + 0.5f);
+                uint32_t g8 = (uint32_t)(cg * m + 0.5f);
+                uint32_t b8 = (uint32_t)(cb * m + 0.5f);
+                if (r8 > 255) r8 = 255;
+                if (g8 > 255) g8 = 255;
+                if (b8 > 255) b8 = 255;
+                // GL color pointer is RGBA bytes in LE uint32 → R | G<<8 | B<<16 | A<<24
+                return (0xFFu << 24) | (b8 << 16) | (g8 << 8) | r8;
+            };
+
+            auto quad = [&](uint32_t col,
+                            float ax, float ay, float az, float bx, float by, float bz,
                             float cx_, float cy, float cz_, float dx_, float dy, float dz_) {
                 PCT1Vertex verts[4] = {
                     {ax, ay, az, col, u, v},
@@ -150,12 +161,14 @@ void Clouds::UpdateMesh(float centerX, float centerZ) {
                 mesh_.PushQuad(verts);
             };
 
-            quad(x0,y1,z0, x1,y1,z0, x1,y1,z1, x0,y1,z1);
-            quad(x0,y0,z1, x1,y0,z1, x1,y0,z0, x0,y0,z0);
-            if (xp) quad(x1,y0,z0, x1,y0,z1, x1,y1,z1, x1,y1,z0);
-            if (xn) quad(x0,y0,z1, x0,y0,z0, x0,y1,z0, x0,y1,z1);
-            if (zp) quad(x0,y0,z1, x1,y0,z1, x1,y1,z1, x0,y1,z1);
-            if (zn) quad(x1,y0,z0, x0,y0,z0, x0,y1,z0, x1,y1,z0);
+            // Top (YP) / bottom (YN)
+            quad(faceCol(1.00f), x0,y1,z0, x1,y1,z0, x1,y1,z1, x0,y1,z1);
+            quad(faceCol(0.60f), x0,y0,z1, x1,y0,z1, x1,y0,z0, x0,y0,z0);
+            // Sides — small axis bias so adjacent walls read as volume, not a sheet
+            if (xp) quad(faceCol(0.80f), x1,y0,z0, x1,y0,z1, x1,y1,z1, x1,y1,z0);
+            if (xn) quad(faceCol(0.72f), x0,y0,z1, x0,y0,z0, x0,y1,z0, x0,y1,z1);
+            if (zp) quad(faceCol(0.76f), x0,y0,z1, x1,y0,z1, x1,y1,z1, x0,y1,z1);
+            if (zn) quad(faceCol(0.68f), x1,y0,z0, x0,y0,z0, x0,y1,z0, x1,y1,z0);
         }
     }
 }
