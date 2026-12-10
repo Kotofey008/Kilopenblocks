@@ -244,6 +244,8 @@ public:
     bool IsActiveCellType(unsigned char blockType) const;
     void Invalidate();
     void MarkModifiedRegions();
+    // Public: Game marks resident columns after LoadWorld / Generate so meshes rebuild.
+    void MarkColumnAndNeighborsDirty(int worldX, int worldZ);
     bool MeshesDirty() const { return meshesDirty_; }
     void ClearMeshesDirty() { meshesDirty_ = false; }
     void UpdateWater(int maxSteps = 64);
@@ -530,7 +532,6 @@ private:
     };
 
     void SyncHierarchyColumn(int rx, int rz);
-    void MarkColumnAndNeighborsDirty(int worldX, int worldZ);
 
     StorageFile* storage_ = nullptr;
     std::unique_ptr<StorageFile> ownedStorage_;
