@@ -62,10 +62,14 @@ protected:
 
     EntitySet* set_ = nullptr;
     GridData* grid_ = nullptr;
+    // Binary LocalBBox is relative to position_ (entity origin ≈ eye):
+    //   Min.y≈-1.5 feet, Max.y≈0.25 head. Collision uses origin+local offsets.
     Vector position_{0, 0, 0};
+    float FeetY() const { return position_.y + (size_.y > 0.f ? -(size_.y - 0.25f) : 0.f); }
     Vector velocity_{0, 0, 0};
     // AABB size from LocalBBox (width, height, depth)
     Vector size_{0.49f, 1.75f, 0.49f};
+    float bboxMinY_ = -1.5f;
     bool onGround_ = false;
     float stepSize_ = 0.501f;
     float smallStepSize_ = 0.062625f;

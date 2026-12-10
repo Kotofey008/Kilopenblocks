@@ -989,6 +989,8 @@ void Game::Play(int slot) {
     // them in (kiloblocks FillRegions: LoadChunk miss → generator → SaveChunk).
     header_ = GameHeader();
     headerLoaded_ = false; // SpawnPlayer uses generator start, not a stale pose
+    header_.position[0] = header_.position[1] = header_.position[2] = 0.f;
+    header_.xRotation = header_.yRotation = 0.f;
 
     // Pull latest More… slider values BEFORE reading size / Init generators.
     // Update* used to only refresh labels — members stayed at defaults.
@@ -1218,8 +1220,10 @@ void Game::SpawnPlayer() {
         if (isSolid(x, y, z)) ++y;
         while (y < maxY && (isSolid(x, y, z) || isSolid(x, y + 1, z))) ++y;
 
+        // Surface scan yields FEET cell Y. Binary entity origin is LocalBBox
+        // origin (≈ eye): position.y = feetY - LocalBBox.Min.y (= feet + 1.5).
         px = (float)x + 0.5f;
-        py = (float)y;
+        py = (float)y; // feet for now; convert after ApplyPlayerSetConfig
         pz = (float)z + 0.5f;
         yaw = 0.f;
         pitch = 0.f;
@@ -1231,16 +1235,24 @@ void Game::SpawnPlayer() {
     }
     player_->SetGrid(&grid_);
     playerSet_.ApplyToLocalPlayer();
+    if (!fromHeader) {
+        // Convert feet → entity origin using scene LocalBBox.Min.y
+        float bboxMinY = -1.5f;
+        if (scene_.playerSet.present)
+            bboxMinY = scene_.playerSet.localBBoxMin.y;
+        py = py - bboxMinY; // feet + 1.5 when Min.y = -1.5
+    }
     player_->SetPosition(Vector(px, py, pz));
     // Binary xRotation↔pitch, yRotation↔yaw
     player_->SetYawPitch(yaw, pitch);
-    player_->Init();
+    player_->Init(); // clears residual velocity from previous world
     // Keep header_ in sync so first pause saves the spawn pose for new worlds
     header_.position[0] = px;
     header_.position[1] = py;
     header_.position[2] = pz;
     header_.xRotation = pitch;
     header_.yRotation = yaw;
+    header_.magic = GameHeader::kMagic;
     // Camera projection from start.scene Camera section (not hard-coded 70/0.1/256)
     if (scene_.camera.present) {
         camera_.SetPerspective(scene_.camera.fieldOfView, 1.777f, scene_.camera.nearPlane);
