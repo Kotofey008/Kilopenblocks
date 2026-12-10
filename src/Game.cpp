@@ -905,6 +905,18 @@ void Game::Play(int slot) {
                 int tt = header_.terrainType;
                 if (tt < 0 || tt >= (int)TerrainType::Count) tt = (int)TerrainType::Earth;
                 SelectTerrainType((TerrainType)tt);
+                // EXPS groundLevel / flyingBlocks drive on-demand column gen.
+                // Without this, stream seams use UI defaults (0.5) → empty/mismatch
+                // chunks next to original columns; type can also "drift" on re-save.
+                flatGroundLevel_ = header_.groundLevel;
+                testGroundLevel_ = header_.groundLevel;
+                testFlyingBlocks_ = header_.flyingBlocks;
+                if (flatGroundLevel_ < 0.f) flatGroundLevel_ = 0.f;
+                if (flatGroundLevel_ > 1.f) flatGroundLevel_ = 1.f;
+                if (testGroundLevel_ < 0.f) testGroundLevel_ = 0.f;
+                if (testGroundLevel_ > 1.f) testGroundLevel_ = 1.f;
+                if (testFlyingBlocks_ < 0.f) testFlyingBlocks_ = 0.f;
+                if (testFlyingBlocks_ > 1.f) testFlyingBlocks_ = 1.f;
                 if (header_.timeOfDay > 0)
                     worldTimeMs_ = header_.timeOfDay;
             }
@@ -919,7 +931,8 @@ void Game::Play(int slot) {
                 int64_t seed = 0;
                 int tidx = terrainSizeIndex_;
                 if (tidx < 0) tidx = 0;
-                if (headerLoaded_ && header_.seed != 0)
+                // Prefer EXPS seed always when header present (0 is valid)
+                if (headerLoaded_)
                     seed = (int64_t)header_.seed;
                 else
                     seed = (int64_t)slot * 0x1234ABCDLL + (int64_t)tidx * 0x9E3779B1LL;
@@ -929,6 +942,16 @@ void Game::Play(int slot) {
                 genEarth_.Init(grid_, seed);
                 genShore_.Init(grid_, seed);
                 grid_.SetStreamGenerator(&Game::StreamGenThunk, this);
+            }
+            // Loaded columns may have region.dirty cleared by InitRegions/AllocateResident
+            // order — mark resident so meshes rebuild (esp. after GL context loss).
+            {
+                int rxCount = (grid_.sizeX + 15) / 16;
+                int rzCount = (grid_.sizeZ + 15) / 16;
+                for (int rz = 0; rz < rzCount; ++rz)
+                    for (int rx = 0; rx < rxCount; ++rx)
+                        grid_.MarkColumnAndNeighborsDirty(grid_.originX + rx * 16,
+                                                          grid_.originZ + rz * 16);
             }
             SpawnPlayer();
             if (headerLoaded_ && (header_.flags & 1))
@@ -1004,6 +1027,12 @@ void Game::Play(int slot) {
 
     int64_t seed = (int64_t)slot * 0x1234ABCDLL + (int64_t)tidx * 0x9E3779B1LL;
     worldSeed_ = seed;
+    // Stamp EXPS fields so first UpdateAndSaveGameHeader matches generator Init
+    header_.terrainType = (int)terrainType_;
+    header_.seed = (uint64_t)seed;
+    header_.groundLevel = (terrainType_ == TerrainType::Flat) ? flatGroundLevel_
+                        : (terrainType_ == TerrainType::Test) ? testGroundLevel_ : 0.5f;
+    header_.flyingBlocks = (terrainType_ == TerrainType::Test) ? testFlyingBlocks_ : 0.f;
     genTest_.Init(grid_, seed, testGroundLevel_, testFlyingBlocks_);
     genFlat_.Init(grid_, seed, flatGroundLevel_);
     genEarth_.Init(grid_, seed);
@@ -1022,6 +1051,17 @@ void Game::Play(int slot) {
     }
     grid_.SetBatchFlag(0);
     grid_.SyncHierarchyFromStates();
+    // Generate used SetCell under batchFlag — region dirty may be incomplete.
+    // Force every resident XZ column dirty so EnsureRegionMeshes builds geometry
+    // (Test/partial windows showed solid physics but empty mesh until a neighbour edit).
+    {
+        int rxCount = (grid_.sizeX + 15) / 16;
+        int rzCount = (grid_.sizeZ + 15) / 16;
+        for (int rz = 0; rz < rzCount; ++rz)
+            for (int rx = 0; rx < rxCount; ++rx)
+                grid_.MarkColumnAndNeighborsDirty(grid_.originX + rx * 16,
+                                                  grid_.originZ + rz * 16);
+    }
 
     if (grid_.OpenStorage(savePath, true)) {
         // EXPS header first, then column objects (3rd-party order)
@@ -3153,6 +3193,14 @@ void Game::UpdateAndSaveGameHeader() {
         hdr.maxZ = grid_.originZ + grid_.sizeZ;
     }
     hdr.terrainType = (int)terrainType_;
+    // Persist generator sliders so reload/stream matches create (EXPS fields).
+    if (terrainType_ == TerrainType::Flat)
+        hdr.groundLevel = flatGroundLevel_;
+    else if (terrainType_ == TerrainType::Test)
+        hdr.groundLevel = testGroundLevel_;
+    else
+        hdr.groundLevel = 0.5f;
+    hdr.flyingBlocks = (terrainType_ == TerrainType::Test) ? testFlyingBlocks_ : 0.f;
     hdr.seed = (uint64_t)worldSeed_;
     hdr.timeOfDay = worldTimeMs_;
     hdr.timeShift = worldTimeMs_;
