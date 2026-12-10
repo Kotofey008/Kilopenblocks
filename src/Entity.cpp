@@ -63,18 +63,16 @@ static bool AabbOverlap(float ax0, float ay0, float az0, float ax1, float ay1, f
 bool Entity::CheckGround() {
     if (!grid_) { onGround_ = false; return false; }
 
-    // Binary LocalBBox is relative to position_ (entity origin ≈ eye):
-    // feet at position.y + bboxMinY_ (typically -1.5). Probe 1mm under feet.
+    // position_ = feet (world). Probe 1mm under the feet footprint.
     const float kGroundEps = 0.001f;
     const float halfW = size_.x * 0.5f;
     const float halfD = size_.z * 0.5f;
-    const float feetY = position_.y + bboxMinY_;
     const float px0 = position_.x - halfW;
     const float px1 = position_.x + halfW;
     const float pz0 = position_.z - halfD;
     const float pz1 = position_.z + halfD;
-    const float py0 = feetY - kGroundEps;
-    const float py1 = feetY;
+    const float py0 = position_.y - kGroundEps;
+    const float py1 = position_.y;
 
     const int ix0 = (int)std::floor(px0);
     const int ix1 = (int)std::floor(px1 - 1e-6f);
@@ -106,12 +104,12 @@ bool Entity::CheckGround() {
 
 bool Entity::CollidesAt(const Vector& pos) const {
     if (!grid_) return false;
-    // AABB = pos + LocalBBox (origin ≈ eye, not feet).
+    // position = feet; AABB grows upward by size_.y (body height).
     const float halfW = size_.x * 0.5f;
     const float halfD = size_.z * 0.5f;
-    const float py0 = pos.y + bboxMinY_;
-    const float py1 = py0 + size_.y;
+    const float h = size_.y;
     const float px0 = pos.x - halfW, px1 = pos.x + halfW;
+    const float py0 = pos.y, py1 = pos.y + h;
     const float pz0 = pos.z - halfD, pz1 = pos.z + halfD;
     const int x0 = (int)std::floor(px0);
     const int x1 = (int)std::floor(px1 - 1e-6f);
@@ -143,16 +141,14 @@ bool Entity::FindSupportY(const Vector& pos, float maxDrop, float& outY) const {
     if (!grid_ || maxDrop <= 0.f) return false;
     const float halfW = size_.x * 0.5f;
     const float halfD = size_.z * 0.5f;
-    // Support is under the feet plane (origin + bboxMinY_), not under origin.
-    const float feetY = pos.y + bboxMinY_;
-    const float minY = feetY - maxDrop;
+    const float minY = pos.y - maxDrop;
     const int ix0 = (int)std::floor(pos.x - halfW);
     const int ix1 = (int)std::floor(pos.x + halfW - 1e-6f);
     const int iz0 = (int)std::floor(pos.z - halfD);
     const int iz1 = (int)std::floor(pos.z + halfD - 1e-6f);
-    // Cells whose tops can lie in (minY, feetY]
+    // Cells whose tops can lie in (minY, pos.y]
     const int yLo = (int)std::floor(minY);
-    const int yHi = (int)std::floor(feetY - 1e-5f);
+    const int yHi = (int)std::floor(pos.y - 1e-5f);
     float best = -1e30f;
     bool found = false;
     const float px0 = pos.x - halfW, px1 = pos.x + halfW;
@@ -169,7 +165,7 @@ bool Entity::FindSupportY(const Vector& pos, float maxDrop, float& outY) const {
                     if (px1 <= boxes[i].mn.x || px0 >= boxes[i].mx.x) continue;
                     if (pz1 <= boxes[i].mn.z || pz0 >= boxes[i].mx.z) continue;
                     float top = boxes[i].mx.y;
-                    if (top <= minY + 1e-5f || top > feetY + 1e-4f) continue;
+                    if (top <= minY + 1e-5f || top > pos.y + 1e-4f) continue;
                     if (top > best) best = top;
                     found = true;
                 }
@@ -439,9 +435,12 @@ void EntityPlayer::ApplyPlayerSetConfig(const SceneEntityPlayerSetConfig& cfg) {
     operationTimeMs_ = cfg.operationTime;
     if (operationTimeMs_ > 180)
         operationTimeMs_ = 180; // was 300 in start.scene — deliberate trim
-    // Binary LocalBBox relative to entity origin (≈ eye). Camera sits at origin.
-    bboxMinY_ = cfg.localBBoxMin.y;
-    eyeHeight_ = -bboxMinY_; // origin → feet distance; GetEyePosition uses origin
+    // Host physics uses feet-origin position_. Camera is raised by eye height.
+    // Scene LocalBBox is eye-relative in binary; map to feet-up AABB + eye offset:
+    //   body height = Max.y - Min.y, eye above feet = -Min.y (≈ 1.5).
+    bboxMinY_ = 0.f;
+    eyeHeight_ = -cfg.localBBoxMin.y; // 1.5 from scene (-(-1.5))
+    if (eyeHeight_ < 0.5f) eyeHeight_ = cfg.EyeHeightFromBBox();
     size_ = Vector(cfg.BodyWidth(), cfg.BodyHeight(), cfg.BodyWidth());
     flipX_ = cfg.flipXRotation;
     flipY_ = cfg.flipYRotation;
@@ -490,9 +489,9 @@ void EntityPlayer::UpdateMode() {
         mode_ = Mode::Ladder;
         return;
     }
-    // Sample just above feet (origin + bboxMinY + 0.2), not entity origin (eye).
+    // Sample just above feet so shallow water engages Swim.
     Vector sample = position_;
-    sample.y += bboxMinY_ + 0.2f;
+    sample.y += 0.2f;
     mode_ = grid_->IsUnderwater(sample) ? Mode::Swim : Mode::Walk;
 }
 
@@ -838,12 +837,13 @@ void EntityPlayer::FixedPostUpdate() {
 }
 
 Matrix4 EntityPlayer::GetTransform(int) {
-    // Entity origin is already ≈ eye (LocalBBox origin).
-    return Matrix4::Translation(position_);
+    Vector eye = position_;
+    eye.y += eyeHeight_;
+    return Matrix4::Translation(eye);
 }
 
 Vector EntityPlayer::GetEyePosition() const {
-    return position_;
+    return Vector(position_.x, position_.y + eyeHeight_, position_.z);
 }
 
 Vector EntityPlayer::GetLookDirection() const {

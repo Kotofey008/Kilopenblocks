@@ -1215,15 +1215,17 @@ void Game::SpawnPlayer() {
         int maxY = (int)grid_.worldMax.y - 2;
         int minY = (int)grid_.worldMin.y + 1;
         if (y < minY) y = minY;
+        // Stand on first solid below: feet cell is air with solid at y-1.
+        // Old loop required TWO free cells (y and y+1) which parked the player
+        // one block too high → immediate 1-block fall on new worlds / Test / Flat.
         while (y < maxY && isSolid(x, y, z)) ++y;
         while (y > minY && !isSolid(x, y - 1, z)) --y;
         if (isSolid(x, y, z)) ++y;
-        while (y < maxY && (isSolid(x, y, z) || isSolid(x, y + 1, z))) ++y;
+        // Head clearance: only step up if the head cell is solid (no extra air demand).
+        if (y + 1 < maxY && isSolid(x, y + 1, z)) ++y;
 
-        // Surface scan yields FEET cell Y. Binary entity origin is LocalBBox
-        // origin (≈ eye): position.y = feetY - LocalBBox.Min.y (= feet + 1.5).
         px = (float)x + 0.5f;
-        py = (float)y; // feet for now; convert after ApplyPlayerSetConfig
+        py = (float)y;
         pz = (float)z + 0.5f;
         yaw = 0.f;
         pitch = 0.f;
@@ -1235,13 +1237,6 @@ void Game::SpawnPlayer() {
     }
     player_->SetGrid(&grid_);
     playerSet_.ApplyToLocalPlayer();
-    if (!fromHeader) {
-        // Convert feet → entity origin using scene LocalBBox.Min.y
-        float bboxMinY = -1.5f;
-        if (scene_.playerSet.present)
-            bboxMinY = scene_.playerSet.localBBoxMin.y;
-        py = py - bboxMinY; // feet + 1.5 when Min.y = -1.5
-    }
     player_->SetPosition(Vector(px, py, pz));
     // Binary xRotation↔pitch, yRotation↔yaw
     player_->SetYawPitch(yaw, pitch);
