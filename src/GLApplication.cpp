@@ -706,6 +706,40 @@ void GLApplication::RenderWorld() {
                 glPopMatrix();
                 glMatrixMode(GL_MODELVIEW);
             }
+            // In-cloud fog tint — only when eye is inside an occupied cloud cell
+            // (not just at cloud altitude). Same ortho overlay path as water/lava.
+            if (clouds_.IsEnabled() && clouds_.ContainsEye(eye.x, eye.y, eye.z)) {
+                // Light gray, soft alpha — readable but not opaque
+                const float pr = 0.82f, pg = 0.85f, pb = 0.88f, pa = 0.38f;
+                glMatrixMode(GL_PROJECTION);
+                glPushMatrix();
+                glLoadIdentity();
+                glOrthof(0, 1, 0, 1, -1, 1);
+                glMatrixMode(GL_MODELVIEW);
+                glPushMatrix();
+                glLoadIdentity();
+                glDisable(GL_TEXTURE_2D);
+                glDisable(GL_DEPTH_TEST);
+                glEnable(GL_BLEND);
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                glColor4f(pr, pg, pb, pa);
+                const GLfloat verts[] = {
+                    0,0, 1,0, 1,1,
+                    0,0, 1,1, 0,1
+                };
+                glEnableClientState(GL_VERTEX_ARRAY);
+                glVertexPointer(2, GL_FLOAT, 0, verts);
+                glDrawArrays(GL_TRIANGLES, 0, 6);
+                glDisableClientState(GL_VERTEX_ARRAY);
+                glColor4f(1, 1, 1, 1);
+                glDisable(GL_BLEND);
+                glEnable(GL_DEPTH_TEST);
+                glEnable(GL_TEXTURE_2D);
+                glPopMatrix();
+                glMatrixMode(GL_PROJECTION);
+                glPopMatrix();
+                glMatrixMode(GL_MODELVIEW);
+            }
         }
     }
 #endif

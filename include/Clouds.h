@@ -33,6 +33,10 @@ public:
     void InvalidateGL() { texture_.InvalidateGL(); }
     void Bind() { texture_.Bind(); }
 
+    // True when world point is inside a cloud voxel (occupied map cell + Y slab).
+    // Used for in-cloud camera overlay — not merely "at cloud altitude".
+    bool ContainsEye(float worldX, float worldY, float worldZ) const;
+
 private:
     bool enabled_ = true;
     float offsetU_ = 0.f, offsetV_ = 0.f; // continuous scroll (cells)

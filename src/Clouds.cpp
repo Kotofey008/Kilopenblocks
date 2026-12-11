@@ -84,6 +84,18 @@ void Clouds::Update(float dt) {
     offsetV_ += windZ_ * dt;
 }
 
+bool Clouds::ContainsEye(float worldX, float worldY, float worldZ) const {
+    if (!enabled_ || mapW_ <= 0 || mapH_ <= 0) return false;
+    // Same Y slab as mesh voxels [baseY, baseY+cellSY)
+    if (worldY < baseY_ || worldY >= baseY_ + cellSY_) return false;
+    // Inverse of UpdateMesh placement: map cell from continuous wind space
+    const float sampleX = worldX / cellSX_ + offsetU_;
+    const float sampleZ = worldZ / cellSZ_ + offsetV_;
+    const int mx = (int)std::floor(sampleX);
+    const int mz = (int)std::floor(sampleZ);
+    return Occupied(mx, mz);
+}
+
 void Clouds::UpdateMesh(float centerX, float centerZ) {
     mesh_.Clear();
     if (!enabled_ || mapW_ <= 0) return;
