@@ -39,14 +39,14 @@ int LightRules::Opacity(const GridData& grid, unsigned char type, unsigned short
     // scalar BFS, so FTL must drive opacity. Old code ignored FTL and returned 15
     // for every Col=1 cell → slabs/stairs/doors/fences cast solid column shadows.
     uint8_t lf = m->lightFlags(); // FTL
-    if ((lf & 1) != 0) {
-        if ((lf & 8) != 0 || cls == 5 || cls == 6 || cls == 7 || cls == 9 || cls == 10
-            || (cls == 0 && m->height() > 0 && m->height() < 16))
-            return 1; // soft step, not full occlude
+    // bit0 = light passes: treat as air for falloff (BFS subtracts 1 per cell).
+    // Returning 1 here made every FTL-pass cell cost 2 effective levels
+    // (neighbor step + soft op) → L=15 died by ~radius 7–8.
+    if ((lf & 1) != 0)
         return 0;
-    }
-    if (L > 0) return 0;
+    if (L > 0) return 0; // emitters do not occlude
     if (L < 0) {
+        // Negative L = absorb (leaves/water in materials table)
         int absL = -L;
         if (absL < 1) absL = 1;
         if (absL > 15) absL = 15;
@@ -366,8 +366,9 @@ int LightMap::RunUpdate(GridData& grid, const LightUpdateBox& box, int cellBudge
     int yd = (box.y1 - box.y0) + 1;
     int zd = (box.z1 - box.z0) + 1;
     int size = xd * yd * zd;
-    // NeoMCPE: skip absurdly large single box
-    if (size > 16 * 16 * 128) return 0;
+    // Was 16*16*128 — a ±15 XYZ box is fine, but any taller strip
+    // (XZ radius × full height) exceeded the cap and RunUpdate became a no-op.
+    if (size > 192 * 128 * 192) return 0;
 
     static const int dx[6] = {1,-1,0,0,0,0};
     static const int dy[6] = {0,0,1,-1,0,0};
@@ -675,7 +676,9 @@ void LightMap::PropagateBlock(GridData& grid, int lx0, int lx1, int ly0, int ly1
             if (!inR(nx, ny, nz)) continue;
             int op = LightRules::OpacityAt(grid, nx + ox_, ny + oy_, nz + oz_);
             if (op >= 15) continue;
+            // One level per cell (MC/kiloblocks). Absorbing mats (op 1..14) still cost op.
             int step = (op <= 0) ? 1 : op;
+            if (step < 1) step = 1;
             int nl = LightPack::SaturateSub(level, step);
             setBlk(nx, ny, nz, nl);
         }
@@ -691,52 +694,44 @@ void LightMap::PropagateBlockLights(GridData& grid) {
 
 void LightMap::PropagateBlockLightsLocal(GridData& grid, int minX, int maxX, int minY, int maxY,
                                          int minZ, int maxZ) {
-    // Wide AABB (NoteLightDirty R=15 on emitter toggle): finish block light NOW via
-    // PropagateBlock. Budgeted RunUpdate used to erase the box mid-pass so neighbour
-    // columns kept old light until a local SetCell re-dirtied them.
-    // Mesh dirty only when a nibble actually changes (inside PropagateBlock/setBlk path
-    // we also mark below after prop).
+    // Always finish block light synchronously in an expanded box. Budgeted
+    // RunUpdate + soft opacity previously left emitters at ~radius 8.
     int y0 = minY, y1 = maxY - 1;
     if (y1 < y0) y1 = y0;
 
-    const bool wide = (maxX - minX) >= 20 || (maxZ - minZ) >= 20;
+    // Expand to full L=15 falloff around the dirty AABB centre
+    int cx = (minX + maxX) / 2;
+    int cy = (y0 + y1) / 2;
+    int cz = (minZ + maxZ) / 2;
+    const int R = 15;
+    int wx0 = cx - R, wx1 = cx + R + 1;
+    int wy0 = cy - R, wy1 = cy + R + 1;
+    int wz0 = cz - R, wz1 = cz + R + 1;
+    // Also cover original dirty bounds
+    if (minX < wx0) wx0 = minX;
+    if (maxX > wx1) wx1 = maxX;
+    if (y0 < wy0) wy0 = y0;
+    if (y1 + 1 > wy1) wy1 = y1 + 1;
+    if (minZ < wz0) wz0 = minZ;
+    if (maxZ > wz1) wz1 = maxZ;
 
-    if (!wide) {
-        int lx0 = minX - ox_; if (lx0 < 0) lx0 = 0;
-        int lx1 = maxX - ox_; if (lx1 > sizeX_) lx1 = sizeX_;
-        int lz0 = minZ - oz_; if (lz0 < 0) lz0 = 0;
-        int lz1 = maxZ - oz_; if (lz1 > sizeZ_) lz1 = sizeZ_;
-        if (lx0 < lx1 && lz0 < lz1)
-            PropagateSky(grid, lx0, lx1, 0, sizeY_, lz0, lz1);
-        const int margin = 4;
-        Enqueue(LightLayer::Sky,
-                minX - margin, oy_, minZ - margin,
-                maxX - 1 + margin, oy_ + sizeY_ - 1, maxZ - 1 + margin);
-        Enqueue(LightLayer::Block, minX, y0, minZ, maxX - 1, y1, maxZ - 1);
-        return;
-    }
-
-    // Emitter radius: clamp to lightmap, sync block flood, mark touched columns.
-    int bx0 = minX - ox_; if (bx0 < 0) bx0 = 0;
-    int bx1 = maxX - ox_; if (bx1 > sizeX_) bx1 = sizeX_;
-    int by0 = y0 - oy_; if (by0 < 0) by0 = 0;
-    int by1 = (y1 + 1) - oy_; if (by1 > sizeY_) by1 = sizeY_;
-    int bz0 = minZ - oz_; if (bz0 < 0) bz0 = 0;
-    int bz1 = maxZ - oz_; if (bz1 > sizeZ_) bz1 = sizeZ_;
+    int bx0 = wx0 - ox_; if (bx0 < 0) bx0 = 0;
+    int bx1 = wx1 - ox_; if (bx1 > sizeX_) bx1 = sizeX_;
+    int by0 = wy0 - oy_; if (by0 < 0) by0 = 0;
+    int by1 = wy1 - oy_; if (by1 > sizeY_) by1 = sizeY_;
+    int bz0 = wz0 - oz_; if (bz0 < 0) bz0 = 0;
+    int bz1 = wz1 - oz_; if (bz1 > sizeZ_) bz1 = sizeZ_;
     if (bx0 >= bx1 || by0 >= by1 || bz0 >= bz1) return;
 
+    // Sky enqueue only (cheap); block light must be sync for correct radius
+    Enqueue(LightLayer::Sky, wx0, oy_, wz0, wx1 - 1, oy_ + sizeY_ - 1, wz1 - 1);
+
     PropagateBlock(grid, bx0, bx1, by0, by1, bz0, bz1);
-    // Remesh columns in the light radius (region stride 16).
-    for (int z = bz0; z < bz1; z += 16)
-        for (int x = bx0; x < bx1; x += 16)
+
+    for (int z = bz0; z < bz1; z += 8)
+        for (int x = bx0; x < bx1; x += 8)
             grid.MarkRegionDirty(x + ox_, 0, z + oz_);
-    // Also mark the trailing partial columns
-    if (((bz1 - 1) & 15) != 0)
-        for (int x = bx0; x < bx1; x += 16)
-            grid.MarkRegionDirty(x + ox_, 0, (bz1 - 1) + oz_);
-    if (((bx1 - 1) & 15) != 0)
-        for (int z = bz0; z < bz1; z += 16)
-            grid.MarkRegionDirty((bx1 - 1) + ox_, 0, z + oz_);
+    grid.MarkRegionDirty((bx1 - 1) + ox_, 0, (bz1 - 1) + oz_);
 }
 
 void LightMap::RefreshColumnSky(GridData& grid, int worldOx, int worldOz, int colsX, int colsZ) {
