@@ -161,14 +161,18 @@ void Clouds::UpdateMesh(float centerX, float centerZ) {
                 mesh_.PushQuad(verts);
             };
 
-            // Top (YP) / bottom (YN)
-            quad(faceCol(1.00f), x0,y1,z0, x1,y1,z0, x1,y1,z1, x0,y1,z1);
-            quad(faceCol(0.60f), x0,y0,z1, x1,y0,z1, x1,y0,z0, x0,y0,z0);
-            // Sides — small axis bias so adjacent walls read as volume, not a sheet
-            if (xp) quad(faceCol(0.80f), x1,y0,z0, x1,y0,z1, x1,y1,z1, x1,y1,z0);
-            if (xn) quad(faceCol(0.72f), x0,y0,z1, x0,y0,z0, x0,y1,z0, x0,y1,z1);
+            // Faces outward, CCW when viewed from outside (GL_CULL_FACE back).
+            // Previous order was inverted → inside-out shells; with depth write
+            // off you also saw every other cloud cell through the volume.
+            // Top (+Y)
+            quad(faceCol(1.00f), x0,y1,z0, x0,y1,z1, x1,y1,z1, x1,y1,z0);
+            // Bottom (-Y)
+            quad(faceCol(0.60f), x0,y0,z0, x1,y0,z0, x1,y0,z1, x0,y0,z1);
+            // Sides
+            if (xp) quad(faceCol(0.80f), x1,y0,z0, x1,y1,z0, x1,y1,z1, x1,y0,z1);
+            if (xn) quad(faceCol(0.72f), x0,y0,z1, x0,y1,z1, x0,y1,z0, x0,y0,z0);
             if (zp) quad(faceCol(0.76f), x0,y0,z1, x1,y0,z1, x1,y1,z1, x0,y1,z1);
-            if (zn) quad(faceCol(0.68f), x1,y0,z0, x0,y0,z0, x0,y1,z0, x1,y1,z0);
+            if (zn) quad(faceCol(0.68f), x0,y0,z0, x0,y1,z0, x1,y1,z0, x1,y0,z0);
         }
     }
 }

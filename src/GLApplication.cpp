@@ -623,18 +623,22 @@ void GLApplication::RenderWorld() {
     glDisable(GL_ALPHA_TEST);
 #endif
 
-    // Clouds AFTER liquids: higher priority than water (closer cloud fragments
-    // composite over the liquid pass). Depth test on, depth write off.
+    // Clouds AFTER liquids. Depth test + write so cells occlude each other
+    // (inside a cloud you no longer see every distant cell through the volume).
+    // Cull back faces — mesh windings are outward CCW.
     {
         Vector eye = game_.GetCamera().GetPosition();
         clouds_.SetEnabled(game_.CloudsEnabled());
         if (clouds_.IsEnabled()) {
 #if defined(__ANDROID__)
             glEnable(GL_DEPTH_TEST);
-            glDepthMask(GL_FALSE);
-            glDisable(GL_CULL_FACE);
+            glDepthMask(GL_TRUE);
+            glEnable(GL_CULL_FACE);
+            glCullFace(GL_BACK);
             glEnable(GL_BLEND);
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            glAlphaFunc(GL_GREATER, 0.01f);
+            glEnable(GL_ALPHA_TEST);
 #endif
             glEnable(GL_TEXTURE_2D);
             glTexEnvf(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
@@ -646,6 +650,7 @@ void GLApplication::RenderWorld() {
                 DrawPrimitive(0x0004, cm.Vertices().data(), cm.Indices().data(), cm.IndexCount(), 0);
             }
 #if defined(__ANDROID__)
+            glDisable(GL_ALPHA_TEST);
             glDisable(GL_BLEND);
             glDepthMask(GL_TRUE);
             glEnable(GL_CULL_FACE);
