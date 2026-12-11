@@ -352,8 +352,12 @@ void LightMap::OnBlockChange(GridData& grid, int wx, int wy, int wz, int emitRad
     int R = emitRadius > 0 ? emitRadius : 2;
     if (R < 2) R = 2;
     Enqueue(LightLayer::Sky, wx - R, oy_, wz - R, wx + R, oy_ + sizeY_ - 1, wz + R);
-    // Block: local box; emitters need larger radius
-    int br = (emitRadius >= 8) ? 15 : 2;
+    // Block: emitters need full L=15 falloff box (±15). Old threshold
+    // emitRadius>=8 → 15 else 2 left mid-range emitters under-queued; also
+    // budgeted BFS without re-enqueue stopped ~radius 8.
+    int br = (emitRadius > 0) ? 15 : 2;
+    if (emitRadius > br) br = emitRadius;
+    if (br > 15) br = 15;
     Enqueue(LightLayer::Block, wx - br, wy - br, wz - br, wx + br, wy + br, wz + br);
 }
 
@@ -538,17 +542,25 @@ int LightMap::RunUpdate(GridData& grid, const LightUpdateBox& box, int cellBudge
             ++visited;
         }
     }
+    // Budget cut mid-flood → light stopped ~8 cells out (L=15 needs ≤14 steps).
+    // Re-queue expanded box like the sky path so subsequent frames finish falloff.
+    if (!q.empty()) {
+        Enqueue(LightLayer::Block,
+                box.x0 - 2, box.y0 - 2, box.z0 - 2,
+                box.x1 + 2, box.y1 + 2, box.z1 + 2);
+    }
     return visited;
 }
 
 int LightMap::ProcessLightQueue(GridData& grid, int maxCells) {
     if (updates_.empty() || maxCells <= 0) return 0;
     int processed = 0;
-    // Sky boxes are huge and were starving Block (emitters never ran).
-    int blockBudget = (maxCells * 2) / 3;
-    if (blockBudget < 800) blockBudget = maxCells > 800 ? 800 : maxCells;
+    // Prefer block light completion — L=15 sphere is ~14k cells worst-case;
+    // old 2/3 of 4000 ≈ 2666 stopped the flood near radius 8.
+    int blockBudget = (maxCells * 5) / 6;
+    if (blockBudget < 2000) blockBudget = maxCells > 2000 ? 2000 : maxCells;
     int skyBudget = maxCells - blockBudget;
-    if (skyBudget < 200) skyBudget = maxCells / 4;
+    if (skyBudget < 200) skyBudget = maxCells / 6;
 
     auto drainLayer = [&](LightLayer layer, int budget) {
         int left = budget;
