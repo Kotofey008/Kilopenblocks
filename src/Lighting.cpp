@@ -194,39 +194,107 @@ bool LightMap::RebaseToGrid(GridData& grid, int oldOx, int oldOz) {
     const int dstLz0 = ovMinZ - newOz;
     const int ovW = ovMaxX - ovMinX;
     const int ovD = ovMaxZ - ovMinZ;
+    const int dColX = (newOx - oldOx) / 16;
+    const int dColZ = (newOz - oldOz) / 16;
 
-    std::vector<uint16_t> tmp((size_t)ovW * (size_t)rsy * (size_t)ovD);
-    for (int lz = 0; lz < ovD; ++lz) {
-        for (int ly = 0; ly < rsy; ++ly) {
-            const size_t src = (size_t)srcLx0
-                + (size_t)rsx * ((size_t)ly + (size_t)rsy * (size_t)(srcLz0 + lz));
-            const size_t dst = (size_t)ovW * ((size_t)ly + (size_t)rsy * (size_t)lz);
-            std::memcpy(tmp.data() + dst, data_.data() + src, (size_t)ovW * sizeof(uint16_t));
+    // Pure axis shifts: in-place memmove like GridData::SetView (no multi-MB temp).
+    // Layout: idx = lx + sizeX * (ly + sizeY * lz)
+    const bool pureZ = (dColX == 0 && dColZ != 0 && ovW == rsx);
+    const bool pureX = (dColZ == 0 && dColX != 0 && ovD == rsz);
+    if (pureZ) {
+        const size_t slab = (size_t)rsx * (size_t)rsy; // one Z-slice
+        if (dColZ > 0) {
+            std::memmove(data_.data() + (size_t)dstLz0 * slab,
+                         data_.data() + (size_t)srcLz0 * slab,
+                         (size_t)ovD * slab * sizeof(uint16_t));
+            const int clearLz0 = dstLz0 + ovD;
+            const int clearD = rsz - clearLz0;
+            if (clearD > 0)
+                std::memset(data_.data() + (size_t)clearLz0 * slab, 0,
+                            (size_t)clearD * slab * sizeof(uint16_t));
+        } else {
+            std::memmove(data_.data() + (size_t)dstLz0 * slab,
+                         data_.data() + (size_t)srcLz0 * slab,
+                         (size_t)ovD * slab * sizeof(uint16_t));
+            if (dstLz0 > 0)
+                std::memset(data_.data(), 0, (size_t)dstLz0 * slab * sizeof(uint16_t));
         }
-    }
-    std::fill(data_.begin(), data_.end(), 0);
-    for (int lz = 0; lz < ovD; ++lz) {
-        for (int ly = 0; ly < rsy; ++ly) {
-            const size_t src = (size_t)ovW * ((size_t)ly + (size_t)rsy * (size_t)lz);
-            const size_t dst = (size_t)dstLx0
-                + (size_t)rsx * ((size_t)ly + (size_t)rsy * (size_t)(dstLz0 + lz));
-            std::memcpy(data_.data() + dst, tmp.data() + src, (size_t)ovW * sizeof(uint16_t));
+        if (!skyHeight_.empty() && (int)skyHeight_.size() >= rsx * rsz) {
+            if (dColZ > 0) {
+                std::memmove(skyHeight_.data() + (size_t)dstLz0 * (size_t)rsx,
+                             skyHeight_.data() + (size_t)srcLz0 * (size_t)rsx,
+                             (size_t)ovD * (size_t)rsx * sizeof(uint16_t));
+                const int clearLz0 = dstLz0 + ovD;
+                const int clearD = rsz - clearLz0;
+                if (clearD > 0)
+                    std::memset(skyHeight_.data() + (size_t)clearLz0 * (size_t)rsx, 0,
+                                (size_t)clearD * (size_t)rsx * sizeof(uint16_t));
+            } else {
+                std::memmove(skyHeight_.data() + (size_t)dstLz0 * (size_t)rsx,
+                             skyHeight_.data() + (size_t)srcLz0 * (size_t)rsx,
+                             (size_t)ovD * (size_t)rsx * sizeof(uint16_t));
+                if (dstLz0 > 0)
+                    std::memset(skyHeight_.data(), 0, (size_t)dstLz0 * (size_t)rsx * sizeof(uint16_t));
+            }
         }
-    }
-
-    // skyHeight_ is XZ only
-    if (!skyHeight_.empty() && (int)skyHeight_.size() >= rsx * rsz) {
-        std::vector<uint16_t> tmpH((size_t)ovW * (size_t)ovD);
+    } else if (pureX) {
+        // Per (ly,lz) row of rsx samples — shift X in-place
+        for (int lz = 0; lz < rsz; ++lz) {
+            for (int ly = 0; ly < rsy; ++ly) {
+                uint16_t* row = data_.data() + (size_t)rsx * ((size_t)ly + (size_t)rsy * (size_t)lz);
+                if (dColX > 0) {
+                    std::memmove(row + dstLx0, row + srcLx0, (size_t)ovW * sizeof(uint16_t));
+                    std::memset(row + dstLx0 + ovW, 0, (size_t)(rsx - (dstLx0 + ovW)) * sizeof(uint16_t));
+                } else {
+                    std::memmove(row + dstLx0, row + srcLx0, (size_t)ovW * sizeof(uint16_t));
+                    std::memset(row, 0, (size_t)dstLx0 * sizeof(uint16_t));
+                }
+            }
+        }
+        if (!skyHeight_.empty() && (int)skyHeight_.size() >= rsx * rsz) {
+            for (int lz = 0; lz < rsz; ++lz) {
+                uint16_t* row = skyHeight_.data() + (size_t)lz * (size_t)rsx;
+                if (dColX > 0) {
+                    std::memmove(row + dstLx0, row + srcLx0, (size_t)ovW * sizeof(uint16_t));
+                    std::memset(row + dstLx0 + ovW, 0, (size_t)(rsx - (dstLx0 + ovW)) * sizeof(uint16_t));
+                } else {
+                    std::memmove(row + dstLx0, row + srcLx0, (size_t)ovW * sizeof(uint16_t));
+                    std::memset(row, 0, (size_t)dstLx0 * sizeof(uint16_t));
+                }
+            }
+        }
+    } else {
+        std::vector<uint16_t> tmp((size_t)ovW * (size_t)rsy * (size_t)ovD);
         for (int lz = 0; lz < ovD; ++lz) {
-            std::memcpy(tmpH.data() + (size_t)lz * (size_t)ovW,
-                        skyHeight_.data() + (size_t)(srcLz0 + lz) * (size_t)rsx + (size_t)srcLx0,
-                        (size_t)ovW * sizeof(uint16_t));
+            for (int ly = 0; ly < rsy; ++ly) {
+                const size_t src = (size_t)srcLx0
+                    + (size_t)rsx * ((size_t)ly + (size_t)rsy * (size_t)(srcLz0 + lz));
+                const size_t dst = (size_t)ovW * ((size_t)ly + (size_t)rsy * (size_t)lz);
+                std::memcpy(tmp.data() + dst, data_.data() + src, (size_t)ovW * sizeof(uint16_t));
+            }
         }
-        std::fill(skyHeight_.begin(), skyHeight_.end(), 0);
+        std::fill(data_.begin(), data_.end(), 0);
         for (int lz = 0; lz < ovD; ++lz) {
-            std::memcpy(skyHeight_.data() + (size_t)(dstLz0 + lz) * (size_t)rsx + (size_t)dstLx0,
-                        tmpH.data() + (size_t)lz * (size_t)ovW,
-                        (size_t)ovW * sizeof(uint16_t));
+            for (int ly = 0; ly < rsy; ++ly) {
+                const size_t src = (size_t)ovW * ((size_t)ly + (size_t)rsy * (size_t)lz);
+                const size_t dst = (size_t)dstLx0
+                    + (size_t)rsx * ((size_t)ly + (size_t)rsy * (size_t)(dstLz0 + lz));
+                std::memcpy(data_.data() + dst, tmp.data() + src, (size_t)ovW * sizeof(uint16_t));
+            }
+        }
+        if (!skyHeight_.empty() && (int)skyHeight_.size() >= rsx * rsz) {
+            std::vector<uint16_t> tmpH((size_t)ovW * (size_t)ovD);
+            for (int lz = 0; lz < ovD; ++lz) {
+                std::memcpy(tmpH.data() + (size_t)lz * (size_t)ovW,
+                            skyHeight_.data() + (size_t)(srcLz0 + lz) * (size_t)rsx + (size_t)srcLx0,
+                            (size_t)ovW * sizeof(uint16_t));
+            }
+            std::fill(skyHeight_.begin(), skyHeight_.end(), 0);
+            for (int lz = 0; lz < ovD; ++lz) {
+                std::memcpy(skyHeight_.data() + (size_t)(dstLz0 + lz) * (size_t)rsx + (size_t)dstLx0,
+                            tmpH.data() + (size_t)lz * (size_t)ovW,
+                            (size_t)ovW * sizeof(uint16_t));
+            }
         }
     }
 

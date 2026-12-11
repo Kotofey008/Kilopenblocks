@@ -471,7 +471,7 @@ public:
     // SaveChunk @ 0xb25d0 / LoadChunk @ 0xb24b0 — LZ4 + StorageFile object
     void SaveChunk();
     bool LoadChunk(int worldX, int worldZ, bool& loaded);
-    bool SaveColumn(int rx, int rz);
+    bool SaveColumn(int rx, int rz, bool useTransaction = true);
     bool LoadColumn(int rx, int rz, int worldX, int worldZ);
 
     // Full world via EXP1 (replaces host-only ELW1)

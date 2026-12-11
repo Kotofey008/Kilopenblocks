@@ -3561,17 +3561,23 @@ bool GridData::LoadChunk(int worldX, int worldZ, bool& loaded) {
     return true;
 }
 
-bool GridData::SaveColumn(int rx, int rz) {
+bool GridData::SaveColumn(int rx, int rz, bool useTransaction) {
     if (!storage_ || sizeX <= 0 || sizeZ <= 0) return false;
     // world origin of this column inside the resident grid
     chunkWorldX_ = originX + rx * 16;
     chunkWorldZ_ = originZ + rz * 16;
     CopyRegionsToChunk(rx, rz);
-    const bool txn = storage_->BeginTransaction();
-    SaveChunk();
-    if (txn && !storage_->CommitTransaction()) {
-        storage_->CancelTransaction();
-        return false;
+    // SetView leaving-strip used to Begin/Commit per column → multi-ms hitch
+    // every chunk boundary (rxCount or rzCount disk txns). Batch under one txn.
+    if (useTransaction) {
+        const bool txn = storage_->BeginTransaction();
+        SaveChunk();
+        if (txn && !storage_->CommitTransaction()) {
+            storage_->CancelTransaction();
+            return false;
+        }
+    } else {
+        SaveChunk();
     }
     return true;
 }
@@ -3977,15 +3983,29 @@ bool GridData::SetView(float worldX, float worldZ) {
     const int dColX = (newOx - oldOx) / 16;
     const int dColZ = (newOz - oldOz) / 16;
 
-    // 1) Persist leaving columns NOW (data still present). Keep this sync —
-    //    typically 1 strip (rxCount or rzCount columns). LZ4 of one strip is
-    //    cheaper than losing edits; loads stay deferred.
-    for (int rz = 0; rz < rzCount; ++rz) {
-        for (int rx = 0; rx < rxCount; ++rx) {
-            const int wx = oldOx + rx * 16;
-            const int wz = oldOz + rz * 16;
-            if (wx < newOx || wx >= newOx + rsx || wz < newOz || wz >= newOz + rsz)
-                SaveColumn(rx, rz);
+    // 1) Persist leaving columns NOW (data still present). One disk transaction
+    //    for the whole strip — per-column Begin/Commit was the chunk-boundary hitch.
+    {
+        bool anyLeave = false;
+        for (int rz = 0; rz < rzCount && !anyLeave; ++rz)
+            for (int rx = 0; rx < rxCount && !anyLeave; ++rx) {
+                const int wx = oldOx + rx * 16;
+                const int wz = oldOz + rz * 16;
+                if (wx < newOx || wx >= newOx + rsx || wz < newOz || wz >= newOz + rsz)
+                    anyLeave = true;
+            }
+        if (anyLeave) {
+            const bool txn = storage_->BeginTransaction();
+            for (int rz = 0; rz < rzCount; ++rz) {
+                for (int rx = 0; rx < rxCount; ++rx) {
+                    const int wx = oldOx + rx * 16;
+                    const int wz = oldOz + rz * 16;
+                    if (wx < newOx || wx >= newOx + rsx || wz < newOz || wz >= newOz + rsz)
+                        SaveColumn(rx, rz, false);
+                }
+            }
+            if (txn && !storage_->CommitTransaction())
+                storage_->CancelTransaction();
         }
     }
     pendingSaves_.clear();
