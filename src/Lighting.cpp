@@ -452,10 +452,8 @@ int LightMap::RunUpdate(GridData& grid, const LightUpdateBox& box, int cellBudge
             }
         }
 
-        // Re-queue only same box (no expand) — expand caused permanent sky queue + FPS death
-        if (!q.empty() && visited > 0) {
-            Enqueue(LightLayer::Sky, box.x0, box.y0, box.z0, box.x1, box.y1, box.z1);
-        }
+        // Do not re-queue incomplete sky — left a permanent ProcessLightQueue drain.
+        // Next edit / Init will request sky again if needed.
         return visited;
     }
 
@@ -530,8 +528,7 @@ int LightMap::RunUpdate(GridData& grid, const LightUpdateBox& box, int cellBudge
             if (ni < 0) continue;
             int op = LightRules::OpacityAt(grid, nx, ny, nz);
             if (op >= 15) continue;
-            int step = (op <= 0) ? 1 : op;
-            int nl = LightPack::SaturateSub(level, step);
+            int nl = LightPack::SaturateSub(level, 1);
             int cur = LightPack::Block(data_[(size_t)ni]);
             if (nl > cur) {
                 SetBlock(nx, ny, nz, nl);
@@ -541,20 +538,15 @@ int LightMap::RunUpdate(GridData& grid, const LightUpdateBox& box, int cellBudge
             ++visited;
         }
     }
-    if (!q.empty() && visited > 0) {
-        Enqueue(LightLayer::Block, box.x0, box.y0, box.z0, box.x1, box.y1, box.z1);
-    }
+    // Incomplete block flood: do not re-queue (same FPS trap as sky).
     return visited;
 }
 
 int LightMap::ProcessLightQueue(GridData& grid, int maxCells) {
     if (updates_.empty() || maxCells <= 0) return 0;
     int processed = 0;
-    // Cap work/frame — 12000 + expanding sky queue was the FPS collapse.
-    int blockBudget = (maxCells * 2) / 3;
-    if (blockBudget < 512) blockBudget = maxCells;
+    int blockBudget = maxCells / 2;
     int skyBudget = maxCells - blockBudget;
-    if (skyBudget < 256) skyBudget = maxCells / 3;
 
     auto drainLayer = [&](LightLayer layer, int budget) {
         int left = budget;
@@ -669,10 +661,10 @@ void LightMap::PropagateBlock(GridData& grid, int lx0, int lx1, int ly0, int ly1
             if (!inR(nx, ny, nz)) continue;
             int op = LightRules::OpacityAt(grid, nx + ox_, ny + oy_, nz + oz_);
             if (op >= 15) continue;
-            // One level per cell (MC/kiloblocks). Absorbing mats (op 1..14) still cost op.
-            int step = (op <= 0) ? 1 : op;
-            if (step < 1) step = 1;
-            int nl = LightPack::SaturateSub(level, step);
+            // Exactly −1 per cell through any non-solid (MC/kiloblocks).
+            // Using op as step made water/soft cells eat 2+ levels and cut
+            // effective range of L=15 down to ~7–8.
+            int nl = LightPack::SaturateSub(level, 1);
             setBlk(nx, ny, nz, nl);
         }
     }
@@ -687,94 +679,52 @@ void LightMap::PropagateBlockLights(GridData& grid) {
 
 void LightMap::PropagateBlockLightsLocal(GridData& grid, int minX, int maxX, int minY, int maxY,
                                          int minZ, int maxZ) {
-    // Cheap path: enqueue budgeted boxes. Do NOT sync-flood the whole ±15
-    // volume every dirty (that was the FPS cliff when any emitter was on-screen
-    // — Sky re-enqueue + MarkRegionDirty every frame kept the GPU/CPU busy).
+    // One-shot block light rebuild in the dirty AABB (expanded to L=15 falloff).
+    // Previous increase-only flood left residual light after breaking emitters;
+    // full-map sync + sky re-queue every frame caused FPS death when lamps visible.
     int y0 = minY, y1 = maxY - 1;
     if (y1 < y0) y1 = y0;
 
-    const int spanX = maxX - minX;
-    const int spanZ = maxZ - minZ;
-    // Emitter-sized dirty (NoteLightDirty R=15 → span ~31): targeted increase-only
-    // flood from every emitter in the AABB, then enqueue residual for removals.
-    const bool emitterSized = spanX >= 20 || spanZ >= 20;
+    // Expand to at least ±15 around centre so L=15 can reach full distance
+    int cx = (minX + maxX) / 2;
+    int cy = (y0 + y1) / 2;
+    int cz = (minZ + maxZ) / 2;
+    const int R = 15;
+    int wx0 = cx - R, wx1 = cx + R + 1;
+    int wy0 = cy - R, wy1 = cy + R + 1;
+    int wz0 = cz - R, wz1 = cz + R + 1;
+    if (minX < wx0) wx0 = minX;
+    if (maxX > wx1) wx1 = maxX;
+    if (y0 < wy0) wy0 = y0;
+    if (y1 + 1 > wy1) wy1 = y1 + 1;
+    if (minZ < wz0) wz0 = minZ;
+    if (maxZ > wz1) wz1 = maxZ;
 
-    if (emitterSized) {
-        int bx0 = minX - ox_; if (bx0 < 0) bx0 = 0;
-        int bx1 = maxX - ox_; if (bx1 > sizeX_) bx1 = sizeX_;
-        int by0 = y0 - oy_; if (by0 < 0) by0 = 0;
-        int by1 = (y1 + 1) - oy_; if (by1 > sizeY_) by1 = sizeY_;
-        int bz0 = minZ - oz_; if (bz0 < 0) bz0 = 0;
-        int bz1 = maxZ - oz_; if (bz1 > sizeZ_) bz1 = sizeZ_;
-        if (bx0 < bx1 && by0 < by1 && bz0 < bz1) {
-            // Increase-only flood from emitters (no full-box clear — that was
-            // wiping neighbours and forcing huge remesh every place/toggle).
-            std::queue<int> q;
-            static const int dx[6] = {1,-1,0,0,0,0};
-            static const int dy[6] = {0,0,1,-1,0,0};
-            static const int dz[6] = {0,0,0,0,1,-1};
-            auto inR = [&](int x, int y, int z) {
-                return x >= bx0 && x < bx1 && y >= by0 && y < by1 && z >= bz0 && z < bz1;
-            };
-            for (int z = bz0; z < bz1; ++z)
-                for (int y = by0; y < by1; ++y)
-                    for (int x = bx0; x < bx1; ++x) {
-                        int emit = LightRules::EmissionAt(grid, x + ox_, y + oy_, z + oz_);
-                        if (emit <= 0) continue;
-                        int idx = x + sizeX_ * (y + sizeY_ * z);
-                        int sky = LightPack::Sky(data_[(size_t)idx]);
-                        int cur = LightPack::Block(data_[(size_t)idx]);
-                        if (emit > cur) {
-                            data_[(size_t)idx] = LightPack::Make(sky, emit);
-                            grid.MarkRegionDirty(x + ox_, y + oy_, z + oz_);
-                        }
-                        q.push(idx);
-                    }
-            while (!q.empty()) {
-                int idx = q.front(); q.pop();
-                int level = LightPack::Block(data_[(size_t)idx]);
-                if (level <= 1) continue;
-                int x = idx % sizeX_;
-                int y = (idx / sizeX_) % sizeY_;
-                int z = idx / (sizeX_ * sizeY_);
-                for (int d = 0; d < 6; ++d) {
-                    int nx = x + dx[d], ny = y + dy[d], nz = z + dz[d];
-                    if (!inR(nx, ny, nz)) continue;
-                    int op = LightRules::OpacityAt(grid, nx + ox_, ny + oy_, nz + oz_);
-                    if (op >= 15) continue;
-                    int step = (op <= 0) ? 1 : op;
-                    if (step < 1) step = 1;
-                    int nl = LightPack::SaturateSub(level, step);
-                    int ni = nx + sizeX_ * (ny + sizeY_ * nz);
-                    int sky = LightPack::Sky(data_[(size_t)ni]);
-                    int cur = LightPack::Block(data_[(size_t)ni]);
-                    if (nl > cur) {
-                        data_[(size_t)ni] = LightPack::Make(sky, nl);
-                        grid.MarkRegionDirty(nx + ox_, ny + oy_, nz + oz_);
-                        q.push(ni);
-                    }
-                }
-            }
-        }
-        // Sky stays budgeted — never sync full-height flood here (FPS).
-        Enqueue(LightLayer::Sky,
-                minX - 2, oy_, minZ - 2,
-                maxX + 1, oy_ + sizeY_ - 1, maxZ + 1);
-        return;
-    }
+    int bx0 = wx0 - ox_; if (bx0 < 0) bx0 = 0;
+    int bx1 = wx1 - ox_; if (bx1 > sizeX_) bx1 = sizeX_;
+    int by0 = wy0 - oy_; if (by0 < 0) by0 = 0;
+    int by1 = wy1 - oy_; if (by1 > sizeY_) by1 = sizeY_;
+    int bz0 = wz0 - oz_; if (bz0 < 0) bz0 = 0;
+    int bz1 = wz1 - oz_; if (bz1 > sizeZ_) bz1 = sizeZ_;
+    if (bx0 >= bx1 || by0 >= by1 || bz0 >= bz1) return;
 
-    // Small edit: budgeted sky + block boxes only
-    int lx0 = minX - ox_; if (lx0 < 0) lx0 = 0;
-    int lx1 = maxX - ox_; if (lx1 > sizeX_) lx1 = sizeX_;
-    int lz0 = minZ - oz_; if (lz0 < 0) lz0 = 0;
-    int lz1 = maxZ - oz_; if (lz1 > sizeZ_) lz1 = sizeZ_;
-    if (lx0 < lx1 && lz0 < lz1)
-        PropagateSky(grid, lx0, lx1, 0, sizeY_, lz0, lz1);
-    const int margin = 2;
-    Enqueue(LightLayer::Sky,
-            minX - margin, oy_, minZ - margin,
-            maxX - 1 + margin, oy_ + sizeY_ - 1, maxZ - 1 + margin);
-    Enqueue(LightLayer::Block, minX, y0, minZ, maxX - 1, y1, maxZ - 1);
+    // Clear + reseeds emitters + BFS (handles place AND break of L>0 blocks)
+    PropagateBlock(grid, bx0, bx1, by0, by1, bz0, bz1);
+
+    // Remesh only XZ columns that intersect the box — stride 16, once
+    for (int z = bz0; z < bz1; z += 16)
+        for (int x = bx0; x < bx1; x += 16)
+            grid.MarkRegionDirty(x + ox_, 0, z + oz_);
+    if ((bz1 - 1) > bz0)
+        for (int x = bx0; x < bx1; x += 16)
+            grid.MarkRegionDirty(x + ox_, 0, (bz1 - 1) + oz_);
+    if ((bx1 - 1) > bx0)
+        for (int z = bz0; z < bz1; z += 16)
+            grid.MarkRegionDirty((bx1 - 1) + ox_, 0, z + oz_);
+
+    // Drop any pending budgeted updates — we just rebuilt block light in this area.
+    // Stale Sky/Block boxes were the permanent FPS drain while lamps stayed on-screen.
+    updates_.clear();
 }
 
 void LightMap::RefreshColumnSky(GridData& grid, int worldOx, int worldOz, int colsX, int colsZ) {
