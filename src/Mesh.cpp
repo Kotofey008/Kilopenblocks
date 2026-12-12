@@ -168,43 +168,153 @@ int RegionMesher::NeedFace(GridData& grid, int x, int y, int z, int face) {
         return 2;
     }
 
-    // Stairs (BMT 6): facing = state&3, upper = state&4
-    // Binary-ish: back face of stair gets full slab; step faces partial.
+    // Stairs (BMT 6) — kiloblocks GridDataFaces NeedFace* case 6.
+    // Raw dir = state&3 (same bits as neighbour tests). Do NOT use the
+    // geometry (st+2)&3 here; that mapping is only for AddBlockFace boxes.
+    //
+    // Critical fixes vs prior host:
+    //  - Never blanket-cull all faces when neighbour is same stair (inner riser
+    //    and step tread share face axes with outer walls).
+    //  - Normal (!upper) +Y always stays visible (tread mid-cell) even under a
+    //    full solid above — same as kiloblocks NeedFaceYP.
+    //  - Upper -Y always stays visible for the same reason.
     if (selfBmt == 6) {
-        int dir = selfSt & 3; // 0=+Z 1=-Z 2=+X 3=-X  (project convention used in ConfigureState)
-        bool upper = selfUpside;
-        // Map dir to "high" ourFace: 0→+Z(4), 1→-Z(5), 2→+X(0), 3→-X(1)
-        static const int kHighFace[4] = { 4, 5, 0, 1 };
-        int highFace = kHighFace[dir];
+        const int dir = selfSt & 3;
+        const bool upper = selfUpside;
+        // Binary face for this ourFace (0=XP 1=YP 2=ZP 3=XN 4=YN 5=ZN)
+        static const int kOurToBin[6] = { 0, 3, 1, 4, 2, 5 };
+        const int bf = (face >= 0 && face < 6) ? kOurToBin[face] : 0;
+
+        auto hiddenVs = [&](unsigned char nType, const Material* nMat) -> int {
+            if (nType == 0 || !nMat) return 2;
+            if (nType == selfType) return 0;
+            if (nMat->prop02() == 0) return 0; // opaque
+            return 2;
+        };
+
         if (nIdx < 0) {
-            if (face == 2) return upper ? 1 : 2; // +Y
-            if (face == 3) return upper ? 2 : 1; // -Y
+            // Boundary: high-side face is partial (return 3-ish → 2); others full-ish
+            if (bf == 1) return upper ? 2 : 1; // YP
+            if (bf == 4) return upper ? 1 : 2; // YN
+            // XP high when dir==3, XN when dir==1, ZP when dir==0, ZN when dir==2
+            if ((bf == 0 && dir == 3) || (bf == 3 && dir == 1) ||
+                (bf == 2 && dir == 0) || (bf == 5 && dir == 2))
+                return 2;
             return 2;
         }
+
         unsigned char nType = grid.cellTypes[nIdx];
         const Material* nMat = grid.GetMaterial((int)nType);
         unsigned short nSt = (nIdx < (int)grid.cellStates.size()) ? grid.cellStates[nIdx] : 0;
         uint8_t nBmt = nMat ? nMat->prop01() : 0;
-        if (nType == 0) return 2;
+        uint8_t nHt = nMat ? nMat->height() : 0x10;
+        const int ndir = nSt & 3;
+        const bool nUpper = (nSt & 4) != 0;
+
+        if (nType == 0)
+            return 2;
+
+        // --- YP (bf==1) ---
+        if (bf == 1) {
+            if (upper) {
+                // Top of upper stair reaches cell top — can hide against cover
+                if (nBmt != 6 && nBmt != 0)
+                    return (nHt < 16) ? 2 : 0;
+                if (nHt > 15) return 0;
+                return nUpper ? 2 : 0; // upside neigh → gap; bottom neigh → hide
+            }
+            // Normal stair: tread is mid-cell → ALWAYS emit (kiloblocks return 1/3)
+            if (nBmt == 6) {
+                if (nUpper && ((selfSt ^ nSt) & 3) == 0) return 1;
+                return 2;
+            }
+            if (nBmt != 0)
+                return 2;
+            if (nHt > 15) return 1;
+            return nUpper ? 2 : 1;
+        }
+
+        // --- YN (bf==4) ---
+        if (bf == 4) {
+            if (upper) {
+                // Upper stair bottom is mid-cell → ALWAYS emit
+                if (nBmt == 6) {
+                    if (!nUpper && ((selfSt ^ nSt) & 3) == 0) return 1;
+                    return 2;
+                }
+                if (nBmt != 0) return 2;
+                if (nHt > 15) return 1;
+                return !nUpper ? 2 : 1;
+            }
+            // Normal: bottom on cell floor — hide against full / upside below
+            if (nBmt != 6 && nBmt != 0)
+                return (nHt < 16) ? 2 : 0;
+            if (nHt > 15) return 0;
+            return !nUpper ? 2 : 0;
+        }
+
+        // --- Horizontal faces XP/XN/ZP/ZN ---
+        // "High-side" binary face for dir: 3→XP(0), 1→XN(3), 0→ZP(2), 2→ZN(5)
+        const bool isHighSide =
+            (bf == 0 && dir == 3) || (bf == 3 && dir == 1) ||
+            (bf == 2 && dir == 0) || (bf == 5 && dir == 2);
+
+        if (isHighSide) {
+            // Facing out of the tall half — partial cover rules (kb dir==face)
+            if (nType == selfType && selfMat->allFaces()) return 3;
+            if (nBmt != 0) {
+                if (nBmt == 6) {
+                    if (ndir == dir) return 1; // same high-side facing
+                    return ((selfSt ^ nSt) & 4) == 0 ? 1 : 3;
+                }
+                return 2;
+            }
+            if (nHt > 15) return 1; // still show high silhouette against full
+            if (nHt <= 7) return 2;
+            return ((nSt ^ selfSt) & 4) == 0 ? 1 : 3;
+        }
+
+        // Non-high side: may be fully covered by matching neighbour solid/stair
         if (nBmt == 6) {
-            // Same orientation+upper → cull shared face; else emit
-            if ((nSt & 7) == (selfSt & 7)) return 0;
+            // kiloblocks-style dir pairs — never hide solely because (st&7) matches
+            if (((nSt ^ selfSt) & 4) != 0) {
+                // different upper bit: hide only if neighbour high-side faces us
+                if (bf == 0) return ndir != 3 ? 2 : 0;
+                if (bf == 3) return ndir != 1 ? 2 : 0;
+                if (bf == 2) return ndir != 0 ? 2 : 0;
+                if (bf == 5) return ndir != 2 ? 2 : 0;
+                return 2;
+            }
+            // same upper: hide when neighbour orientation covers this side
+            if (bf == 0) { // XP
+                if (dir == 1) return ndir != 3 ? 2 : 0;
+                if (dir == 0) return (ndir == 0 || ndir == 3) ? 0 : 2;
+                return (unsigned)(ndir - 2) < 2u ? 0 : 2;
+            }
+            if (bf == 3) { // XN
+                if (dir == 3) return ndir != 1 ? 2 : 0;
+                if (dir == 0) return ndir < 2 ? 0 : 2;
+                if (dir == 2) return (unsigned)(ndir - 1) < 2u ? 0 : 2;
+                return 0;
+            }
+            if (bf == 2) { // ZP
+                if (dir == 3) return (ndir == 3 || ndir == 0) ? 0 : 2;
+                if (dir == 1) return ndir < 2 ? 0 : 2;
+                return ndir != 0 ? 2 : 0;
+            }
+            if (bf == 5) { // ZN
+                if (dir == 3) return (unsigned)(ndir - 2) < 2u ? 0 : 2;
+                if (dir == 1) return (unsigned)(ndir - 1) < 2u ? 0 : 2;
+                if (dir == 0) return ndir != 2 ? 2 : 0;
+                return 0;
+            }
             return 2;
         }
-        if (nBmt == 7) return 2;
-        if (nBmt != 0) return 2;
-        uint8_t nHt = nMat ? nMat->height() : 0x10;
-        if (nHt > 0x0f) {
-            // Full solid neighbour: hide faces fully covered
-            if (face == 2 && !upper) return 0;
-            if (face == 3 && upper) return 0;
-            if (face != highFace && face != 2 && face != 3) {
-                // side against full solid — still need step silhouette on high side
-                return (face == highFace) ? 2 : 0;
-            }
-            return (face == highFace) ? 2 : 0;
-        }
-        return 2;
+        if (nBmt != 0)
+            return 2;
+        // BMT0 neighbour
+        if (nHt < 16) return 2;
+        return 0; // full solid covers non-high side
     }
 
     // ========== BMT 0 solid / slab ==========
@@ -1154,10 +1264,12 @@ void RegionMesher::AddBlockFace(MeshBuffer& out, GridData& grid, int x, int y, i
     }
 
     // ---- BMT 6 stairs ----
-    // EXPS/binary state&3: match kStairsBackFace + inverted vs player-look heuristic
-    // state 0 → high on −Z, 1 → +X, 2 → +Z, 3 → −X  (i.e. old map with +2)
+    // Emit whole model once (like door/fence). Per-face AddMesh calls would
+    // drop the inner riser whenever NeedFace culled that axis against a neighbour.
+    // EXPS state&3 → geometry via +2 (kStairsBackFace / prior host map).
     if (cls == 6) {
-        int dir = (st + 2) & 3; // decode EXPS state → internal high-side map
+        if (ourFace != 0) return;
+        int dir = (st + 2) & 3;
         bool upper = (st & 4) != 0;
         int low[6] = {0, 0, 0, 128, 64, 128};
         int high[6] = {0, 64, 0, 128, 128, 128};
@@ -1170,8 +1282,35 @@ void RegionMesher::AddBlockFace(MeshBuffer& out, GridData& grid, int x, int y, i
         else if (dir == 1) { high[0] = 0;  high[3] = 64; }
         else if (dir == 2) { high[2] = 0;  high[5] = 64; }
         else               { high[0] = 64; high[3] = 128; }
-        emitBox(low);
-        emitBox(high);
+
+        // Outer faces gated by NeedFace; interior step faces always drawn.
+        // ourFace map: 0=+X 1=-X 2=+Y 3=-Y 4=+Z 5=-Z
+        // Inward (riser) face of high box = opposite of high direction:
+        // dir0 +Z → riser -Z(5); dir1 -X → +X(0); dir2 -Z → +Z(4); dir3 +X → -X(1)
+        static const int kRiserOur[4] = { 5, 0, 4, 1 };
+        const int riser = kRiserOur[dir & 3];
+
+        auto emitOne = [&](const int* b, int of) {
+            float uv[8], u0, v0, u1, v1;
+            int bf = OurToBin(of);
+            BoxCropUV(mat, bf, b, u0, v0, u1, v1, uv);
+            uint32_t c = FaceColor(lights, x, y, z, of);
+            EmitBoxOurFace(out, fx, fy, fz, b, of, uv, c);
+        };
+
+        for (int of = 0; of < 6; ++of) {
+            int nf = NeedFace(grid, x, y, z, of);
+            if (nf != 0) {
+                emitOne(low, of);
+                emitOne(high, of);
+            }
+        }
+        // Always: riser (inner vertical) + mid tread plane
+        emitOne(high, riser);
+        if (!upper)
+            emitOne(low, 2); // top of lower step
+        else
+            emitOne(high, 3); // bottom of upper step (mid plane)
         return;
     }
 
@@ -1584,7 +1723,7 @@ void RegionMesher::Build(GridData& grid, int ox, int oy, int oz,
                     AddTorch(dst, grid, wx, wy, wz, *mat, lights);
                 } else if (cls == 3) {
                     AddLadder(dst, grid, wx, wy, wz, *mat, lights);
-                } else if (cls == 5 || cls == 7 || cls == 8 || cls == 9 || cls == 10) {
+                } else if (cls == 5 || cls == 6 || cls == 7 || cls == 8 || cls == 9 || cls == 10) {
                     AddBlockFace(dst, grid, wx, wy, wz, *mat, /*ourFace=*/0, /*nf=*/1, lights);
                 } else {
                     for (int face = 0; face < 6; ++face) {
