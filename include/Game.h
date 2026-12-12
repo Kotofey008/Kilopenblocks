@@ -9,12 +9,11 @@
 #include "UIElement.h"
 #include "GameUIMetrics.h"
 #include "Font.h"
-#include "Stream.h"
-#include <cstdint>
 #include <string>
 #include <vector>
 #include <functional>
 #include <map>
+class Stream;
 
 // Central Game class — methods recovered from symbols + UI message strings in start.scene / ui/*.txt
 // Message DSL examples:
@@ -26,75 +25,36 @@
 
 // GameHeader layout recovered from SaveGameHeader sequential ByteOrderSerialize of 4-byte fields
 // Offsets 0,4,8,0xc,0x10,0x14,0x18,... — exact field names still partial
-// save%02d.dat StorageFile header object (magic EXPS). NOT a separate header_*.dat file.
 struct GameHeader {
-    static constexpr int kMagic = 0x53505845;  // 'EXPS'
-    static constexpr int kVersion = 0x132;
-    int magic = 0;
-    int reserved = 0;
-    int version = 0;
-    int creationTime = 0;
-    int modificationTime = 0;
-    int sizeY = 128;
-    int minX = 0, minZ = 0;
-    int maxX = 0, maxZ = 0;
+    // Layout recovered from UpdateGameListUI / SaveGameHeader field use in binary
+    int magic = 0x53505845;     // 'EXPS' when valid save (binary compares 0x53505845)
+    int version = 133;
+    int worldMinX = 0, worldMinY = 0, worldMinZ = 0;
+    int worldMaxX = 0, worldMaxY = 0, worldMaxZ = 0;
     int terrainType = 0;
-    float groundLevel = 0.5f;
-    float flyingBlocks = 0.5f;
-    uint64_t seed = 0;
-    int64_t timeOfDay = 0;
-    int64_t timeShift = 0;
-    float position[3] = {0, 0, 0};
-    float xRotation = 0;
-    float yRotation = 0;
+    int seed = 0;
     int flags = 0;
-    float cloudsOffset[2] = {0, 0};
+    int createTime = 0;         // unix-ish; TimeStr in UpdateGameListUI
+    int modifyTime = 0;
+    float spawnX = 0, spawnY = 0, spawnZ = 0;
+    // legacy aliases used by older Ser paths
+    int worldSizeX = 0, worldSizeY = 0, worldSizeZ = 0;
 };
 
-// Select Terrain list entry (3rd-party GameItem)
-struct GameItem {
-    int slot = -1;
-    int size = 0;
-    GameHeader header;
-};
-
-static constexpr int kNumSaveSlots = 100; // freeSlot_ == 100 → none
-static constexpr uint32_t kStorageMagicEXP1 = 0x31505845u; // 'EXP1'
-
-// game.dat (magic EXPG)
 struct GameSettings {
-    static constexpr int kMagic = 0x47505845;  // 'EXPG'
-    static constexpr int kVersion = 0x133;
-    int magic = kMagic;
-    int reserved = 0;
-    int version = kVersion;
-    int currentGame = 100;  // 100 = none (binary)
-    int gameState = 0;
     int drawDistance = 1;
     int leavesQuality = 2;
     int clouds = 1;
     int animatedWater = 1;
-    int screenSize = 0;
     float sensitivity = 1.f;
+    float timeOfDay = 0.5f;
 };
-
-
-// Uncompressed A8R8G8B8 DDS thumbnail (save%02d.dds) — matches original DDSFile path
-struct ScreenshotImage {
-    int width = 0;
-    int height = 0;
-    std::vector<uint32_t> pixels; // AARRGGBB top-left first
-    void Clear() { width = height = 0; pixels.clear(); }
-};
-bool SaveDDS(const char* path, const ScreenshotImage& image);
-bool LoadDDS(const char* path, ScreenshotImage& image);
 
 class Game {
 public:
-    // Binary / 3rd-party: Test=0 Flat=1 Earth=2 Shore=3
-    enum class TerrainType { Test = 0, Flat = 1, Earth = 2, Shore = 3, Count };
+    enum class TerrainType { Earth = 0, Flat = 1, Test = 2, Count };
     enum class DrawDistance { Tiny = 0, Short = 1, Normal = 2, Far = 3, Count }; // binary 0..3 labels Tiny/Short/Normal/Far
-    // LeavesQuality values: Off=0 Fast=1 Fancy=2 (use GridData::LeavesQuality)
+    enum class LeavesQuality { Low = 0, Medium = 1, High = 2, Count }; // matches GridData default 2
     enum class GameState { Menu = 0, Playing = 1, Loading = 2, Paused = 3 };
     enum class MessagePriority { Low = 0, Normal = 1, High = 2 };
 
@@ -106,16 +66,9 @@ public:
     void ApplySceneConfigs(); // push Globals/Camera/EntityPlayerSet into runtime systems
     void InitSceneConnections();
     void Play(int slot);
-    // frameDt: real seconds since last Frame (capped). Physics uses fixed 0.02 substeps
-    // (binary SimplePlayer::Update). Decouples movement from display refresh rate.
-    void Update(float frameDt = 1.f / 60.f);
+    void Update();
     void TryBreakBlock();
     void TryPlaceBlock(unsigned char blockType);
-    // Binary EntityPlayer mode 3 → ActivateCell (E / hud_activate)
-    void TryActivateBlock();
-    // Crosshair hit refreshed each Update() for DrawCursor
-    const GridDataTraceResult& GetCrosshairHit() const { return crosshairHit_; }
-    bool HasCrosshairHit() const { return crosshairHit_.hit; }
     void SetAnimatedWater(bool on);
     FluidAnim fluidAnim;
     void SpawnPlayer();
@@ -127,18 +80,10 @@ public:
     void SelectScreenSize(ScreenSizeEnum e);
     void ApplyUIMetrics();
     void UpdateTerrainType();   // from UI "Game Call UpdateTerrainType"
-    void UpdateTerrainSize();                        // 0x65c90
-    void UpdateTestFlyingBlocks();                   // 0x65900
-    void UpdateTestGroundLevel();
+    void UpdateTerrainSize();
     void CreateElement();       // "Game CreateElement" — create new terrain
     void EnterGameList();
     void LeaveGameList();
-    // Title screen (start_ui): Select Terrain | New Terrain
-    void ShowStartScreen();
-    // Menu-state: keep start_ui / open sub-menu, or fall back to HUD
-    void EnsureStartupWorldSelectUI();
-    // After EGL context loss / ApplyUIMetrics panel reload
-    void RestoreUIAfterContextRecreate();
     void UpdateGameListUI();
     void InsertGame(int a, int b);
 
@@ -210,18 +155,9 @@ public:
     void SaveGameHeader(GameHeader& hdr, class Stream& stream);
     void LoadGameHeader(GameHeader& hdr, class Stream& stream);
     void SaveGameSettings(GameSettings& settings, class Stream& stream);
-    void LoadGameSettings(GameSettings& settings, class Stream& stream);
     void UpdateAndSaveGameHeader();
     void UpdateAndSaveGameSettings(GameState state);
-    void LoadGameSettingsFile();  // game.dat
-    // Used by streaming world gen (one column range)
-    void GenerateColumnRange(GridData& g, int x0, int z0, int x1, int z1, int slot);
-    // GridData stream callback (C linkage shape)
-    static void StreamGenThunk(void* user, GridData& grid, int x0, int z0, int x1, int z1);
     void SaveScreenshot();
-    // After RenderWorld, before HUD: glReadPixels + downsample if pending
-    void CaptureScreenshotIfPending(int screenW, int screenH);
-    void RequestScreenshotCapture(); // open menu while playing
     bool SaveWorld(int slot);
     bool LoadWorld(int slot);
 
@@ -229,8 +165,6 @@ public:
     // Accessors
     GridData& GetGrid() { return grid_; }
     EntityPlayer* GetLocalPlayer() { return playerSet_.GetLocalPlayer(); }
-    EntityPlayerSet& GetPlayerSet() { return playerSet_; }
-    const EntityPlayerSet& GetPlayerSet() const { return playerSet_; }
     Camera& GetCamera() { return camera_; }
     InputMgr& GetInput() { return input_; }
     UIDocument& GetHud() {
@@ -247,12 +181,8 @@ public:
     bool HudLoaded() const { return hudLoaded_; }
     bool MenuLoaded() const { return menuLoaded_; }
     bool IsMenuOpen() const { return menuOpen_; }
-    // True when player must pick a save (cannot dismiss to empty world).
-    bool IsForcedWorldSelect() const { return forceWorldSelect_; }
     void OpenMenu();
     void CloseMenu();
-    // Scan files dir for save%02d.dat; updates gameListSlots_/Count.
-    int ScanSaveSlots();
     // Called from input path after InputMgr::TouchPressEvent
     void HandleTouchPress(int x, int y);
     void HandleTouchMove(int x, int y);
@@ -286,9 +216,6 @@ public:
         r = waterPlaneR_; g = waterPlaneG_; b = waterPlaneB_; a = waterPlaneA_;
     }
     GameState GetState() const { return state_; }
-    int GetActiveSaveSlot() const { return activeSaveSlot_; }
-    int GetWorldEpoch() const { return worldEpoch_; }
-    bool IsScreenshotPending() const { return screenshotPending_; }
     TerrainType GetTerrainType() const { return terrainType_; }
 
     // Static data observed
@@ -297,40 +224,18 @@ public:
 private:
     GridData grid_;
     Scene scene_;
-    TerrainGeneratorTest genTest_;
-    TerrainGeneratorFlat genFlat_;
     TerrainGeneratorEarth genEarth_;
-    TerrainGeneratorShore genShore_;
+    TerrainGeneratorFlat genFlat_;
     GameState state_ = GameState::Menu;
     TerrainType terrainType_ = TerrainType::Earth;
-    bool screenshotPending_ = false;
-    bool screenshotValid_ = false; // true only after a successful glReadPixels capture
-    int screenshotSlot_ = -1; // slot the pending/last capture belongs to
-    int listThumbSlot_ = -1;  // which slot listThumbTex_ currently shows (-1 = none)
-    int screenshotWidth_ = 330;
-    int screenshotHeight_ = 198;
-    // Create() only: wait a few rendered frames, then one capture. Never during play.
-    int createScreenshotFrames_ = -1;
-    int screenshotBlackRetries_ = 0;
-    ScreenshotImage screenshot_;
-    Texture screenshotTex_; // current slot preview
-    Texture listThumbTex_;  // DDS loaded for list
-    float flatGroundLevel_ = 0.5f;
-    float testGroundLevel_ = 0.5f;
-    float testFlyingBlocks_ = 0.5f;
-    int terrainSizeIndex_ = 3; // binary +0x238 — index into world-size table
-    int64_t worldSeed_ = 0;    // EXPS seed; drives on-demand column gen
-    // Live EXPS header (binary header_) — position/rotation written on pause/save
-    GameHeader header_;
-    bool headerLoaded_ = false; // true after Play loaded EXPS from save%02d.dat
     // Applied settings (binary +0x84 / +0x88 / +0x8c / +0x8d)
     DrawDistance drawDistance_ = DrawDistance::Normal;
-    GridData::LeavesQuality leavesQualityApplied_ = GridData::LeavesQuality::Fancy;
+    GridData::LeavesQuality leavesQualityApplied_ = GridData::LeavesQuality::High;
     bool cloudsEnabled_ = true;
     bool animatedWater_ = true;
     // Pending from Select* (binary +0xd30 / +0xd34 / +0xd38 / +0xd39)
     DrawDistance drawDistancePending_ = DrawDistance::Normal;
-    GridData::LeavesQuality leavesQualityPending_ = GridData::LeavesQuality::Fancy;
+    GridData::LeavesQuality leavesQualityPending_ = GridData::LeavesQuality::High;
     bool cloudsPending_ = true;
     bool animatedWaterPending_ = true;
     // Draw-distance world half-extents table @ VA 0x109e60 (GOT 0x12ce04)
@@ -338,15 +243,10 @@ private:
     static const int s_DrawDistanceSize[4][3];
     int paletteItem_ = 0;   // binary +0xdac (absolute S-index)
     int palettePage_ = 0;   // binary +0xdb0 (page base, multiples of 9)
-    int gameListIndex_ = 0; // binary +0x1ec — selectedGame_ alias
-    int gameListCount_ = 0; // gameList_.size()
-    std::vector<int> gameListSlots_; // legacy slot-only list (kept in sync)
-    std::vector<GameItem> gameList_; // full 3rd-party list with headers
-    int freeSlot_ = kNumSaveSlots; // first unused 0..99
+    int gameListIndex_ = 0; // binary +0x1ec — SelectNext/Prev
+    int gameListCount_ = 0; // derived from vector size at +0x1f4/+0x1f8
+    std::vector<int> gameListSlots_; // slot indices found on disk (binary vector at +0x1f4)
     int activeSaveSlot_ = 0; // binary +0x1f0 used by Create/Play
-    int worldEpoch_ = 0; // bumps on every Play() so GL can drop old meshes
-    bool SkipStorageHeader(FileStream& fs);
-    bool LoadGameHeaderFromSaveFile(const char* path, GameHeader& out, int* outSize);
     int screenW_ = 800;
     int screenH_ = 480;
     float timeOfDay_ = 0.5f;
@@ -357,17 +257,12 @@ private:
     int pendingScreenSize_ = 0;     // binary +0xd28
     bool screenSizeDirty_ = false;  // binary +0x98
     float timeMultiplier_ = 1.f; // Globals.TimeMultiplier from start.scene
-    long long worldTimeMs_ = 0;  // Game+0x40 clock accumulator (binary UpdateTime)
-    // Physics fixed-step accumulator (binary SimplePlayer::Update uses 0.02 substeps).
-    float physicsAccum_ = 0.f;
-    bool timeSliderApplyClock_ = false; // true only while user drags time slider
     // GridModel plane colors + procedural flag (from start.scene)
     float waterPlaneR_ = 0.f, waterPlaneG_ = 0.f, waterPlaneB_ = 0.f, waterPlaneA_ = 0.f;
     float lavaPlaneR_ = 0.f, lavaPlaneG_ = 0.f, lavaPlaneB_ = 0.f, lavaPlaneA_ = 0.f;
     bool useProceduralTextures_ = true;
     EntityPlayerSet playerSet_;
     EntityPlayer* player_ = nullptr;
-    GridDataTraceResult crosshairHit_;
     Camera camera_;
     InputMgr input_;
     UIDocument hud_;
@@ -376,8 +271,6 @@ private:
     bool hudLoaded_ = false;
     bool menuLoaded_ = false;
     bool menuOpen_ = false;
-    // When true: select_terrain is modal — CloseMenu/LeaveGameList cannot enter void world.
-    bool forceWorldSelect_ = false;
     std::vector<UIPanel> uiPanels_;
     // Touch press→release click path (binary CheckElementState 0x8000 on release)
     UIPanel* pressedPanel_ = nullptr;

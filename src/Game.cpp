@@ -1,165 +1,25 @@
-#include <cerrno>
-#if defined(__ANDROID__)
-#include <GLES/gl.h>
-#endif
 #include "Game.h"
 #include "Stream.h"
 #include "Loc.h"
 #include "GameUIMetrics.h"
-#include "Assets.h"
-#if defined(__ANDROID__)
-#include <android/log.h>
-#define GAME_LOGI(...) ((void)__android_log_print(ANDROID_LOG_INFO, "ExplorationLite", __VA_ARGS__))
-#define GAME_LOGE(...) ((void)__android_log_print(ANDROID_LOG_ERROR, "ExplorationLite", __VA_ARGS__))
-#else
-#define GAME_LOGI(...) ((void)0)
-#define GAME_LOGE(...) ((void)0)
-#endif
 #include <cmath>
-#include <chrono>
 #include <iostream>
 #include <sstream>
 #include <algorithm>
 #include <cstring>
 #include <cstdio>
 #include <vector>
-#include <map>
 #include <strings.h> // strcasecmp
-
-// Memory buffer stream for EXPS header pack/unpack (used by list UI + save)
-namespace {
-class MemStream : public Stream {
-public:
-    explicit MemStream(std::vector<uint8_t>& buf, bool writing)
-        : buf_(buf), writing_(writing), pos_(0) {
-        if (writing) buf_.clear();
-    }
-    bool IsOpen() const override { return true; }
-    void Serialize(void* data, int size) override {
-        if (size <= 0) return;
-        if (writing_) {
-            size_t n = buf_.size();
-            buf_.resize(n + (size_t)size);
-            std::memcpy(buf_.data() + n, data, (size_t)size);
-            pos_ = (int)buf_.size();
-        } else {
-            if (pos_ + size > (int)buf_.size()) size = (int)buf_.size() - pos_;
-            if (size > 0) std::memcpy(data, buf_.data() + pos_, (size_t)size);
-            pos_ += size;
-        }
-    }
-private:
-    std::vector<uint8_t>& buf_;
-    bool writing_;
-    int pos_;
-};
-}  // namespace
 
 // Observed static world-size table (values still approximate; symbol s_WorldSizesHi size 72)
 int Game::s_WorldSizesHi[] = { 128, 256, 384, 512, 640, 768, 896, 1024, 0 };
 // Binary table @ VA 0x109e60 (GOT @ 0x12ce04), stride 12, levels 0..3
-
-// ---------------------------------------------------------------------------
-// Uncompressed A8R8G8B8 DDS (binary DDSFile::Save / 3rd-party SaveDDS)
-// ---------------------------------------------------------------------------
-bool SaveDDS(const char* path, const ScreenshotImage& image) {
-    if (!path || image.width <= 0 || image.height <= 0) return false;
-    if ((int)image.pixels.size() < image.width * image.height) return false;
-    uint32_t header[32] = {};
-    header[0] = 0x20534444u; // "DDS "
-    header[1] = 124;
-    header[2] = 0x100fu;     // caps | height | width | pitch | pixelformat
-    header[3] = (uint32_t)image.height;
-    header[4] = (uint32_t)image.width;
-    header[5] = (uint32_t)image.width * 4;
-    header[19] = 32;         // pf size
-    header[20] = 0x41u;      // DDPF_RGB | DDPF_ALPHAPIXELS
-    header[22] = 32;         // bit count
-    header[23] = 0x00ff0000u;
-    header[24] = 0x0000ff00u;
-    header[25] = 0x000000ffu;
-    header[26] = 0xff000000u;
-    header[27] = 0x1000u;    // DDSCAPS_TEXTURE
-    FILE* f = std::fopen(path, "wb");
-    if (!f) {
-#if defined(__ANDROID__) || defined(ANDROID)
-        GAME_LOGE("SaveDDS fopen FAILED path=%s errno=%d", path, errno);
-#else
-        (void)path;
-#endif
-        return false;
-    }
-    bool ok = std::fwrite(header, 4, 32, f) == 32;
-    ok = ok && std::fwrite(image.pixels.data(), 4, (size_t)image.width * image.height, f)
-                == (size_t)image.width * (size_t)image.height;
-    std::fflush(f);
-    std::fclose(f);
-    if (!ok) {
-#if defined(__ANDROID__) || defined(ANDROID)
-        GAME_LOGE("SaveDDS fwrite FAILED path=%s", path);
-#endif
-        std::remove(path);
-        return false;
-    }
-    return true;
-}
-
-bool LoadDDS(const char* path, ScreenshotImage& image) {
-    image.Clear();
-    if (!path) return false;
-    FILE* f = std::fopen(path, "rb");
-    if (!f) return false;
-    uint32_t header[32];
-    bool ok = std::fread(header, 4, 32, f) == 32 && header[0] == 0x20534444u && header[22] == 32;
-    if (ok) {
-        int h = (int)header[3], w = (int)header[4];
-        ok = w > 0 && h > 0 && w <= 4096 && h <= 4096;
-        if (ok) {
-            image.width = w;
-            image.height = h;
-            image.pixels.resize((size_t)w * (size_t)h);
-            ok = std::fread(image.pixels.data(), 4, image.pixels.size(), f) == image.pixels.size();
-            if (ok && header[26] == 0) {
-                for (auto& px : image.pixels) px |= 0xff000000u;
-            }
-            if (!ok) image.Clear();
-        }
-    }
-    std::fclose(f);
-    return ok && image.width > 0;
-}
-
 const int Game::s_DrawDistanceSize[4][3] = {
     {96, 128, 96},   // Tiny
     {128, 128, 128}, // Short
     {160, 128, 160}, // Normal
     {192, 128, 192}, // Far
 };
-
-// Game::s_WorldSizesLo @ RO 0x109da0 / s_WorldSizesHi @ 0x109e00 — must be visible to Play()
-static const int kWorldSizeTableLo[][3] = {
-    {128, 64, 128},
-    {256, 64, 256},
-    {512, 64, 512},
-    {1024, 64, 1024},
-    {2048, 64, 2048},
-    {4096, 64, 4096},
-};
-static const int kWorldSizeTableHi[][3] = {
-    {128, 128, 128},
-    {256, 128, 256},
-    {512, 128, 512},
-    {1024, 128, 1024},
-    {2048, 128, 2048},
-    {4096, 128, 4096},
-};
-static const int kWorldSizeCount = 6;
-
-static const int (*ActiveWorldSizeTable())[3] {
-    // Binary picks Lo when GetScreenWidth() < 0x280 (640). Prefer Hi until screen known.
-    (void)kWorldSizeTableLo;
-    return kWorldSizeTableHi;
-}
 
 Game::Game() {
     scene_.grid = &grid_;
@@ -172,7 +32,6 @@ void Game::InitUI() {
     // start.scene FileName "Screen/ui/hud.txt" / "Screen/ui/menu.txt" → assets/ui/
     // Localize table (GLApplication::Localize @ 0x6fd50) from assets/loc/<lang>.csv
     // Language is set by GLApplication before InitUI via InitFromSystem; default en here.
-    LoadGameSettingsFile();  // game.dat (EXPG)
     if (Localization::Instance().CurrentLang().empty())
         Localization::Instance().LoadLanguage("en");
     scene_.Load("scenes/start.scene");
@@ -184,66 +43,35 @@ void Game::InitUI() {
     // Panels own the UIDocument; GetHud()/GetMenu() return panel docs.
     hudLoaded_ = false;
     menuLoaded_ = false;
-    state_ = GameState::Menu;
-    menuOpen_ = true;
     for (auto& p : uiPanels_) {
-        if (!p.loaded) continue;
-        // Default: only main menu visible; hide HUD / full_version / subpanels
-        bool isMenu = (p.sceneName == "menu_ui");
-        bool isHud = (p.sceneName == "hud_ui");
-        bool isFull = (p.sceneName.find("full_version") != std::string::npos);
-        p.visible = isMenu;
-        p.doc.SetAllVisible(isMenu);
-        if (isHud) hudLoaded_ = true;
-        if (isMenu) {
-            menuLoaded_ = true;
-            // Same screen position as Select Terrain — must stay hidden (Visible=0 in menu.txt)
-            if (UIElement* fv = p.doc.Find("menu_full_version")) {
-                fv->visible = false;
-                fv->hitTest = false;
-            }
+        if (p.sceneName == "hud_ui" && p.loaded) {
+            hudLoaded_ = true;
+            p.visible = true; // HUD visible at start
+            p.doc.SetAllVisible(true);
         }
-        if (isFull) {
+        if (p.sceneName == "menu_ui" && p.loaded) {
+            menuLoaded_ = true;
             p.visible = false;
             p.doc.SetAllVisible(false);
         }
     }
-    SetPanelVisiblePattern("full_version_*", false);
-    SetPanelVisiblePattern("hud_*", false);
-    SetPanelVisiblePattern("select_terrain_*", false);
-    SetPanelVisiblePattern("new_terrain_*", false);
-    SetPanelVisiblePattern("options_*", false);
-    SetPanelVisiblePattern("menu_*", true);
-    // SetPanelVisiblePattern(menu) re-applies SetAllVisible — hide full version again
-    for (auto& p : uiPanels_) {
-        if (!p.loaded) continue;
-        if (UIElement* fv = p.doc.Find("menu_full_version")) {
-            fv->visible = false;
-            fv->hitTest = false;
-        }
-    }
-
-    if (!hudLoaded_)
+    // If panel load missed, fall back to direct asset load into legacy members
+    if (!hudLoaded_) {
         hudLoaded_ = hud_.LoadAsset("ui/hud.txt");
+    }
     if (!menuLoaded_) {
         menuLoaded_ = menu_.LoadAsset("ui/menu.txt");
-        if (menuLoaded_) menu_.SetAllVisible(true);
+        if (menuLoaded_) menu_.SetAllVisible(false);
     }
+    // Game::LoadFont — Sans sizes used by UI (font/font_N.txt)
+    // Metrics base ~22 at 800-wide; preload nearby sizes for scale variants.
     fonts_.FindOrLoad("Sans", 16);
     fonts_.FindOrLoad("Sans", 18);
     fonts_.FindOrLoad("Sans", 20);
     fonts_.FindOrLoad("Sans", 22);
     fonts_.FindOrLoad("Sans", 24);
     fonts_.FindOrLoad("Sans", 28);
-    menuOpen_ = true;
-    state_ = GameState::Menu;
-
-    // Cold start: title start_ui (Select Terrain | New Terrain). Modal until Play.
-    forceWorldSelect_ = true;
-    ShowStartScreen();
-    EnsureStartupWorldSelectUI();
-    GAME_LOGI("InitUI: start_ui (slot hint=%d, saves=%d)",
-              activeSaveSlot_, ScanSaveSlots());
+    menuOpen_ = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -300,14 +128,7 @@ void Game::ApplyUIMetrics() {
     int w = screenW_ > 0 ? screenW_ : 800;
     int h = screenH_ > 0 ? screenH_ : 480;
     uiMetrics_.Init(w, h, screenSizeEnum_);
-    // ApplyMetrics is not idempotent → reload design assets, but MUST preserve
-    // which panel was on screen. OnCreateGLContext calls this after every
-    // resume; previously all panels came back with visible=false → blank UI
-    // (text/HUD gone until user opened a menu and forced visibility again).
-    std::map<std::string, bool> wasVisible;
-    for (const auto& p : uiPanels_)
-        wasVisible[p.sceneName] = p.visible;
-
+    // Reload panels from design assets then scale once (ApplyMetrics is not idempotent)
     if (!uiPanels_.empty()) {
         LoadUIPanelsFromScene();
         for (auto& p : uiPanels_) {
@@ -315,59 +136,24 @@ void Game::ApplyUIMetrics() {
             p.doc.ApplyMetrics(uiMetrics_);
             p.doc.SetGridData(&grid_);
             p.doc.ResolveAll((float)w, (float)h);
-            if (p.sceneName == "hud_ui")
+            if (p.sceneName == "hud_ui") {
                 hudLoaded_ = true;
-            else if (p.sceneName == "menu_ui")
+                p.visible = !menuOpen_;
+                p.doc.SetAllVisible(p.visible);
+            } else if (p.sceneName == "menu_ui") {
                 menuLoaded_ = true;
-            auto it = wasVisible.find(p.sceneName);
-            if (it != wasVisible.end() && it->second) {
-                p.visible = true;
-                p.doc.SetAllVisible(true);
+                p.visible = menuOpen_;
+                p.doc.SetAllVisible(p.visible);
+            } else {
+                // keep prior visibility if any
             }
         }
     }
-    // If reload wiped everything (first metrics pass / unknown names), restore
-    // a sane screen from game state rather than leaving a blank framebuffer.
-    RestoreUIAfterContextRecreate();
     std::cout << "GameUIMetrics: enum=" << (int)screenSizeEnum_
               << " physical=" << w << "x" << h
               << " logicalW=" << uiMetrics_.logicalW
               << " button=" << uiMetrics_.buttonSize
               << " font=" << uiMetrics_.fontSize << std::endl;
-}
-
-void Game::RestoreUIAfterContextRecreate() {
-    // Called after EGL context rebuild / UI panel reload.
-    bool anyVisible = false;
-    for (const auto& p : uiPanels_) {
-        if (p.visible && p.loaded) {
-            anyVisible = true;
-            break;
-        }
-    }
-    if (anyVisible) {
-        SyncMenuOpenFromPanels();
-        return;
-    }
-
-    if (state_ == GameState::Playing) {
-        if (menuOpen_) {
-            // In-game pause / options — put main menu chrome back
-            OpenMenu();
-        } else {
-            SetPanelVisiblePattern("hud_*", true);
-            SetPanelVisiblePattern("menu_*", false);
-            SetPanelVisiblePattern("select_terrain_*", false);
-            SetPanelVisiblePattern("options_*", false);
-            menuOpen_ = false;
-            input_.SetMenuMode(false);
-        }
-    } else {
-        // Title screen
-        forceWorldSelect_ = true;
-        ShowStartScreen();
-        EnsureStartupWorldSelectUI();
-    }
 }
 
 void Game::SelectScreenSize(ScreenSizeEnum e) {
@@ -377,10 +163,13 @@ void Game::SelectScreenSize(ScreenSizeEnum e) {
     LoadUIPanelsFromScene();
     ApplyUIMetrics();
     for (auto& p : uiPanels_) {
-        if (p.sceneName == "hud_ui" && p.loaded)
+        if (p.sceneName == "hud_ui" && p.loaded) {
             hudLoaded_ = true;
-        else if (p.sceneName == "menu_ui" && p.loaded)
+            p.visible = !menuOpen_;
+            p.doc.SetAllVisible(p.visible);
+        } else if (p.sceneName == "menu_ui" && p.loaded) {
             menuLoaded_ = true;
+        }
     }
     RefreshDynamicUILabels();
 }
@@ -397,63 +186,11 @@ bool Game::MatchNamePattern(const std::string& name, const std::string& pattern)
 }
 
 void Game::SetPanelVisiblePattern(const std::string& pattern, bool visible) {
-    // HUD is allowed in Menu state as a recovery path (hud_menu → OpenMenu /
-    // EnterGameList). Do not gate hud_* visibility on GameState.
     for (auto& p : uiPanels_) {
         if (MatchNamePattern(p.sceneName, pattern)) {
             p.visible = visible;
             // Element visibility so Draw skips hidden trees
             p.doc.SetAllVisible(visible);
-            // menu_full_version sits on the same rect as menu_select_terrain
-            // (Visible=0 in menu.txt). SetAllVisible(true) re-shows it — force off.
-            if (visible && p.sceneName.find("menu") != std::string::npos) {
-                if (UIElement* fv = p.doc.Find("menu_full_version")) {
-                    fv->visible = false;
-                    fv->hitTest = false;
-                }
-            }
-        }
-    }
-    // Full-version *panel* (full_version_ui) stays hidden unless user opens it
-    if (visible && (pattern.find("menu") != std::string::npos)) {
-        for (auto& p : uiPanels_) {
-            if (!p.loaded) continue;
-            if (p.sceneName.find("full_version") != std::string::npos) {
-                p.visible = false;
-                p.doc.SetAllVisible(false);
-            }
-        }
-    }
-    // Binary Enter*Settings / open panel paths call Update* to fill *_v labels
-    // immediately (not only after first drag).
-    if (visible) {
-        if (MatchNamePattern("controls_options_ui", pattern) || pattern == "controls_options_*")
-            EnterControlsSettings(); // SetValue from applied sensitivity, then label
-        if (MatchNamePattern("game_options_ui", pattern) || pattern == "game_options_*")
-            // Binary EnterGameSettings @ 0x66e20: SetValue(time) from world index,
-            // then UpdateTimeOfDay for label only — must NOT write clock from stale
-            // slider CurrentValue on open.
-            EnterGameSettings();
-        if (MatchNamePattern("terrain_options_ui", pattern) || pattern == "terrain_options_*"
-            || MatchNamePattern("new_terrain_ui", pattern) || pattern == "new_terrain_*") {
-            // SetAllVisible(true) above re-showed every element; re-apply
-            // generator-dependent visibility (SelectTerrainType @ 0x65de0).
-            SelectTerrainType(terrainType_);
-            // Ensure slider thumbs + integer labels match CurrentValue after show.
-            for (auto& p : uiPanels_) {
-                if (!p.loaded || !p.visible) continue;
-                if (p.sceneName.find("terrain_options") == std::string::npos
-                    && p.sceneName.find("new_terrain") == std::string::npos)
-                    continue;
-                p.doc.LayoutSliders();
-            }
-            // Leaving play → new terrain menu: one thumb of the current world
-            if (state_ == GameState::Playing)
-                RequestScreenshotCapture();
-        }
-        if (MatchNamePattern("select_terrain_ui", pattern) || pattern == "select_terrain_*") {
-            if (state_ == GameState::Playing)
-                RequestScreenshotCapture();
         }
     }
     // Legacy fallback members if panels not used
@@ -528,36 +265,20 @@ Game::UIPanel* Game::FindVisiblePanelHit(float x, float y, UIElement** outHit) {
 }
 
 void Game::OpenMenu() {
-    RequestScreenshotCapture(); // capture 3D before UI covers it
-    // Block edits stay in RAM until SaveColumn/SaveWorld. SetView only flushes
-    // columns that leave the window — quit without moving lost all builds.
-    if (state_ == GameState::Playing && activeSaveSlot_ >= 0 &&
-        activeSaveSlot_ < kNumSaveSlots) {
-        SaveWorld(activeSaveSlot_);
-    }
-
     // start.scene hud_menu message: hud_* SetVisible 0; menu_* SetVisible 1
     SetPanelVisiblePattern("hud_*", false);
-    SetPanelVisiblePattern("start_*", false);
     SetPanelVisiblePattern("menu_*", true);
     SetPanelVisiblePattern("new_terrain_*", false);
     SetPanelVisiblePattern("full_version_*", false);
     SetPanelVisiblePattern("select_terrain_*", false);
-    SetPanelVisiblePattern("terrain_info_*", false);
     SetPanelVisiblePattern("options_*", false);
     SetPanelVisiblePattern("controls_options_*", false);
     SetPanelVisiblePattern("graphics_options_*", false);
     SetPanelVisiblePattern("game_options_*", false);
-    menuOpen_ = true;
 }
 
 void Game::CloseMenu() {
-    // Not in a world: back to title start_ui (never void / block palette).
-    if (state_ != GameState::Playing) {
-        forceWorldSelect_ = true;
-        ShowStartScreen();
-        return;
-    }
+    // start.scene frame* on menu_ui: hud_* 1; hide all menu panels
     SetPanelVisiblePattern("hud_*", true);
     SetPanelVisiblePattern("menu_*", false);
     SetPanelVisiblePattern("new_terrain_*", false);
@@ -571,7 +292,6 @@ void Game::CloseMenu() {
     SetPanelVisiblePattern("delete_terrain_*", false);
     SetPanelVisiblePattern("message_frame_*", false);
     SetPanelVisiblePattern("terrain_options_*", false);
-    menuOpen_ = false;
 }
 
 
@@ -587,9 +307,30 @@ void Game::HandleTouchMove(int x, int y) {
             UIElement* slider = (e.type == UIElement::Type::Slider) ? &e
                 : (e.parent && e.parent->type == UIElement::Type::Slider) ? e.parent : nullptr;
             if (slider && slider->type == UIElement::Type::Slider) {
-                // Binary: ElementDraggedMessage → Game Call UpdateSensitivity / UpdateTimeOfDay /
-                // UpdateTerrainSize / UpdateTestFlyingBlocks / UpdateTestGroundLevel.
-                // Those functions format *_v labels (not raw currentValue).
+                char buf[32];
+                auto setLab = [&](const char* labName, const char* text) {
+                    if (UIElement* lab = p.doc.Find(labName)) lab->text = text;
+                };
+                if (slider->name == "sensitivity" || slider->name == "sensitivity_i") {
+                    pendingSensitivity_ = slider->currentValue * 2.f;
+                    if (pendingSensitivity_ < 0.05f) pendingSensitivity_ = 0.05f;
+                    std::snprintf(buf, sizeof(buf), "%.2g", pendingSensitivity_);
+                    setLab("sensitivity_v", buf);
+                } else if (slider->name == "terrain_size") {
+                    int lvl = (int)(slider->currentValue * 3.f + 0.5f);
+                    if (lvl < 0) lvl = 0; if (lvl > 3) lvl = 3;
+                    std::snprintf(buf, sizeof(buf), "%d", lvl);
+                    setLab("terrain_size_v", buf);
+                } else if (slider->name == "time_of_day" || slider->name == "time_i") {
+                    timeOfDay_ = slider->currentValue;
+                    std::snprintf(buf, sizeof(buf), "%.2g", slider->currentValue);
+                    setLab("time_of_day_v", buf);
+                } else {
+                    std::string labName = slider->name + "_v";
+                    std::snprintf(buf, sizeof(buf), "%.2g", slider->currentValue);
+                    setLab(labName.c_str(), buf);
+                }
+                // ElementDraggedMessage: "sensitivity_i;Game Call UpdateSensitivity"
                 for (const auto& msg : p.dragMsgs) {
                     size_t semi = msg.find(';');
                     std::string pat = (semi == std::string::npos) ? msg : msg.substr(0, semi);
@@ -602,25 +343,6 @@ void Game::HandleTouchMove(int x, int y) {
                         break;
                     }
                 }
-                // Fallback if scene has no ElementDraggedMessage for this slider:
-                if (slider->name == "sensitivity" || slider->name == "sensitivity_i")
-                    UpdateSensitivity();
-                else if (slider->name == "time" || slider->name == "time_i"
-                         || slider->name == "time_of_day") {
-                    // Player is dragging → commit clock (binary Apply does this
-                    // on confirm; live drag mirrors sky immediately).
-                    timeSliderApplyClock_ = true;
-                    UpdateTimeOfDay();
-                    timeSliderApplyClock_ = false;
-                }
-                else if (slider->name == "terrain_size" || slider->name == "terrain_size_i"
-                         || slider->name == "test_terrain_size" || slider->name == "test_terrain_size_i")
-                    UpdateTerrainSize();
-                else if (slider->name == "test_flying_blocks" || slider->name == "test_flying_blocks_i")
-                    UpdateTestFlyingBlocks();
-                else if (slider->name == "test_ground_level" || slider->name == "test_ground_level_i"
-                         || slider->name == "flat_ground_level" || slider->name == "flat_ground_level_i")
-                    UpdateTestGroundLevel();
             }
             return;
         }
@@ -629,41 +351,6 @@ void Game::HandleTouchMove(int x, int y) {
 
 void Game::FireElementClicked(UIPanel* panel, const std::string& elementName) {
     if (!panel || elementName.empty()) return;
-
-    // Select Terrain prev/next — handle by name first so flipping works even if
-    // DSL pattern match fails or play overlaps hit-tests.
-    if (panel->sceneName.find("select_terrain") != std::string::npos) {
-        if (elementName == "prev" || elementName == "Prev") {
-            SelectPrev();
-            GAME_LOGI("SelectTerrain prev → index=%d/%d", gameListIndex_,
-                      (int)gameList_.size());
-            return;
-        }
-        if (elementName == "next" || elementName == "Next") {
-            SelectNext();
-            GAME_LOGI("SelectTerrain next → index=%d/%d", gameListIndex_,
-                      (int)gameList_.size());
-            return;
-        }
-        if (elementName == "play" || elementName == "Play") {
-            // Same as "Game Play" DSL
-            int slot = 0;
-            if (!gameList_.empty() && gameListIndex_ >= 0 &&
-                gameListIndex_ < (int)gameList_.size())
-                slot = gameList_[(size_t)gameListIndex_].slot;
-            forceWorldSelect_ = false;
-            Play(slot);
-            if (state_ == GameState::Playing) {
-                SetPanelVisiblePattern("select_terrain_*", false);
-                SetPanelVisiblePattern("terrain_info_*", false);
-                SetPanelVisiblePattern("menu_*", false);
-                SetPanelVisiblePattern("hud_*", true);
-                menuOpen_ = false;
-            }
-            return;
-        }
-    }
-
     for (const auto& msg : panel->clickMsgs) {
         size_t semi = msg.find(';');
         std::string pat = (semi == std::string::npos) ? msg : msg.substr(0, semi);
@@ -751,12 +438,9 @@ void Game::HandleTouchPress(int x, int y) {
     pressedElementName_.clear();
     touchWasDragging_ = false;
 
-    // Miss on open menu → frame* close (same as clicking background frame).
-    // Modal world list: ignore empty-space / frame dismiss until Play.
+    // Miss on open menu → frame* close (same as clicking background frame)
     if (!panel || !hit) {
         if (menuOpen_) {
-            if (forceWorldSelect_ && state_ != GameState::Playing)
-                return;
             for (auto& p : uiPanels_) {
                 if (!p.visible || p.sceneName == "hud_ui") continue;
                 for (const auto& msg : p.clickMsgs) {
@@ -848,241 +532,31 @@ void Game::InitSceneConnections() {
 }
 
 void Game::Play(int slot) {
-    // Original @ 0x6c720 — load/create world, spawn player
-    // Persist the world we are leaving (blocks + pose) before swapping slots.
-    if (state_ == GameState::Playing && activeSaveSlot_ >= 0 &&
-        activeSaveSlot_ < kNumSaveSlots && activeSaveSlot_ != slot) {
-        SaveWorld(activeSaveSlot_);
-    }
-    // Flush previous world's thumbnail to disk before switching slots.
-    // MUST clear the RAM buffer afterward — otherwise UpdateGameListUI falls
-    // back to the previous world's pixels under the NEW slot (screenshotSlot_
-    // was already reassigned) and shows a stolen preview for worlds with no DDS.
-    if (screenshot_.width > 0 && !screenshot_.pixels.empty()) {
-        int prev = screenshotSlot_;
-        if (prev < 0 || prev >= kNumSaveSlots) prev = activeSaveSlot_;
-        if (prev >= 0 && prev < kNumSaveSlots && prev != slot) {
-            screenshotSlot_ = prev;
-            SaveScreenshot();
-        }
-        screenshot_.Clear();
-    }
-    screenshotPending_ = false;
-    screenshotValid_ = false;
-    createScreenshotFrames_ = -1;
+    // Original @ 0x6c720 size 2679 — major entry: load/create world, spawn player
     state_ = GameState::Loading;
-    activeSaveSlot_ = slot;
-    screenshotSlot_ = slot;
-    ++worldEpoch_; // signal GLApplication to drop meshes + reupload textures
-    forceWorldSelect_ = false; // selecting a world ends the modal list
-
-    // Draw-distance → resident window size (binary kGridDataSizes)
-    int level = (int)drawDistancePending_;
-    if (level < 0) level = 0;
-    if (level > 3) level = 3;
-    drawDistance_ = (DrawDistance)level;
-    const int resX = s_DrawDistanceSize[level][0];
-    const int resY = s_DrawDistanceSize[level][1];
-    const int resZ = s_DrawDistanceSize[level][2];
-    int vd = (resX - 0x20) / 2;
-    if (vd < 16) vd = 16;
-    grid_.SetViewDistanceCells(vd);
-
-    // Try load existing EXP1 save first
-    char savePath[512];
-    GetSaveName(savePath, "save%02d.dat", slot);
-    FILE* probe = std::fopen(savePath, "rb");
-    if (probe) {
-        std::fclose(probe);
-        // Restore EXPS header (pose, terrain, seed, time) before SpawnPlayer
-        header_ = GameHeader();
-        headerLoaded_ = false;
-        {
-            int fsz = 0;
-            if (LoadGameHeaderFromSaveFile(savePath, header_, &fsz) &&
-                header_.magic == GameHeader::kMagic) {
-                headerLoaded_ = true;
-                int tt = header_.terrainType;
-                if (tt < 0 || tt >= (int)TerrainType::Count) tt = (int)TerrainType::Earth;
-                SelectTerrainType((TerrainType)tt);
-                // EXPS groundLevel / flyingBlocks drive on-demand column gen.
-                // Without this, stream seams use UI defaults (0.5) → empty/mismatch
-                // chunks next to original columns; type can also "drift" on re-save.
-                flatGroundLevel_ = header_.groundLevel;
-                testGroundLevel_ = header_.groundLevel;
-                testFlyingBlocks_ = header_.flyingBlocks;
-                if (flatGroundLevel_ < 0.f) flatGroundLevel_ = 0.f;
-                if (flatGroundLevel_ > 1.f) flatGroundLevel_ = 1.f;
-                if (testGroundLevel_ < 0.f) testGroundLevel_ = 0.f;
-                if (testGroundLevel_ > 1.f) testGroundLevel_ = 1.f;
-                if (testFlyingBlocks_ < 0.f) testFlyingBlocks_ = 0.f;
-                if (testFlyingBlocks_ > 1.f) testFlyingBlocks_ = 1.f;
-                if (header_.timeOfDay > 0)
-                    worldTimeMs_ = header_.timeOfDay;
-            }
-        }
-        grid_.AllocateResident(resX, resY, resZ, 0, 0, 0);  // size hint before LoadWorld
-        if (grid_.LoadWorld(savePath)) {
-            if (worldTimeMs_ <= 0)
-                worldTimeMs_ = 8LL * 50304LL;
-            timeOfDay_ = (float)worldTimeMs_ / 1209600.f;
-            // Re-init generators for on-demand columns still missing from EXP1
-            {
-                int64_t seed = 0;
-                int tidx = terrainSizeIndex_;
-                if (tidx < 0) tidx = 0;
-                // Prefer EXPS seed always when header present (0 is valid)
-                if (headerLoaded_)
-                    seed = (int64_t)header_.seed;
-                else
-                    seed = (int64_t)slot * 0x1234ABCDLL + (int64_t)tidx * 0x9E3779B1LL;
-                worldSeed_ = seed;
-                genTest_.Init(grid_, seed, testGroundLevel_, testFlyingBlocks_);
-                genFlat_.Init(grid_, seed, flatGroundLevel_);
-                genEarth_.Init(grid_, seed);
-                genShore_.Init(grid_, seed);
-                grid_.SetStreamGenerator(&Game::StreamGenThunk, this);
-            }
-            // Loaded columns may have region.dirty cleared by InitRegions/AllocateResident
-            // order — mark resident so meshes rebuild (esp. after GL context loss).
-            {
-                int rxCount = (grid_.sizeX + 15) / 16;
-                int rzCount = (grid_.sizeZ + 15) / 16;
-                for (int rz = 0; rz < rzCount; ++rz)
-                    for (int rx = 0; rx < rxCount; ++rx)
-                        grid_.MarkColumnAndNeighborsDirty(grid_.originX + rx * 16,
-                                                          grid_.originZ + rz * 16);
-            }
-            SpawnPlayer();
-            if (headerLoaded_ && (header_.flags & 1))
-                SetFlying(true);
-            // Window may still be at (0,0) from AllocateResident — re-center on saved pose
-            if (player_ && grid_.IsStreamingWorld()) {
-                Vector pp = player_->GetPosition();
-                grid_.SetView(pp.x, pp.z);
-                while (grid_.HasPendingStreaming())
-                    grid_.ProcessStreaming(8);
-            }
-            state_ = GameState::Playing;
-            UpdateAndSaveGameSettings(GameState::Playing);
-            menuOpen_ = false;
-            // No background capture on load — only Create / menu / app pause.
-            for (auto& p : uiPanels_) {
-                if (!p.loaded) continue;
-                if (p.sceneName == "hud_ui") {
-                    p.visible = true;
-                    p.doc.SetAllVisible(true);
-                    hudLoaded_ = true;
-                } else {
-                    p.visible = false;
-                    p.doc.SetAllVisible(false);
-                }
-            }
-            return;
-        }
+    // Globals.WorldSize* with mobile XZ clamp (keep scene values in scene_.globals)
+    scene_.ApplyGlobalsToGrid(grid_, /*mobileClamp=*/true);
+    switch (terrainType_) {
+        case TerrainType::Earth:
+            genEarth_.Init(grid_, (int64_t)slot * 0x1234ABCD);
+            genEarth_.Generate(grid_,
+                (int)grid_.worldMin.x, (int)grid_.worldMin.z,
+                (int)grid_.worldMax.x, (int)grid_.worldMax.z);
+            break;
+        case TerrainType::Flat:
+            genFlat_.Init(grid_, 0);
+            genFlat_.Generate(grid_,
+                (int)grid_.worldMin.x, (int)grid_.worldMin.z,
+                (int)grid_.worldMax.x, (int)grid_.worldMax.z);
+            break;
+        default:
+            break;
     }
-
-    // —— New world ——
-    // Resident window (draw-distance) is generated immediately so the player
-    // never spawns in a void. Logical size comes from the terrain_size slider.
-    // Columns outside the window are generated on demand when SetView streams
-    // them in (kiloblocks FillRegions: LoadChunk miss → generator → SaveChunk).
-    header_ = GameHeader();
-    headerLoaded_ = false; // SpawnPlayer uses generator start, not a stale pose
-    header_.position[0] = header_.position[1] = header_.position[2] = 0.f;
-    header_.xRotation = header_.yRotation = 0.f;
-
-    // Pull latest More… slider values BEFORE reading size / Init generators.
-    // Update* used to only refresh labels — members stayed at defaults.
-    UpdateTerrainSize();
-    UpdateTestGroundLevel();
-    UpdateTestFlyingBlocks();
-
-    const int (*table)[3] = ActiveWorldSizeTable();
-    int tidx = terrainSizeIndex_;
-    if (tidx < 0) tidx = 0;
-    if (tidx >= kWorldSizeCount) tidx = kWorldSizeCount - 1;
-    int worldXZ = table[tidx][0];
-    int worldY = table[tidx][1];
-    if (worldY < 64) worldY = 128;
-    int half = worldXZ / 2;
-    // Block space is Y in [0, worldY) — same as binary GridData / kiloblocks.
-    // Scene WorldSizeMin.y=-64 / Max.y=sizeY+64 is entity clamp only, not origin.
-    int ymin = 0;
-    int ymax = worldY;
-    grid_.SetLogicalWorldBounds(-half, ymin, -half, half, ymax, half);
-
-    int ox = (-resX / 2) & ~15;
-    int oz = (-resZ / 2) & ~15;
-    grid_.AllocateResident(resX, worldY, resZ, ox, ymin, oz);
-    // Keep worldMin/Max as logical for terrain height sampling
-    grid_.worldMin = Vector((float)(-half), (float)ymin, (float)(-half));
-    grid_.worldMax = Vector((float)half, (float)ymax, (float)half);
-    // CRITICAL: without this SetView never runs and the world stays at
-    // draw-distance size even when the slider asked for 512/1024/…
-    if (worldXZ > resX || worldXZ > resZ)
-        grid_.SetStreamingWorld(true);
-
-    GAME_LOGI("Play NEW slot=%d logicalXZ=%d Y=%d window=%dx%dx%d@(%d,%d) stream=%d path=%s",
-              slot, worldXZ, worldY, resX, worldY, resZ, ox, oz,
-              grid_.IsStreamingWorld() ? 1 : 0, savePath);
-
-    int64_t seed = (int64_t)slot * 0x1234ABCDLL + (int64_t)tidx * 0x9E3779B1LL;
-    worldSeed_ = seed;
-    // Stamp EXPS fields so first UpdateAndSaveGameHeader matches generator Init
-    header_.terrainType = (int)terrainType_;
-    header_.seed = (uint64_t)seed;
-    header_.groundLevel = (terrainType_ == TerrainType::Flat) ? flatGroundLevel_
-                        : (terrainType_ == TerrainType::Test) ? testGroundLevel_ : 0.5f;
-    header_.flyingBlocks = (terrainType_ == TerrainType::Test) ? testFlyingBlocks_ : 0.f;
-    genTest_.Init(grid_, seed, testGroundLevel_, testFlyingBlocks_);
-    genFlat_.Init(grid_, seed, flatGroundLevel_);
-    genEarth_.Init(grid_, seed);
-    genShore_.Init(grid_, seed);
-    // On-demand columns for the rest of the logical world
-    grid_.SetStreamGenerator(&Game::StreamGenThunk, this);
-    grid_.SetBatchFlag(1);
-    if (terrainType_ == TerrainType::Flat) {
-        genFlat_.Generate(grid_, ox, oz, ox + resX, oz + resZ);
-    } else if (terrainType_ == TerrainType::Test) {
-        genTest_.Generate(grid_, ox, oz, ox + resX, oz + resZ);
-    } else if (terrainType_ == TerrainType::Shore) {
-        genShore_.Generate(grid_, ox, oz, ox + resX, oz + resZ);
-    } else {
-        genEarth_.Generate(grid_, ox, oz, ox + resX, oz + resZ);
-    }
-    grid_.SetBatchFlag(0);
-    grid_.SyncHierarchyFromStates();
-    // Generate used SetCell under batchFlag — region dirty may be incomplete.
-    // Force every resident XZ column dirty so EnsureRegionMeshes builds geometry
-    // (Test/partial windows showed solid physics but empty mesh until a neighbour edit).
-    {
-        int rxCount = (grid_.sizeX + 15) / 16;
-        int rzCount = (grid_.sizeZ + 15) / 16;
-        for (int rz = 0; rz < rzCount; ++rz)
-            for (int rx = 0; rx < rxCount; ++rx)
-                grid_.MarkColumnAndNeighborsDirty(grid_.originX + rx * 16,
-                                                  grid_.originZ + rz * 16);
-    }
-
-    if (grid_.OpenStorage(savePath, true)) {
-        // EXPS header first, then column objects (3rd-party order)
-        UpdateAndSaveGameHeader();
-        grid_.SaveWorld(savePath);
-        GAME_LOGI("SaveWorld OK → %s", savePath);
-    } else {
-        GAME_LOGE("OpenStorage FAILED → %s (world stays in RAM only)", savePath);
-    }
-
-    worldTimeMs_ = 8LL * 50304LL;
-    timeOfDay_ = (float)worldTimeMs_ / 1209600.f;
     SpawnPlayer();
     state_ = GameState::Playing;
-    UpdateAndSaveGameSettings(GameState::Playing);
     // Create/play paths in start.scene often omit "hud_* SetVisible 1"; binary shows HUD
     // when entering Playing. Close menus and reveal on-screen controls.
     menuOpen_ = false;
-    // Create() sets createScreenshotFrames_ for a one-shot thumb; normal Play does not.
     for (auto& p : uiPanels_) {
         if (!p.loaded) continue;
         if (p.sceneName == "hud_ui") {
@@ -1096,33 +570,17 @@ void Game::Play(int slot) {
     }
 }
 
-void Game::Update(float frameDt) {
-    if (state_ != GameState::Playing) {
-        // Title / world-list: keep select_terrain (or HUD fallback) alive
-        if (forceWorldSelect_)
-            EnsureStartupWorldSelectUI();
-        physicsAccum_ = 0.f;
-        return;
+void Game::Update() {
+    if (state_ != GameState::Playing) return;
+    // Resolve original HUD layout from ui/hud.txt
+    if (hudLoaded_) {
+        // screen size from input
+        // (SetScreenSize already called by GLApplication)
+        // We need W/H — store last from input layout
     }
-    // Create-only: one capture after a few rendered frames (not during normal play)
-    if (createScreenshotFrames_ > 0) {
-        --createScreenshotFrames_;
-        if (createScreenshotFrames_ == 0)
-            RequestScreenshotCapture();
-    }
-
-    // Cap frame dt (Scene MaxTimestep-style); avoid spiral after resume/hitch.
-    if (frameDt < 0.f) frameDt = 0.f;
-    if (frameDt > 0.1f) frameDt = 0.1f;
-
-    // Binary SimplePlayer::Update @ 0xec9b0: while remaining >= 0.02 run fixed
-    // substep, then one residual step. Display Hz must NOT change walk/jump speed.
-    static const float kFixedDt = 0.02f;
-    static const int kMaxSubsteps = 5; // 100ms of physics max per frame
-
     // Feed input to player — match binary order:
     //   UpdateRotation (apply look deltas + clamp/wrap)
-    //   FixedUpdate / movement (fixed substeps)
+    //   FixedUpdate / movement
     //   UpdateCameraTransform (GetRotationVectors → Camera basis + eye)
     if (player_) {
         if (input_.ConsumeMenuAction()) OpenMenu();
@@ -1134,58 +592,16 @@ void Game::Update(float frameDt) {
             player_->UpdateRotation(ldx, ldy);
             input_.ConsumeLookDelta();
             player_->SetMoveInput(input_.GetMoveForward(), input_.GetMoveStrafe(), input_.GetJump());
-            // Binary EntityPlayer::Update @ 0x5d290 each frame:
-            //   TracePoint (always) → AddOrDeleteBlock (while flags held).
-            player_->TracePoint();
-            if (input_.IsBreakHeld()) {
-                playerSet_.SetBreakAction(true);
-                TryBreakBlock();
-            }
-            if (input_.IsPlaceHeld()) {
-                playerSet_.SetPlaceAction(true);
-                TryPlaceBlock(GetSelectedBlockType());
-            }
-            if (input_.ConsumeActivateAction()) {
-                playerSet_.SetActivateAction(true);
-                TryActivateBlock();
-            }
-            (void)input_.ConsumeBreakAction();
-            (void)input_.ConsumePlaceAction();
-
-            physicsAccum_ += frameDt;
-            int steps = 0;
-            while (physicsAccum_ >= kFixedDt && steps < kMaxSubsteps) {
-                player_->FixedUpdate(kFixedDt);
-                physicsAccum_ -= kFixedDt;
-                ++steps;
-            }
-            // Residual step (binary applies remaining fraction once)
-            if (physicsAccum_ > 1e-5f && steps < kMaxSubsteps) {
-                player_->FixedUpdate(physicsAccum_);
-                physicsAccum_ = 0.f;
-            } else if (steps >= kMaxSubsteps) {
-                // Drop leftover time after hitch so we don't catch-up forever
-                physicsAccum_ = 0.f;
-            }
+            if (input_.ConsumeBreakAction()) TryBreakBlock();
+            if (input_.ConsumePlaceAction()) TryPlaceBlock(GetSelectedBlockType());
+            if (input_.ConsumeActivateAction()) { /* EPS UpdateElement — TBD */ }
+            player_->FixedUpdate();
             player_->FixedPostUpdate();
-            playerSet_.ClearActionFlags();
-
-            // Stream window with player (binary ProcessChunk / SetView)
-            if (grid_.IsStreamingWorld()) {
-                const Vector& pp = player_->GetPosition();
-                grid_.SetView(pp.x, pp.z);
-                // Drain 1–2 columns/frame (kiloblocks ProcessChunk) to avoid hitch
-                if (grid_.HasPendingStreaming())
-                    grid_.ProcessStreaming(2);
-            }
-            crosshairHit_ = player_->GetHitTrace();
         } else {
             input_.ConsumeLookDelta();
             player_->SetMoveInput(0.f, 0.f, false);
-            crosshairHit_.Clear();
-            physicsAccum_ = 0.f;
         }
-        fluidAnim.Update(frameDt > 0.f ? frameDt : kFixedDt);
+        fluidAnim.Update(1.f / 60.f);
         input_.EndFrame();
         player_->UpdateCameraTransform(camera_);
     }
@@ -1196,77 +612,39 @@ void Game::Update(float frameDt) {
 }
 
 void Game::SpawnPlayer() {
-    // kiloblocks/binary: position + xRotation/yRotation come from EXPS header when
-    // loading a save. Only brand-new worlds use generator start + surface scan.
-    const bool fromHeader = headerLoaded_ && header_.magic == GameHeader::kMagic;
+    int x, y, z;
+    if (terrainType_ == TerrainType::Earth)
+        genEarth_.GetStartPosition(x, y, z);
+    else
+        genFlat_.GetStartPosition(x, y, z);
 
-    float px = 0.f, py = 64.f, pz = 0.f;
-    float yaw = 0.f, pitch = 0.f;
-
-    if (fromHeader) {
-        px = header_.position[0];
-        py = header_.position[1];
-        pz = header_.position[2];
-        // Binary: xRotation = pitch (look up/down), yRotation = yaw (turn)
-        pitch = header_.xRotation;
-        yaw = header_.yRotation;
-    } else {
-        int x = 0, y = 64, z = 0;
-        bool got = false;
-        if (terrainType_ == TerrainType::Earth) got = genEarth_.GetStartPosition(x, y, z);
-        else if (terrainType_ == TerrainType::Shore) got = genShore_.GetStartPosition(x, y, z);
-        else if (terrainType_ == TerrainType::Test) got = genTest_.GetStartPosition(x, y, z);
-        else got = genFlat_.GetStartPosition(x, y, z);
-        if (!got) {
-            x = 0; z = 0;
-            y = grid_.originY + grid_.sizeY / 2;
-        }
-        if (y < grid_.originY || y >= grid_.originY + grid_.sizeY)
-            y = grid_.originY + y;
-
-        auto isSolid = [&](int bx, int by, int bz) -> bool {
-            int idx = grid_.CoordToIndex(bx, by, bz);
-            if (idx < 0) return false;
-            unsigned char t = grid_.cellTypes[idx];
-            return t != 0 && t != 5 && t != 11 && t != 10 && t != 20
-                && t != 12 && t != 13 && t != 14 && t != 17 && t != 18;
-        };
-        int maxY = (int)grid_.worldMax.y - 2;
-        int minY = (int)grid_.worldMin.y + 1;
-        if (y < minY) y = minY;
-        // Stand on first solid below: feet cell is air with solid at y-1.
-        // Old loop required TWO free cells (y and y+1) which parked the player
-        // one block too high → immediate 1-block fall on new worlds / Test / Flat.
-        while (y < maxY && isSolid(x, y, z)) ++y;
-        while (y > minY && !isSolid(x, y - 1, z)) --y;
-        if (isSolid(x, y, z)) ++y;
-        // Head clearance: only step up if the head cell is solid (no extra air demand).
-        if (y + 1 < maxY && isSolid(x, y + 1, z)) ++y;
-
-        px = (float)x + 0.5f;
-        py = (float)y;
-        pz = (float)z + 0.5f;
-        yaw = 0.f;
-        pitch = 0.f;
-    }
+    // Scan upward for feet in air above solid — never spawn inside terrain
+    auto isSolid = [&](int bx, int by, int bz) -> bool {
+        int idx = grid_.CoordToIndex(bx, by, bz);
+        if (idx < 0) return false;
+        unsigned char t = grid_.cellTypes[idx];
+        return t != 0 && t != 5 && t != 11 && t != 10 && t != 20
+            && t != 12 && t != 13 && t != 14 && t != 17 && t != 18;
+    };
+    int maxY = (int)grid_.worldMax.y - 2;
+    int minY = (int)grid_.worldMin.y + 1;
+    if (y < minY) y = minY;
+    // If feet solid, climb; then ensure head room
+    while (y < maxY && isSolid(x, y, z)) ++y;
+    while (y > minY && !isSolid(x, y - 1, z)) --y; // drop onto ground
+    if (isSolid(x, y, z)) ++y; // one more if still blocked
+    // Head clearance
+    while (y < maxY && (isSolid(x, y, z) || isSolid(x, y + 1, z))) ++y;
 
     if (!player_) {
         player_ = new EntityPlayer(&playerSet_);
         playerSet_.SetLocalPlayer(player_);
     }
     player_->SetGrid(&grid_);
+    // Push EntityPlayerSet config (ParamSets, BBox, reach, eye height) onto player
     playerSet_.ApplyToLocalPlayer();
-    player_->SetPosition(Vector(px, py, pz));
-    // Binary xRotation↔pitch, yRotation↔yaw
-    player_->SetYawPitch(yaw, pitch);
-    player_->Init(); // clears residual velocity from previous world
-    // Keep header_ in sync so first pause saves the spawn pose for new worlds
-    header_.position[0] = px;
-    header_.position[1] = py;
-    header_.position[2] = pz;
-    header_.xRotation = pitch;
-    header_.yRotation = yaw;
-    header_.magic = GameHeader::kMagic;
+    player_->SetPosition(Vector((float)x + 0.5f, (float)y, (float)z + 0.5f));
+    player_->Init();
     // Camera projection from start.scene Camera section (not hard-coded 70/0.1/256)
     if (scene_.camera.present) {
         camera_.SetPerspective(scene_.camera.fieldOfView, 1.777f, scene_.camera.nearPlane);
@@ -1287,468 +665,78 @@ static Game::UIPanel* FindPanelBySceneName(std::vector<Game::UIPanel>& panels, c
 static void SetPanelElementText(Game::UIPanel* panel, const char* elemName, const char* text);
 
 void Game::SelectTerrainType(TerrainType t) {
-    // Game::SelectTerrainType @ 0x65de0
-    // ShowElement on terrain_options_ui by type (binary 0x65fd4..0x6614f):
-    //   Flat(1): flat_ground_level / _i / _v
-    //   Test(2): test_ground_level* + test_flying_blocks*
-    //   Earth(0): those groups hidden
-    // then UpdateTerrainSize / Update*Ground / UpdateTestFlyingBlocks.
     terrainType_ = t;
+    // Update "terrain_type" label on new_terrain UI (binary SetValue / Localize)
     const char* key = "/TerrainTypeEarth/Earth";
     switch (t) {
         case TerrainType::Flat: key = "/TerrainTypeFlat/Flat"; break;
         case TerrainType::Test: key = "/TerrainTypeTest/Test"; break;
-        case TerrainType::Shore: key = "/TerrainTypeShore/Shore"; break;
-        case TerrainType::Earth: key = "/TerrainTypeEarth/Earth"; break;
         default: break;
     }
+    std::string label = std::string("/TerrainType/Terrain Type: ") ;
+    // Display "Terrain Type: <name>"
     std::string typeName = Localization::Instance().Localize(key);
     std::string head = Localization::Instance().Localize("/TerrainType/Terrain Type: ");
     std::string full = head + typeName;
-
-    const bool showFlat = (t == TerrainType::Flat); // type == 1
-    const bool showTest = (t == TerrainType::Test); // type == 2
-    // Shared terrain_size: Earth / Flat / Shore only (binary). Test uses its own
-    // test_terrain_size group so other generators stay unchanged.
-    const bool showSize = (t != TerrainType::Test);
-
-    auto showGroup = [](UIDocument& doc, const char* base, bool vis) {
-        if (UIElement* e = doc.Find(base)) e->visible = vis;
-        std::string i = std::string(base) + "_i";
-        std::string v = std::string(base) + "_v";
-        if (UIElement* e = doc.Find(i.c_str())) e->visible = vis;
-        if (UIElement* e = doc.Find(v.c_str())) e->visible = vis;
-    };
-
+    if (UIPanel* p = FindPanelBySceneName(uiPanels_, "new_terrain_ui")) {
+        if (UIElement* e = p->doc.Find("terrain_type"))
+            e->text = full;
+    }
+    // scene name may be without _ui suffix
     for (auto& p : uiPanels_) {
         if (!p.loaded) continue;
-        if (p.sceneName.find("new_terrain") != std::string::npos) {
-            if (UIElement* e = p.doc.Find("terrain_type"))
-                e->text = full;
-        }
-        if (p.sceneName.find("terrain_options") != std::string::npos
-            || p.sceneName.find("new_terrain") != std::string::npos) {
-            showGroup(p.doc, "flat_ground_level", showFlat);
-            showGroup(p.doc, "test_ground_level", showTest);
-            showGroup(p.doc, "test_flying_blocks", showTest);
-            showGroup(p.doc, "test_terrain_size", showTest);
-            showGroup(p.doc, "terrain_size", showSize);
-        }
+        if (p.sceneName.find("new_terrain") == std::string::npos) continue;
+        if (UIElement* e = p.doc.Find("terrain_type"))
+            e->text = full;
     }
-
-    UpdateTerrainSize();
-    UpdateTestGroundLevel();
-    UpdateTestFlyingBlocks();
 }
 
 void Game::UpdateTerrainType() {
     UpdateParameter("UpdateTerrainType");
 }
 
-// Game::UpdateTerrainSize @ 0x65c90
-// index = (int)((1-v)*(n-1) + 0.5); clamp; sprintf(*_v, "%d", table[i].x)
-// Vertical slider: v=0 at TOP → index n-1 → 4096; v=1 at BOTTOM → 128.
-// Test uses dedicated test_terrain_size (same table / mapping); shared terrain_size
-// stays Earth/Flat/Shore only.
 void Game::UpdateTerrainSize() {
-    const int (*table)[3] = ActiveWorldSizeTable();
-    const bool isTest = (terrainType_ == TerrainType::Test);
-    for (auto& p : uiPanels_) {
-        if (!p.loaded) continue;
-        UIElement* s = nullptr;
-        const char* valueName = "terrain_size_v";
-        if (isTest) {
-            s = p.doc.Find("test_terrain_size");
-            if (!s) s = p.doc.Find("test_terrain_size_i");
-            valueName = "test_terrain_size_v";
-        } else {
-            s = p.doc.Find("terrain_size");
-            if (!s) s = p.doc.Find("terrain_size_i");
-        }
-        if (!s || s->type != UIElement::Type::Slider) continue;
-        float v = s->currentValue;
-        if (v < 0.f) v = 0.f;
-        if (v > 1.f) v = 1.f;
-        // Binary: (1 - local_64) * (n-1) + 0.5
-        int idx = (int)((1.f - v) * (float)(kWorldSizeCount - 1) + 0.5f);
-        if (idx < 0) idx = 0;
-        if (idx >= kWorldSizeCount) idx = kWorldSizeCount - 1;
-        terrainSizeIndex_ = idx;
-        int dim = table[idx][0]; // X
-        char buf[32];
-        std::snprintf(buf, sizeof(buf), "%d", dim);
-        if (UIElement* lab = p.doc.Find(valueName))
-            lab->text = buf;
-    }
-}
-
-// Game::UpdateTestFlyingBlocks @ 0x65900 / kiloblocks:
-//   value = 1 - slider; testFlyingBlocks_ = value; label "%d %%"
-// Previous RE only refreshed the label → Create always used default 0.5f.
-void Game::UpdateTestFlyingBlocks() {
-    for (auto& p : uiPanels_) {
-        if (!p.loaded) continue;
-        UIElement* s = p.doc.Find("test_flying_blocks");
-        if (!s) s = p.doc.Find("test_flying_blocks_i");
-        if (!s || s->type != UIElement::Type::Slider) continue;
-        float v = s->currentValue;
-        if (v < 0.f) v = 0.f;
-        if (v > 1.f) v = 1.f;
-        // Vertical more-slider: v=0 top → 100%, v=1 bottom → 0%
-        float mapped = 1.f - v;
-        testFlyingBlocks_ = mapped;
-        int pct = (int)(mapped * 100.f + 0.5f);
-        if (pct < 0) pct = 0;
-        if (pct > 100) pct = 100;
-        char buf[32];
-        std::snprintf(buf, sizeof(buf), "%d %%", pct);
-        if (UIElement* lab = p.doc.Find("test_flying_blocks_v"))
-            lab->text = buf;
-    }
-}
-
-// Game::UpdateFlatGroundLevel @ 0x65b40 / UpdateTestGroundLevel @ kiloblocks:
-//   value = 1 - slider; store 0..1 into *GroundLevel_; label absolute height.
-// MUST write members — generators read them in Play/Create Init().
-void Game::UpdateTestGroundLevel() {
-    const int (*table)[3] = ActiveWorldSizeTable();
-    for (auto& p : uiPanels_) {
-        if (!p.loaded) continue;
-        {
-            UIElement* s = p.doc.Find("flat_ground_level");
-            if (!s) s = p.doc.Find("flat_ground_level_i");
-            if (s && s->type == UIElement::Type::Slider) {
-                float v = s->currentValue;
-                if (v < 0.f) v = 0.f;
-                if (v > 1.f) v = 1.f;
-                float mapped = 1.f - v; // top → high ground
-                flatGroundLevel_ = mapped;
-                int idx = terrainSizeIndex_;
-                if (idx < 0) idx = 0;
-                if (idx >= kWorldSizeCount) idx = kWorldSizeCount - 1;
-                int maxLevel = table[idx][1] / 2;
-                if (maxLevel < 4) maxLevel = 4;
-                int h = (int)((float)(maxLevel - 4) * mapped + 0.5f) + 4;
-                if (h < 4) h = 4;
-                if (h > maxLevel) h = maxLevel;
-                char buf[32];
-                std::snprintf(buf, sizeof(buf), "%d", h);
-                if (UIElement* lab = p.doc.Find("flat_ground_level_v"))
-                    lab->text = buf;
-            }
-        }
-        {
-            UIElement* s = p.doc.Find("test_ground_level");
-            if (!s) s = p.doc.Find("test_ground_level_i");
-            if (s && s->type == UIElement::Type::Slider) {
-                float v = s->currentValue;
-                if (v < 0.f) v = 0.f;
-                if (v > 1.f) v = 1.f;
-                float mapped = 1.f - v;
-                testGroundLevel_ = mapped;
-                // kiloblocks: Clamp((int)(value*44+0.5)+2, 2, 46)
-                int h = (int)(mapped * 44.f + 0.5f) + 2;
-                if (h < 2) h = 2;
-                if (h > 46) h = 46;
-                char buf[32];
-                std::snprintf(buf, sizeof(buf), "%d", h);
-                if (UIElement* lab = p.doc.Find("test_ground_level_v"))
-                    lab->text = buf;
-            }
-        }
-    }
+    // Binary 0x65c90 — UI-driven; full body still open
 }
 
 // Game::Create @ 0x6a850 — DSL "Game CreateElement"
 void Game::Create() {
-    // 3rd-party: freeSlot_ from last EnterGameList scan, else first free 0..99
-    int freeSlot = freeSlot_;
-    if (freeSlot >= kNumSaveSlots) {
-        freeSlot = 0;
-        for (; freeSlot < kNumSaveSlots; ++freeSlot) {
-            char path[512];
-            GetSaveName(path, "save%02d.dat", freeSlot);
-            FILE* f = std::fopen(path, "rb");
-            if (!f) break;
-            std::fclose(f);
-        }
-        if (freeSlot >= kNumSaveSlots) freeSlot = 0;
-    }
-    activeSaveSlot_ = freeSlot;
-    forceWorldSelect_ = false;
+    activeSaveSlot_ = 0; // this+0x1f0 = 0
     RemoveSaveFiles(activeSaveSlot_);
-    GAME_LOGI("Create slot=%d terrainSizeIndex=%d files=%s",
-              activeSaveSlot_, terrainSizeIndex_, Assets::FilesPath());
     Play(activeSaveSlot_);
-    // One thumb after first rendered frames — only for brand-new worlds
-    createScreenshotFrames_ = 5;
-    UpdateAndSaveGameHeader();
-    UpdateAndSaveGameSettings(state_);
-    if (!SaveWorld(activeSaveSlot_))
-        GAME_LOGE("SaveWorld FAILED slot=%d", activeSaveSlot_);
-    else
-        GAME_LOGI("SaveWorld OK slot=%d", activeSaveSlot_);
 }
 
 void Game::CreateElement() { Create(); }
 
-bool Game::SkipStorageHeader(FileStream& fs) {
-    // 3rd-party Game::SkipStorageHeader — after this, stream is at EXPS GameHeader
-    if (!fs.IsOpen()) return false;
-    int pos = fs.Tell();
-    uint32_t magic = 0;
-    fs.Ser(magic);
-    if (magic == (uint32_t)GameHeader::kMagic) {
-        fs.Seek(pos); // raw 1.x EXPS at file start
-        return true;
-    }
-    if (magic != kStorageMagicEXP1) {
-        fs.Seek(pos);
-        return false;
-    }
-    // EXP1 page-0 header is 0x1c bytes total; we already read 4
-    int32_t rest[6] = {};
-    fs.Read(rest, (int)sizeof(rest));
-    // header[6] at file +0x18 must be non-zero (object present)
-    return rest[5] != 0;
+void Game::LeaveGameList() {
+    // Game::LeaveGameList @ 0x7a040 — clear list cursor side-effects; keep vector for re-enter
+    (void)0;
 }
 
-bool Game::LoadGameHeaderFromSaveFile(const char* path, GameHeader& out, int* outSize) {
-    out = GameHeader();
-    FileStream fs;
-    if (!fs.Open(path, FileStream::Mode::Read)) return false;
-    if (outSize) *outSize = fs.Size();
-    if (!SkipStorageHeader(fs)) {
-        // Try StorageFile B-tree header object (our write path)
-        fs.Close();
-        StorageFile st;
-        if (!st.Open(path, 0x400)) return false;
-        if (!st.BeginTransaction()) { st.Close(); return false; }
-        uint8_t raw[512];
-        int sz = (int)sizeof(raw);
-        bool ok = st.GetHeaderObject(raw, sz) && sz > 12;
-        st.CancelTransaction();
-        st.Close();
-        if (!ok) return false;
-        std::vector<uint8_t> blob(raw, raw + sz);
-        MemStream ms(blob, false);
-        LoadGameHeader(out, ms);
-        return out.magic == GameHeader::kMagic;
-    }
-    LoadGameHeader(out, fs);
-    fs.Close();
-    return out.magic == GameHeader::kMagic;
-}
-
-int Game::ScanSaveSlots() {
-    // Lightweight existence scan (no header parse) — used by InitUI force-select
+void Game::EnterGameList() {
+    // Game::EnterGameList @ 0x7a110 — Dir::FindFile scan of save slots, then UpdateGameListUI
+    LeaveGameList();
     gameListSlots_.clear();
-    for (int slot = 0; slot < kNumSaveSlots; ++slot) {
+    // Binary walks save directory; we probe known slot files world_%d.elw / save_%d.dat
+    for (int slot = 0; slot < 64; ++slot) {
         char path[512];
-        GetSaveName(path, "save%02d.dat", slot);
+        GetSaveName(path, "world_%d.elw", slot);
         FILE* f = std::fopen(path, "rb");
+        if (!f) {
+            GetSaveName(path, "save_%d.dat", slot);
+            f = std::fopen(path, "rb");
+        }
         if (f) {
             std::fclose(f);
             gameListSlots_.push_back(slot);
         }
     }
     gameListCount_ = (int)gameListSlots_.size();
-    return gameListCount_;
-}
-
-void Game::LeaveGameList() {
-    gameList_.clear();
-    gameListSlots_.clear();
-    gameListCount_ = 0;
-    SetPanelVisiblePattern("select_terrain_*", false);
-    SetPanelVisiblePattern("terrain_info_*", false);
-    SetPanelVisiblePattern("delete_terrain_*", false);
-    SetPanelVisiblePattern("new_terrain_*", false);
-    SetPanelVisiblePattern("terrain_options_*", false);
-    // Playing → in-game pause menu (menu_ui). Title (!Playing) → start_ui.
-    // Never dump a mid-play player onto the cold-start title screen.
-    if (state_ == GameState::Playing) {
-        OpenMenu();
-        return;
-    }
-    ShowStartScreen();
-}
-
-void Game::EnterGameList() {
-    // Persist any completed capture (kiloblocks Stop → SaveScreenshot)
-    if (screenshotValid_)
-        SaveScreenshot();
-    // Full column + header flush (same as OpenMenu / Stop)
-    if (state_ == GameState::Playing && activeSaveSlot_ >= 0 &&
-        activeSaveSlot_ < kNumSaveSlots) {
-        SaveWorld(activeSaveSlot_);
-    }
-    // And request a fresh one if still Playing (async → next Frame)
-    RequestScreenshotCapture();
-
-    // 3rd-party EnterGameList — full GameItem scan + sort by modificationTime
-    gameList_.clear();
-    gameListSlots_.clear();
-    freeSlot_ = kNumSaveSlots;
-    gameListIndex_ = 0;
-    bool used[kNumSaveSlots] = {};
-
-    for (int slot = 0; slot < kNumSaveSlots; ++slot) {
-        char path[512];
-        GetSaveName(path, "save%02d.dat", slot);
-        FILE* probe = std::fopen(path, "rb");
-        if (!probe) continue;
-        std::fclose(probe);
-
-        GameItem item;
-        item.slot = slot;
-        int fsz = 0;
-        if (!LoadGameHeaderFromSaveFile(path, item.header, &fsz)) {
-            item.header = GameHeader();
-            // filetime fallback
-            item.header.creationTime = item.header.modificationTime = (int)std::time(nullptr);
-        }
-        item.size = fsz;
-        gameList_.push_back(item);
-        gameListSlots_.push_back(slot);
-        used[slot] = true;
-    }
-
-    std::stable_sort(gameList_.begin(), gameList_.end(),
-                     [](const GameItem& a, const GameItem& b) {
-                         return a.header.modificationTime > b.header.modificationTime;
-                     });
-    gameListSlots_.clear();
-    for (const auto& it : gameList_) gameListSlots_.push_back(it.slot);
-    gameListCount_ = (int)gameList_.size();
-
-    // Prefer active / current slot
-    for (int i = 0; i < gameListCount_; ++i) {
-        if (gameList_[(size_t)i].slot == activeSaveSlot_) {
-            gameListIndex_ = i;
-            break;
-        }
-    }
     if (gameListIndex_ < 0) gameListIndex_ = 0;
     if (gameListCount_ > 0 && gameListIndex_ >= gameListCount_)
         gameListIndex_ = gameListCount_ - 1;
-
-    freeSlot_ = kNumSaveSlots;
-    for (int s = 0; s < kNumSaveSlots; ++s) {
-        if (!used[s]) { freeSlot_ = s; break; }
-    }
-
-    // Hide everything except select_terrain. Use substring match so we do not
-    // depend solely on wildcard patterns (panel names from start.scene).
-    for (auto& p : uiPanels_) {
-        if (!p.loaded) continue;
-        const bool isSelect = p.sceneName.find("select_terrain") != std::string::npos;
-        const bool isInfo = p.sceneName.find("terrain_info") != std::string::npos;
-        p.visible = isSelect;
-        p.doc.SetAllVisible(isSelect);
-        if (isInfo) {
-            p.visible = false;
-            p.doc.SetAllVisible(false);
-        }
-    }
-    menuOpen_ = true;
-    input_.SetMenuMode(true);
-    // Layout first so screenshot/play screenRect are valid for text placement.
-    for (auto& p : uiPanels_) {
-        if (!p.visible || !p.loaded) continue;
-        if (p.sceneName.find("select_terrain") != std::string::npos)
-            p.doc.ResolveAll((float)screenW_, (float)screenH_);
-    }
+    if (gameListCount_ == 0) gameListIndex_ = 0;
     UpdateGameListUI();
-    // Second resolve after visibility toggles on prev/next
-    for (auto& p : uiPanels_) {
-        if (!p.visible || !p.loaded) continue;
-        if (p.sceneName.find("select_terrain") != std::string::npos)
-            p.doc.ResolveAll((float)screenW_, (float)screenH_);
-    }
-    GAME_LOGI("EnterGameList count=%d free=%d index=%d force=%d panels=%d",
-              gameListCount_, freeSlot_, gameListIndex_, forceWorldSelect_ ? 1 : 0,
-              (int)uiPanels_.size());
-}
-
-void Game::ShowStartScreen() {
-    // Title: only start_ui. Empty-area does not dismiss (no frame* on start_ui;
-    // forceWorldSelect_ blocks miss → CloseMenu path into void).
-    for (auto& p : uiPanels_) {
-        if (!p.loaded) continue;
-        const bool on = (p.sceneName == "start_ui");
-        p.visible = on;
-        p.doc.SetAllVisible(on);
-    }
-    bool any = false;
-    for (const auto& p : uiPanels_)
-        if (p.visible) any = true;
-    if (!any)
-        SetPanelVisiblePattern("start_*", true);
-    SetPanelVisiblePattern("hud_*", false);
-    SetPanelVisiblePattern("menu_*", false);
-    SetPanelVisiblePattern("select_terrain_*", false);
-    SetPanelVisiblePattern("new_terrain_*", false);
-    SetPanelVisiblePattern("terrain_options_*", false);
-    SetPanelVisiblePattern("terrain_info_*", false);
-    SetPanelVisiblePattern("options_*", false);
-    SetPanelVisiblePattern("delete_terrain_*", false);
-    menuOpen_ = true;
-    input_.SetMenuMode(true);
-    for (auto& p : uiPanels_) {
-        if (p.visible && p.loaded)
-            p.doc.ResolveAll((float)screenW_, (float)screenH_);
-    }
-    GAME_LOGI("ShowStartScreen panels=%d", (int)uiPanels_.size());
-}
-
-void Game::EnsureStartupWorldSelectUI() {
-    // Only while not in a world. Prefer start_ui; if a sub-menu is already up
-    // (select / new / options), leave it. If nothing is visible → start_ui,
-    // then HUD fallback.
-    if (state_ == GameState::Playing) return;
-
-    bool anyNonHud = false;
-    bool startUp = false;
-    UIPanel* hudPanel = nullptr;
-    for (auto& p : uiPanels_) {
-        if (!p.loaded) continue;
-        if (p.sceneName == "hud_ui") {
-            hudPanel = &p;
-            continue;
-        }
-        if (p.visible) anyNonHud = true;
-        if (p.visible && p.sceneName == "start_ui") startUp = true;
-    }
-
-    if (anyNonHud)
-        return;
-
-    // Nothing visible — restore title
-    ShowStartScreen();
-    for (const auto& p : uiPanels_) {
-        if (p.visible && p.sceneName != "hud_ui") {
-            startUp = true;
-            anyNonHud = true;
-            break;
-        }
-    }
-    if (anyNonHud) {
-        GAME_LOGI("EnsureStartupWorldSelectUI: re-showed start_ui");
-        return;
-    }
-
-    if (hudPanel) {
-        hudPanel->visible = true;
-        hudPanel->doc.SetAllVisible(true);
-        menuOpen_ = false;
-        input_.SetMenuMode(false);
-        GAME_LOGI("EnsureStartupWorldSelectUI: fallback HUD (no start panel)");
-    } else if (hudLoaded_) {
-        hud_.SetAllVisible(true);
-        menuOpen_ = false;
-        GAME_LOGI("EnsureStartupWorldSelectUI: fallback legacy HUD");
-    }
 }
 
 static void TimeStrLocal(char* out, int outSz, int unixTime) {
@@ -1771,201 +759,91 @@ static void TimeStrLocal(char* out, int outSz, int unixTime) {
 }
 
 void Game::UpdateGameListUI() {
-    // 3rd-party UpdateGameListUI — elements on select_terrain_ui + terrain_info_ui
-    auto findEl = [&](const char* panelKey, const char* elem) -> UIElement* {
+    // Game::UpdateGameListUI — SetText/SetVisible/SetEnabled on select_terrain + terrain_info
+    // When header magic == 'EXPS' (0x53505845): show size/pos/times via TimeStr
+    char buf[256];
+    char t0[64], t1[64];
+    const int n = gameListCount_;
+    const int idx = (n > 0) ? gameListIndex_ : 0;
+    int slot = (n > 0 && idx >= 0 && idx < n) ? gameListSlots_[(size_t)idx] : -1;
+
+    auto setOnPanels = [&](const char* elem, const std::string& text) {
         for (auto& p : uiPanels_) {
             if (!p.loaded) continue;
-            if (p.sceneName.find(panelKey) == std::string::npos) continue;
-            if (UIElement* e = p.doc.Find(elem)) return e;
+            if (p.sceneName.find("select_terrain") == std::string::npos &&
+                p.sceneName.find("terrain_info") == std::string::npos)
+                continue;
+            if (UIElement* e = p.doc.Find(elem))
+                e->text = text;
         }
-        return nullptr;
     };
-    auto setText = [&](const char* panelKey, const char* elem, const std::string& text) {
-        if (UIElement* e = findEl(panelKey, elem)) e->text = text;
-    };
-    auto setVis = [&](const char* panelKey, const char* elem, bool vis) {
-        if (UIElement* e = findEl(panelKey, elem)) e->visible = vis;
+    auto setVisible = [&](const char* elem, bool vis) {
+        for (auto& p : uiPanels_) {
+            if (!p.loaded) continue;
+            if (p.sceneName.find("select_terrain") == std::string::npos &&
+                p.sceneName.find("terrain_info") == std::string::npos)
+                continue;
+            if (UIElement* e = p.doc.Find(elem))
+                e->visible = vis;
+        }
     };
 
-    UIElement* frame = findEl("select_terrain", "frame");
-    UIElement* play = findEl("select_terrain", "play");
-    UIElement* file = findEl("select_terrain", "file");
-    UIElement* prev = findEl("select_terrain", "prev");
-    UIElement* next = findEl("select_terrain", "next");
-    UIElement* screenshot = findEl("select_terrain", "screenshot");
-    UIElement* values = findEl("terrain_info", "values");
-    UIElement* delBtn = findEl("terrain_info", "delete");
-    UIElement* labels = findEl("terrain_info", "labels");
-
-    if (gameList_.empty()) {
-        if (frame)
-            frame->text = Localization::Instance().Localize(
-                "/NoSavedGames/There are no saved games.");
-        if (play) { play->visible = false; play->text.clear(); }
-        if (file) file->visible = false;
-        if (prev) prev->visible = false;
-        if (next) next->visible = false;
-        if (screenshot) screenshot->visible = false;
-        if (values) { values->visible = false; values->text.clear(); }
-        if (delBtn) delBtn->visible = false;
-        if (labels) labels->visible = false;
+    if (n <= 0 || slot < 0) {
+        std::string empty = Localization::Instance().Localize("/NoSavedGames/No saved games.");
+        setOnPanels("file", empty);
+        std::snprintf(buf, sizeof(buf), "0/0");
+        setOnPanels("index", buf);
+        setVisible("play", false);
+        setVisible("delete", false);
+        setVisible("prev", false);
+        setVisible("next", false);
         return;
     }
 
-    if (gameListIndex_ < 0) gameListIndex_ = 0;
-    if (gameListIndex_ >= (int)gameList_.size())
-        gameListIndex_ = (int)gameList_.size() - 1;
-    const GameItem& item = gameList_[(size_t)gameListIndex_];
-    const GameHeader& hdr = item.header;
-    const bool hasHdr = (hdr.magic == GameHeader::kMagic);
-
-    if (frame) frame->text.clear(); // title empty when list non-empty (3rd-party)
-    if (screenshot) {
-        screenshot->visible = true;
-        // Always drop bindings first so a missing DDS cannot keep the previous
-        // world's GPU texture on this element.
-        screenshot->styleDefault.texture = nullptr;
-        screenshot->stylePressed.texture = nullptr;
-        screenshot->styleSelected.texture = nullptr;
-        screenshot->styleSelectedPressed.texture = nullptr;
-        char ddsPath[512];
-        GetSaveName(ddsPath, "save%02d.dds", item.slot);
-        bool loaded = false;
-        // Prefer on-disk DDS (authoritative per-slot thumb)
-        {
-            ScreenshotImage img;
-            if (LoadDDS(ddsPath, img) && img.width > 0)
-                loaded = listThumbTex_.LoadFromARGB(img.width, img.height, img.pixels.data());
-        }
-        // RAM fallback ONLY when buffer was captured for THIS slot AND file missing
-        // (e.g. just captured this frame before SaveDDS landed). Never reuse a
-        // buffer whose screenshotSlot_ was merely reassigned on Play().
-        if (!loaded && screenshot_.width > 0 && !screenshot_.pixels.empty()
-            && screenshotSlot_ == item.slot && screenshotValid_) {
-            loaded = listThumbTex_.LoadFromARGB(screenshot_.width, screenshot_.height,
-                                                screenshot_.pixels.data());
-        }
-        if (loaded) {
-            listThumbTex_.EnsureUploaded();
-            listThumbSlot_ = item.slot;
-            screenshot->type = UIElement::Type::TextureView;
-            screenshot->styleDefault.texture = &listThumbTex_;
-            screenshot->stylePressed.texture = &listThumbTex_;
-            screenshot->styleSelected.texture = &listThumbTex_;
-            screenshot->styleSelectedPressed.texture = &listThumbTex_;
+    GameHeader hdr;
+    bool hasHdr = false;
+    {
+        char path[512];
+        GetSaveName(path, "header_%d.dat", slot);
+        FileStream fs;
+        if (fs.Open(path, FileStream::Mode::Read)) {
+            LoadGameHeader(hdr, fs);
+            hasHdr = true;
         } else {
-            listThumbSlot_ = -1;
+            // world file alone still counts as a save entry
+            hasHdr = false;
         }
-    }
-    if (file) {
-        file->visible = true;
-        char nm[32];
-        std::snprintf(nm, sizeof(nm), "save%02d.dat", item.slot);
-        file->text = nm;
-    }
-    if (play) {
-        play->visible = true;
-        play->hitTest = true;
-        // Date / index must sit BELOW the screenshot preview, not over it.
-        // Design TextPosition (0,166) + center align lands mid-play and collides
-        // with the centred screenshot (330×198 inside 398×266 play).
-        play->textAlignX = 0.5f;
-        play->textAlignY = 0.f; // top of text = play.y + textPosY
-        play->textPosX = 0.f;
-        float textPosY = 0.f;
-        if (screenshot && screenshot->screenRect.h > 0.f && play->screenRect.h > 0.f) {
-            // Screen-space: just under the preview, still inside play
-            float shotBottom = screenshot->screenRect.y + screenshot->screenRect.h;
-            float playTop = play->screenRect.y;
-            float playBot = playTop + play->screenRect.h;
-            textPosY = shotBottom - playTop + 6.f;
-            // Keep a line of text inside the play button
-            float maxPos = playBot - playTop - 28.f;
-            if (textPosY > maxPos) textPosY = maxPos;
-            if (textPosY < 0.f) textPosY = 0.f;
-        } else {
-            // Fallback before first layout: bottom band of play
-            float ph = play->screenRect.h > 0.f ? play->screenRect.h
-                                                : (play->sizeH > 0.f ? play->sizeH : 266.f);
-            textPosY = ph * 0.78f;
-        }
-        play->textPosY = textPosY;
-        char tmod[64];
-        TimeStrLocal(tmod, (int)sizeof(tmod), hdr.modificationTime);
-        char text[128];
-        std::snprintf(text, sizeof(text), "%s  (%d/%d)", tmod,
-                      gameListIndex_ + 1, (int)gameList_.size());
-        play->text = text;
-    }
-    // Always keep prev/next hittable when the list has more than one entry.
-    // Hide only when there is no neighbour (3rd-party SetVisible).
-    if (prev) {
-        prev->visible = (gameListIndex_ > 0);
-        prev->hitTest = true;
-    }
-    if (next) {
-        next->visible = (gameListIndex_ + 1 < (int)gameList_.size());
-        next->hitTest = true;
     }
 
-    // terrain_info: labels + values (creation / mod / size / pos / generator / file / size)
-    // EXPS GameHeader.terrainType: 0=Test 1=Flat 2=Earth 3=Shore
-    auto terrainTypeLabel = [](int t) -> const char* {
-        switch (t) {
-            case 0: return "Test";
-            case 1: return "Flat";
-            case 2: return "Earth";
-            case 3: return "Shore";
-            default: return "—";
-        }
-    };
-    if (labels) {
-        labels->visible = true;
-        labels->text =
-            "Created:\n"
-            "Modified:\n"
-            "Size:\n"
-            "Position:\n"
-            "Generator:\n"
-            "File:\n"
-            "On disk:";
+    std::snprintf(buf, sizeof(buf), "save_%d", slot);
+    setOnPanels("file", buf);
+    std::snprintf(buf, sizeof(buf), "%d/%d", idx + 1, n);
+    setOnPanels("index", buf);
+
+    if (hasHdr && (hdr.magic == 0x53505845 || hdr.version > 0)) {
+        TimeStrLocal(t0, (int)sizeof(t0), hdr.createTime);
+        TimeStrLocal(t1, (int)sizeof(t1), hdr.modifyTime);
+        std::string info;
+        info += t0; info.push_back('\n');
+        info += t1; info.push_back('\n');
+        char dim[64];
+        int sx = hdr.worldSizeX ? hdr.worldSizeX : (hdr.worldMaxX - hdr.worldMinX);
+        int sy = hdr.worldSizeY ? hdr.worldSizeY : (hdr.worldMaxY - hdr.worldMinY);
+        int sz = hdr.worldSizeZ ? hdr.worldSizeZ : (hdr.worldMaxZ - hdr.worldMinZ);
+        std::snprintf(dim, sizeof(dim), "%dx%dx%d", sx, sy, sz);
+        info += dim; info.push_back('\n');
+        char pos[64];
+        std::snprintf(pos, sizeof(pos), "%.0f %.0f %.0f",
+                      (double)hdr.spawnX, (double)hdr.spawnY, (double)hdr.spawnZ);
+        info += pos;
+        setOnPanels("info", info);
+        setOnPanels("properties", info);
     }
-    if (values) {
-        values->visible = true;
-        std::string text;
-        if (hasHdr) {
-            char t0[64], t1[64], line[128];
-            TimeStrLocal(t0, (int)sizeof(t0), hdr.creationTime);
-            TimeStrLocal(t1, (int)sizeof(t1), hdr.modificationTime);
-            text += t0; text += '\n';
-            text += t1; text += '\n';
-            std::snprintf(line, sizeof(line), "%dx%dx%d",
-                          hdr.maxX - hdr.minX, hdr.sizeY, hdr.maxZ - hdr.minZ);
-            text += line; text += '\n';
-            std::snprintf(line, sizeof(line), "%d, %d, %d",
-                          (int)std::floor(hdr.position[0]),
-                          (int)std::floor(hdr.position[1]),
-                          (int)std::floor(hdr.position[2]));
-            text += line; text += '\n';
-            text += terrainTypeLabel(hdr.terrainType);
-            text += '\n';
-        } else {
-            text = "---\n---\n---\n---\n---\n";
-        }
-        char nm[32];
-        std::snprintf(nm, sizeof(nm), "save%02d.dat", item.slot);
-        text += nm; text += '\n';
-        if (item.size >= 1024 * 1024)
-            text += std::to_string(item.size / (1024 * 1024)) + " MB";
-        else if (item.size >= 1024)
-            text += std::to_string(item.size / 1024) + " KB";
-        else
-            text += std::to_string(item.size) + " B";
-        values->text = text;
-    }
-    if (delBtn) delBtn->visible = true;
-    (void)setText;
-    (void)setVis;
+
+    setVisible("play", true);
+    setVisible("delete", true);
+    setVisible("prev", idx > 0);
+    setVisible("next", idx + 1 < n);
 }
 
 void Game::InsertGame(int, int) {}
@@ -2023,13 +901,6 @@ void Game::SelectLeavesQuality(GridData::LeavesQuality q) {
                      + kLeaves[i];
     if (UIPanel* p = FindPanelBySceneName(uiPanels_, "graphics_options_ui"))
         SetPanelElementText(p, "leaves_quality", text.c_str());
-    // Apply to GridData immediately so NeedFace/layer change is visible without
-    // waiting for ApplyGraphicsSettings (binary only applies there; SetLeavesQuality
-    // marks every region dirty @+0x1a so meshes rebuild next frames).
-    if (leavesQualityApplied_ != q) {
-        leavesQualityApplied_ = q;
-        grid_.SetLeavesQuality(q);
-    }
 }
 
 // Game::SelectClouds @ 0x63a20 — pending +0xd38
@@ -2084,11 +955,11 @@ void Game::UpdateParameter(const char* name) {
     if (::strcasecmp(name, "UpdateLeavesQuality") == 0) {
         int cur = (int)leavesQualityPending_;
         if (cur == 0)
-            SelectLeavesQuality(GridData::LeavesQuality::Fast);
+            SelectLeavesQuality(GridData::LeavesQuality::Medium);
         else if (cur == 1)
-            SelectLeavesQuality(GridData::LeavesQuality::Fancy);
+            SelectLeavesQuality(GridData::LeavesQuality::High);
         else
-            SelectLeavesQuality(GridData::LeavesQuality::Off);
+            SelectLeavesQuality(GridData::LeavesQuality::Low);
         return;
     }
     if (::strcasecmp(name, "UpdateClouds") == 0) {
@@ -2100,20 +971,8 @@ void Game::UpdateParameter(const char* name) {
         return;
     }
     if (::strcasecmp(name, "UpdateTerrainType") == 0) {
-        // Cycle Test → Flat → Earth → Shore → Test (3rd-party includes Shore)
         int t = (int)terrainType_;
-        if (t == (int)TerrainType::Test)
-            SelectTerrainType(TerrainType::Flat);
-        else if (t == (int)TerrainType::Flat)
-            SelectTerrainType(TerrainType::Earth);
-        else if (t == (int)TerrainType::Earth)
-            SelectTerrainType(TerrainType::Shore);
-        else
-            SelectTerrainType(TerrainType::Test);
-        return;
-    }
-    if (false && ::strcasecmp(name, "UpdateTerrainType_DISABLED") == 0) {
-        int t = (int)terrainType_;
+        // Binary branches at 0x67249: terrain type at +0x234
         if (t == 1)
             SelectTerrainType(TerrainType::Test);
         else if (t == 2)
@@ -2156,58 +1015,63 @@ void Game::ApplyGraphicsSettings() {
     bool dirty = false;
 
     // --- Draw distance change: pending +0xd30 vs applied +0x84 ---
-    // Compare against RESIDENT window (sizeX/Z), not logical worldMin/Max.
-    // Old path called Resize(±table) which overwrote logical bounds with the
-    // draw-distance box, zeroed columns outside the RAM snapshot, and left
-    // permanent holes (chunks that never load/generate again).
     if (drawDistancePending_ != drawDistance_) {
         int level = (int)drawDistancePending_;
         if (level < 0) level = 0;
         if (level > 3) level = 3;
-        const int nx = s_DrawDistanceSize[level][0];
-        const int ny = s_DrawDistanceSize[level][1];
-        const int nz = s_DrawDistanceSize[level][2];
-        float fx = 0.f, fz = 0.f;
-        if (EntityPlayer* pl = playerSet_.GetLocalPlayer()) {
-            Vector pp = pl->GetPosition();
-            fx = pp.x;
-            fz = pp.z;
-        } else {
-            fx = (float)(grid_.originX + grid_.sizeX / 2);
-            fz = (float)(grid_.originZ + grid_.sizeZ / 2);
-        }
-        bool ok = true;
-        if (nx != grid_.sizeX || nz != grid_.sizeZ ||
-            (ny > 0 && ny != grid_.sizeY && !grid_.IsStreamingWorld())) {
-            ok = grid_.ResizeResidentWindow(nx, ny > 0 ? ny : grid_.sizeY, nz, fx, fz);
-        }
-        if (ok) {
-            drawDistance_ = drawDistancePending_;
-            int vd = (nx - 0x20) / 2;
-            if (vd < 1) vd = 1;
-            grid_.SetViewDistanceCells(vd);
-            grid_.InvalidateLighting();
-            // Force mesh/light rebuild for the new window
-            ++worldEpoch_;
-        } else {
-            // Step down pending levels until resize succeeds
-            while (level > 0) {
-                --level;
-                drawDistancePending_ = (DrawDistance)level;
-                const int nx2 = s_DrawDistanceSize[level][0];
-                const int ny2 = s_DrawDistanceSize[level][1];
-                const int nz2 = s_DrawDistanceSize[level][2];
-                if (grid_.ResizeResidentWindow(nx2, ny2 > 0 ? ny2 : grid_.sizeY, nz2, fx, fz)) {
-                    drawDistance_ = drawDistancePending_;
-                    grid_.SetViewDistanceCells((nx2 - 0x20) / 2);
-                    grid_.InvalidateLighting();
-                    ++worldEpoch_;
-                    ok = true;
-                    break;
+        const int hx = s_DrawDistanceSize[level][0];
+        const int hy = s_DrawDistanceSize[level][1];
+        const int hz = s_DrawDistanceSize[level][2];
+        // Current world half-extents from bounds
+        int curHx = (int)((grid_.worldMax.x - grid_.worldMin.x) * 0.5f);
+        int curHz = (int)((grid_.worldMax.z - grid_.worldMin.z) * 0.5f);
+        // Binary compares table x/z with stored size fields; if mismatch → Store + Resize
+        if (hx != curHx || hz != curHz) {
+            grid_.Store();
+            // Resize args recovered from stack setup around 0x64288:
+            // min/max derived from ± table extents (y uses table y / world y)
+            int minX = -hx, maxX = hx;
+            int minZ = -hz, maxZ = hz;
+            int minY = (int)grid_.worldMin.y;
+            int maxY = (int)grid_.worldMax.y;
+            // Prefer table y if it defines full height band
+            if (hy > 0) {
+                minY = -hy / 2;
+                maxY = hy / 2;
+            }
+            bool ok = grid_.Resize(minX, minY, minZ, maxX, maxY, maxZ, 0);
+            if (ok) {
+                drawDistance_ = drawDistancePending_; // +0x84 = +0xd30
+                // view distance cells: (table.x - 0x20) / 2  @ grid+0x22c
+                int vd = (hx - 0x20) / 2;
+                if (vd < 1) vd = 1;
+                grid_.SetViewDistanceCells(vd);
+                // Restore near local player
+                if (EntityPlayer* pl = playerSet_.GetLocalPlayer())
+                    grid_.Restore(pl->GetPosition());
+                grid_.InvalidateLighting();
+            } else {
+                // Binary retries with lower pending levels (decrement +0xd30) — 0x642cc
+                while (level > 0) {
+                    --level;
+                    drawDistancePending_ = (DrawDistance)level;
+                    const int hx2 = s_DrawDistanceSize[level][0];
+                    const int hz2 = s_DrawDistanceSize[level][2];
+                    if (grid_.Resize(-hx2, minY, -hz2, hx2, maxY, hz2, 0)) {
+                        drawDistance_ = drawDistancePending_;
+                        grid_.SetViewDistanceCells((hx2 - 0x20) / 2);
+                        if (EntityPlayer* pl = playerSet_.GetLocalPlayer())
+                            grid_.Restore(pl->GetPosition());
+                        grid_.InvalidateLighting();
+                        break;
+                    }
                 }
             }
+        } else {
+            drawDistance_ = drawDistancePending_;
         }
         dirty = true;
+        // ShowMessage with localized draw-distance name (0x64340 path) — optional
         UpdateSkyBox();
     }
 
@@ -2235,14 +1099,7 @@ void Game::ApplyGraphicsSettings() {
 }
 
 // Game::ApplyGameSettings @ 0x64600
-// If TimesOfDay index changed: adjust this+0x40 clock toward selected tick
-// (mod 0x127500), then UpdateSkyBox.
 void Game::ApplyGameSettings() {
-    // Binary: if TimesOfDay index changed, adjust this+0x40 toward selected tick.
-    // Read slider + commit clock.
-    timeSliderApplyClock_ = true;
-    UpdateTimeOfDay();
-    timeSliderApplyClock_ = false;
     UpdateSkyBox();
     UpdateAndSaveGameSettings(state_);
 }
@@ -2265,127 +1122,12 @@ void Game::ApplyControlsSettings() {
     UpdateAndSaveGameSettings(state_);
 }
 
-// Game::UpdateTimeOfDay @ 0x66a60 (ghidra)
-// index = (int)((1 - sliderValue) * (count-1) + 0.5); label from TimesOfDay[index].
-// Continuous analogue: dayFraction = 1 - v  (same (1-v) orientation as terrain size).
-void Game::UpdateTimeOfDay() {
-    for (auto& p : uiPanels_) {
-        if (!p.loaded) continue;
-        UIElement* s = p.doc.Find("time");
-        if (!s) s = p.doc.Find("time_i");
-        if (!s) s = p.doc.Find("time_of_day");
-        if (!s || s->type != UIElement::Type::Slider) continue;
-        float v = s->currentValue;
-        if (v < 0.f) v = 0.f;
-        if (v > 1.f) v = 1.f;
-        // Binary: (1 - local_64) * …
-        float day = 1.f - v;
-        if (day < 0.f) day = 0.f;
-        if (day > 1.f) day = 1.f;
-
-        float hoursF = day * 24.f;
-        int hours = (int)hoursF;
-        if (hours >= 24) hours = 23;
-        int mins = (int)((hoursF - (float)hours) * 60.f);
-        if (mins > 59) mins = 59;
-        char buf[16];
-        std::snprintf(buf, sizeof(buf), "%02d:%02d", hours, mins);
-        if (UIElement* lab = p.doc.Find("time_v"))
-            lab->text = buf;
-        if (UIElement* lab = p.doc.Find("time_of_day_v"))
-            lab->text = buf;
-
-        if (timeSliderApplyClock_) {
-            timeOfDay_ = day;
-            const long long kDayMs = 1209600LL;
-            long long target = (long long)(day * (double)kDayMs);
-            if (target < 0) target = 0;
-            if (target >= kDayMs) target = kDayMs - 1;
-            long long phase = worldTimeMs_ % kDayMs;
-            if (phase < 0) phase += kDayMs;
-            worldTimeMs_ += (target - phase);
-        }
-    }
-}
-
-// Game::UpdateSensitivity @ 0x66be0
-// Constants from binary data: 0.5, 40, 30, 10, 0.1, -1.0
-// Formats: "1", "%.1f", "1 / %.1f" → sensitivity_v
-void Game::UpdateSensitivity() {
-    for (auto& p : uiPanels_) {
-        if (!p.loaded) continue;
-        UIElement* s = p.doc.Find("sensitivity");
-        if (!s) s = p.doc.Find("sensitivity_i");
-        if (!s || s->type != UIElement::Type::Slider) continue;
-        float v = s->currentValue;
-        if (v < 0.f) v = 0.f;
-        if (v > 1.f) v = 1.f;
-        // t = (int)(v * 40 + 0.5)
-        float t = (float)(int)(v * 40.f + 0.5f);
-        float sens;
-        if (v < 0.5f)
-            sens = (t - 30.f) * 0.1f;
-        else
-            sens = (t - 10.f) * 0.1f;
-        char buf[32];
-        if (sens == -1.f) {
-            // Binary special: store 1.0, text "1"
-            sens = 1.f;
-            buf[0] = '1'; buf[1] = '\0';
-        } else if (sens < -1.f) {
-            float absv = -sens;
-            std::snprintf(buf, sizeof(buf), "1 / %.1f", (double)absv);
-            sens = 1.f / absv;
-        } else {
-            std::snprintf(buf, sizeof(buf), "%.1f", (double)sens);
-        }
-        pendingSensitivity_ = sens;
-        if (UIElement* lab = p.doc.Find("sensitivity_v"))
-            lab->text = buf;
-    }
-}
-// Game::UpdateSkyBox @ 0x62d10
-// timeOfDay = (worldTimeMs % 0x127500) / period; SetTimeOfDay on sky;
-// Clouds::SetSkyLightScale = 0.2 + 0.8 * dayFactor (1.0 day / 0.2 night).
-void Game::UpdateSkyBox() {
-    const long long kDayMs = 1209600LL; // 0x127500
-    long long phase = worldTimeMs_ % kDayMs;
-    if (phase < 0) phase += kDayMs;
-    timeOfDay_ = (float)phase / (float)kDayMs;
-    // dayFactor mirrored for clouds (SkyBox recomputes on SetTimeOfDay in GL frame)
-    // Binary: fVar7 = 0.8 * dayFactor + 0.2
-    // Applied to Clouds via GLApplication after SetTimeOfDay.
-}
-
-// Game::UpdateTime @ 0x62cb0 — accumulate ApplicationBase::Clock delta into
-// this+0x40 (64-bit). Game::UpdateSkyBox @ 0x62d10 then:
-//   SetTimeOfDay( (timeCounter % 0x127500) / 1209600.0f )
-// Day period 0x127500 = 1209600 ms ≈ 20.16 min (binary constant).
+void Game::UpdateTimeOfDay() {}
+void Game::UpdateSensitivity() { UpdateParameter("UpdateSensitivity"); }
+void Game::UpdateSkyBox() {}
 void Game::UpdateTime() {
-    using clock = std::chrono::steady_clock;
-    static clock::time_point s_prev = clock::now();
-    static bool s_init = false;
-    auto now = clock::now();
-    if (!s_init) {
-        s_prev = now;
-        s_init = true;
-        return;
-    }
-    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - s_prev).count();
-    s_prev = now;
-    if (ms < 0) ms = 0;
-    // Binary Scene MaxTimestep = 200 (start.scene); clamp spike after resume
-    if (ms > 200) ms = 200;
-    // TimeMultiplier from Globals (default 1)
-    float scale = timeMultiplier_;
-    if (scale < 0.01f) scale = 0.01f;
-    long long add = (long long)((float)ms * scale);
-    worldTimeMs_ += add;
-    // 0x127500 = 1209600
-    const long long kDayMs = 1209600LL;
-    long long phase = worldTimeMs_ % kDayMs;
-    if (phase < 0) phase += kDayMs;
-    timeOfDay_ = (float)phase / (float)kDayMs;
+    float step = 0.0001f * timeMultiplier_;
+    timeOfDay_ = std::fmod(timeOfDay_ + step, 1.f);
 }
 
 void Game::SelectPaletteItem(int index) {
@@ -2497,42 +1239,19 @@ void Game::UpdatePaletteUI() {
 }
 
 void Game::SelectNext() {
-    // 3rd-party SelectNext — advance selectedGame_ with wrap disabled
-    if (gameList_.empty()) return;
-    if (gameListIndex_ + 1 < (int)gameList_.size()) {
-        ++gameListIndex_;
-        for (auto& p : uiPanels_) {
-            if (!p.visible || !p.loaded) continue;
-            if (p.sceneName.find("select_terrain") != std::string::npos)
-                p.doc.ResolveAll((float)screenW_, (float)screenH_);
-        }
+    int next = gameListIndex_ + 1;
+    if (next < gameListCount_) {
+        gameListIndex_ = next;
         UpdateGameListUI();
-        for (auto& p : uiPanels_) {
-            if (!p.visible || !p.loaded) continue;
-            if (p.sceneName.find("select_terrain") != std::string::npos)
-                p.doc.ResolveAll((float)screenW_, (float)screenH_);
-        }
     }
 }
 
 void Game::SelectPrev() {
-    if (gameList_.empty()) return;
     if (gameListIndex_ > 0) {
-        --gameListIndex_;
-        for (auto& p : uiPanels_) {
-            if (!p.visible || !p.loaded) continue;
-            if (p.sceneName.find("select_terrain") != std::string::npos)
-                p.doc.ResolveAll((float)screenW_, (float)screenH_);
-        }
+        gameListIndex_ -= 1;
         UpdateGameListUI();
-        for (auto& p : uiPanels_) {
-            if (!p.visible || !p.loaded) continue;
-            if (p.sceneName.find("select_terrain") != std::string::npos)
-                p.doc.ResolveAll((float)screenW_, (float)screenH_);
-        }
     }
 }
-
 void Game::FlyModeToggle() {
     SetFlying(!playerSet_.GetFlying());
 }
@@ -2617,22 +1336,19 @@ void Game::RefreshDynamicUILabels() {
                 e->text = full;
         }
     }
-    // terrain_type: "Terrain Type: " + Test|Flat|Earth|Shore
+    // terrain_type: "Terrain Type: " + Earth|Flat|Test
     {
         const char* typeKey = "/TerrainTypeEarth/Earth";
         switch (terrainType_) {
             case TerrainType::Flat: typeKey = "/TerrainTypeFlat/Flat"; break;
             case TerrainType::Test: typeKey = "/TerrainTypeTest/Test"; break;
-            case TerrainType::Shore: typeKey = "/TerrainTypeShore/Shore"; break;
-            case TerrainType::Earth: typeKey = "/TerrainTypeEarth/Earth"; break;
             default: break;
         }
         std::string head = Localization::Instance().Localize("/TerrainType/Terrain Type: ");
         std::string val = Localization::Instance().Localize(typeKey);
         if (val.empty() || val[0] == '/') {
             if (terrainType_ == TerrainType::Flat) val = "Flat";
-            else if (terrainType_ == TerrainType::Test) val = "Test";
-            else if (terrainType_ == TerrainType::Shore) val = "Shore";
+            else if (terrainType_ == TerrainType::Test) val = "Flying blocks";
             else val = "Earth";
         }
         std::string full = head + val;
@@ -2664,8 +1380,9 @@ void Game::UpdateHUDUI() {
         for (auto& e : hudDoc.All()) e.pressed = false;
     }
 
-    // Game::UpdateHUDUI @ 0x74860 — hud_activate only when looking-cell index ≥0 and
-    // GridData::IsActiveCell(cell). Design Visible=0; default stays hidden.
+    // Game::UpdateHUDUI @ 0x74860 — hud_activate (Visible=0 in hud.txt) only when
+    // local player looking-cell index ≥0 and GridData::IsActiveCell(cell).
+    // Design default Visible=0; show only while crosshair targets an "active" cell.
     if (hudLoaded_) {
         if (UIElement* act = hudDoc.Find("hud_activate")) {
             bool show = false;
@@ -2676,8 +1393,13 @@ void Game::UpdateHUDUI() {
                 Vector to(eye.x + dir.x * reach, eye.y + dir.y * reach, eye.z + dir.z * reach);
                 GridDataTraceResult tr{};
                 grid_.TracePoint(eye, to, tr, player_);
-                if (tr.hit)
-                    show = grid_.IsActiveCellType(tr.blockType);
+                if (tr.hit) {
+                    // IsActiveCell @ 0xb1a40: type in [0x11, 0x52] has jump-table handlers
+                    // (doors/switches/etc.). Non-matching → false.
+                    unsigned char t = tr.blockType;
+                    unsigned char d = (unsigned char)(t - 0x11);
+                    show = (d < 0x42);
+                }
             }
             act->visible = show;
             if (!show)
@@ -2737,177 +1459,41 @@ void Game::SetUINeedFastResponse() {
 
 // Scene::FinishScreenshot @ 0xd3e20 (16 B) — completes async screenshot capture
 void Game::FinishScreenshot() {
-    // Scene messages: open Select Terrain / New Terrain.
-    // Persist any completed capture; if still Playing, request one more from the 3D view.
-    if (screenshotValid_)
-        SaveScreenshot();
-    if (state_ == GameState::Playing)
-        RequestScreenshotCapture();
+    // Original clears screenshot-pending on Scene; no-op until capture path restored
 }
-
-void Game::RequestScreenshotCapture() {
-    // Binary Pause path: mark pending while still Playing so next Frame captures 3D FBO
-    if (state_ != GameState::Playing) return;
-    // save%02d supports 00..99 (kNumSaveSlots); old >9 check blocked most slots
-    if (activeSaveSlot_ < 0 || activeSaveSlot_ >= kNumSaveSlots) return;
-    screenshotWidth_ = 330;
-    screenshotHeight_ = 198;
-    for (auto& p : uiPanels_) {
-        if (!p.loaded) continue;
-        if (p.sceneName.find("select_terrain") == std::string::npos) continue;
-        if (UIElement* e = p.doc.Find("screenshot")) {
-            int w = (int)(e->sizeW + 0.5f);
-            int h = (int)(e->sizeH + 0.5f);
-            if (w >= 8 && h >= 8) {
-                screenshotWidth_ = w;
-                screenshotHeight_ = h;
-            }
-            break;
-        }
-    }
-    screenshotSlot_ = activeSaveSlot_;
-    screenshotPending_ = true;
-    screenshotBlackRetries_ = 0;
-    GAME_LOGI("Screenshot pending slot=%d size=%dx%d", screenshotSlot_,
-              screenshotWidth_, screenshotHeight_);
-}
-
-void Game::CaptureScreenshotIfPending(int screenW, int screenH) {
-    // After RenderWorld, before HUD — glReadPixels + box-filter downscale → save%02d.dds
-    if (!screenshotPending_) return;
-    int slot = screenshotSlot_;
-    if (slot < 0 || slot >= kNumSaveSlots) slot = activeSaveSlot_;
-#if !defined(__ANDROID__) && !defined(ANDROID)
-    (void)screenW; (void)screenH; (void)slot;
-    screenshotPending_ = false;
-    return;
-#else
-    // Keep pending until success — transient 0-size / black frames must not drop the request.
-    if (screenW <= 0 || screenH <= 0 || screenshotWidth_ <= 0 || screenshotHeight_ <= 0)
-        return;
-    if (slot < 0 || slot >= kNumSaveSlots) {
-        screenshotPending_ = false;
-        return;
-    }
-
-    // Ensure all pending draws hit the default framebuffer before readback.
-    glFlush();
-    glFinish();
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-
-    std::vector<unsigned char> pixels((size_t)screenW * (size_t)screenH * 4, 0);
-    glReadPixels(0, 0, screenW, screenH, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
-
-    unsigned long long sum = 0;
-    const size_t sampleN = (size_t)screenW * (size_t)screenH;
-    for (size_t i = 0; i < sampleN; i += 16) {
-        const unsigned char* p = &pixels[i * 4];
-        sum += (unsigned)p[0] + p[1] + p[2];
-    }
-    if (sum == 0) {
-        ++screenshotBlackRetries_;
-        // Few retries only — never spin glReadPixels for dozens of frames in-game
-        if (screenshotBlackRetries_ < 3)
-            return;
-        screenshotPending_ = false;
-        screenshotBlackRetries_ = 0;
-        GAME_LOGE("Screenshot aborted (black) slot=%d — DDS not written", slot);
-        return;
-    }
-    screenshotBlackRetries_ = 0;
-    screenshotPending_ = false;
-
-    screenshot_.width = screenshotWidth_;
-    screenshot_.height = screenshotHeight_;
-    screenshot_.pixels.assign((size_t)screenshotWidth_ * (size_t)screenshotHeight_, 0);
-    const float aspect = (float)screenshotWidth_ / (float)screenshotHeight_;
-    int cw = screenW, ch = (int)(screenW / aspect);
-    if (ch > screenH) {
-        ch = screenH;
-        cw = (int)(screenH * aspect);
-    }
-    const int ox = (screenW - cw) / 2;
-    const int oy = (screenH - ch) / 2;
-    for (int y = 0; y < screenshotHeight_; ++y) {
-        int sy0 = oy + y * ch / screenshotHeight_;
-        int sy1 = oy + (y + 1) * ch / screenshotHeight_;
-        if (sy1 <= sy0) sy1 = sy0 + 1;
-        for (int x = 0; x < screenshotWidth_; ++x) {
-            int sx0 = ox + x * cw / screenshotWidth_;
-            int sx1 = ox + (x + 1) * cw / screenshotWidth_;
-            if (sx1 <= sx0) sx1 = sx0 + 1;
-            unsigned r = 0, g = 0, b = 0, n = 0;
-            for (int sy = sy0; sy < sy1 && sy < screenH; ++sy) {
-                for (int sx = sx0; sx < sx1 && sx < screenW; ++sx) {
-                    const unsigned char* p =
-                        &pixels[((size_t)(screenH - 1 - sy) * (size_t)screenW + (size_t)sx) * 4];
-                    r += p[0]; g += p[1]; b += p[2];
-                    ++n;
-                }
-            }
-            if (!n) n = 1;
-            screenshot_.pixels[(size_t)y * (size_t)screenshotWidth_ + (size_t)x] =
-                0xff000000u | ((r / n) << 16) | ((g / n) << 8) | (b / n);
-        }
-    }
-    screenshotSlot_ = slot;
-    screenshotValid_ = true;
-    // kiloblocks writes on Stop; we also write immediately so the file exists
-    // even if the user never hits Select Terrain.
-    char path[512];
-    GetSaveName(path, "save%02d.dds", slot);
-    if (SaveDDS(path, screenshot_))
-        GAME_LOGI("SaveScreenshot → %s (%dx%d) slot=%d", path,
-                  screenshot_.width, screenshot_.height, slot);
-    else
-        GAME_LOGE("SaveScreenshot FAILED → %s (files=%s)", path, Assets::FilesPath());
-#endif
-}
-
 
 void Game::ShowProgressScreen(const char* msg) { ShowMessage(msg, MessagePriority::Normal); }
 void Game::HideProgressScreen() {}
 
-// Game::EnterGameSettings @ 0x66e20 (ghidra)
-// GetTimesOfDay → SetValue("time", 1 - index/(n-1)) → UpdateTimeOfDay (label only).
-// Continuous: sliderValue = 1 - timeOfDay_ so thumb matches binary orientation.
+// Game::EnterGameSettings @ 0x66e20 — push time-of-day into game_options UI slider
 void Game::EnterGameSettings() {
-    float day = timeOfDay_;
-    if (day < 0.f) day = 0.f;
-    if (day > 1.f) day = 1.f;
-    float v = 1.f - day; // binary SetValue(1 - index/(n-1))
-    if (v < 0.f) v = 0.f;
-    if (v > 1.f) v = 1.f;
-    for (auto& p : uiPanels_) {
-        if (!p.loaded) continue;
-        if (p.sceneName.find("game_options") == std::string::npos) continue;
-        for (const char* n : {"time", "time_i", "time_of_day"}) {
-            if (UIElement* s = p.doc.Find(n)) {
-                s->currentValue = v;
-            }
+    // Binary: FindObject game_options_ui, GetTimesOfDay, SetValue on slider, UpdateTimeOfDay
+    if (UIPanel* p = FindPanelBySceneName(uiPanels_, "game_options_ui")) {
+        float v = timeOfDay_;
+        if (v < 0.f) v = 0.f;
+        if (v > 1.f) v = 1.f;
+        if (UIElement* s = p->doc.Find("time_of_day")) {
+            s->currentValue = v;
+            p->doc.LayoutSliders();
         }
-        p.doc.LayoutSliders();
+        if (UIElement* s = p->doc.Find("time_i")) {
+            s->currentValue = v;
+            p->doc.LayoutSliders();
+        }
+        if (UIElement* lab = p->doc.Find("time_of_day_v")) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%.2g", v);
+            lab->text = buf;
+        }
     }
-    timeSliderApplyClock_ = false;
     UpdateTimeOfDay();
 }
 
 // Game::EnterControlsSettings @ 0x66f00 — push sensitivity into controls UI
 void Game::EnterControlsSettings() {
-    // Binary: SetValue sensitivity slider (0..1), UpdateSensitivity
+    // Binary: FindObject controls_options_ui, SetValue sensitivity slider (0..1)
     pendingSensitivity_ = sensitivity_;
-    // Approximate inverse of UpdateSensitivity quantisation for initial thumb pos.
-    float sens = sensitivity_;
-    if (sens < 0.05f) sens = 0.05f;
-    float v;
-    if (sens < 1.f) {
-        // lower half: sens = (t-30)*0.1 → t = sens*10+30, v = (t-0.5)/40
-        float t = sens * 10.f + 30.f;
-        v = (t - 0.5f) / 40.f;
-    } else {
-        float t = sens * 10.f + 10.f;
-        v = (t - 0.5f) / 40.f;
-    }
+    float v = sensitivity_ * 0.5f; // inverse of drag mapping (0.5 → 1.0)
     if (v < 0.f) v = 0.f;
     if (v > 1.f) v = 1.f;
     if (UIPanel* p = FindPanelBySceneName(uiPanels_, "controls_options_ui")) {
@@ -2919,9 +1505,14 @@ void Game::EnterControlsSettings() {
             s->currentValue = v;
             p->doc.LayoutSliders();
         }
+        if (UIElement* lab = p->doc.Find("sensitivity_v")) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%.2g", sensitivity_);
+            lab->text = buf;
+        }
+        // Reflect current screen size label
         RefreshDynamicUILabels();
     }
-    UpdateSensitivity();
 }
 
 // Game::EnterGraphicsSettings @ 0x64130
@@ -3032,24 +1623,29 @@ void Game::ParseAndRunCommand(const std::string& cmd) {
         return;
     }
 
-    // "Game Play" — 3rd-party: Play(gameList_[selected].slot)
+    // "Game Play" — load selected save slot (EnterGameList index → gameListSlots_)
     if (s == "Game Play") {
         int slot = 0;
-        if (!gameList_.empty() && gameListIndex_ >= 0 &&
-            gameListIndex_ < (int)gameList_.size())
-            slot = gameList_[(size_t)gameListIndex_].slot;
-        else if (gameListCount_ > 0 && gameListIndex_ >= 0 &&
-                 gameListIndex_ < gameListCount_)
+        if (gameListCount_ > 0 && gameListIndex_ >= 0 && gameListIndex_ < gameListCount_)
             slot = gameListSlots_[(size_t)gameListIndex_];
-        forceWorldSelect_ = false;
-        Play(slot);
-        // Close list panels into HUD (DSL also sets visibility; ensure state)
-        if (state_ == GameState::Playing) {
-            SetPanelVisiblePattern("select_terrain_*", false);
-            SetPanelVisiblePattern("terrain_info_*", false);
-            SetPanelVisiblePattern("menu_*", false);
-            SetPanelVisiblePattern("hud_*", true);
+        activeSaveSlot_ = slot;
+        if (!LoadWorld(slot)) {
+            // empty/missing world → still enter play with generated terrain
+            Play(slot);
+        } else {
+            SpawnPlayer();
+            state_ = GameState::Playing;
             menuOpen_ = false;
+            for (auto& p : uiPanels_) {
+                if (!p.loaded) continue;
+                if (p.sceneName == "hud_ui") {
+                    p.visible = true;
+                    p.doc.SetAllVisible(true);
+                } else {
+                    p.visible = false;
+                    p.doc.SetAllVisible(false);
+                }
+            }
         }
         return;
     }
@@ -3061,18 +1657,9 @@ void Game::ParseAndRunCommand(const std::string& cmd) {
     }
     if (s == "Game CopyElement") { Copy(); return; }
     if (s == "Game DeleteElement") { Delete(); return; }
-    // "Game SelectElement 0|1" — prefix length is 19 ("Game SelectElement ")
-    if (s.compare(0, 19, "Game SelectElement ") == 0) {
-        int dir = std::atoi(s.c_str() + 19);
-        if (dir == 0) SelectPrev();
-        else SelectNext();
-        return;
-    }
-    // Tolerate missing trailing space / alternate forms
-    if (s.compare(0, 18, "Game SelectElement") == 0) {
-        const char* p = s.c_str() + 18;
-        while (*p == ' ') ++p;
-        int dir = std::atoi(p);
+    if (s.compare(0, 18, "Game SelectElement ") == 0) {
+        // start.scene: prev → SelectElement 0, next → SelectElement 1
+        int dir = std::atoi(s.c_str() + 18);
         if (dir == 0) SelectPrev();
         else SelectNext();
         return;
@@ -3111,217 +1698,89 @@ void Game::DispatchMessageList(const std::vector<std::string>& msgs) {
 #include <ctime>
 
 void Game::GetSaveName(char* out, const char* fmt, ...) {
-    // Binary @ 0x65590 — files dir + formatted name (Home/… → internalDataPath)
+    // Observed @ 0x65590 — builds path starting with "/Hom..." (likely app files dir)
+    // Uses varargs format. Simplified portable version:
     if (!out) return;
-    char name[256];
     va_list ap;
     va_start(ap, fmt);
-    std::vsnprintf(name, sizeof(name), fmt ? fmt : "save%02d.dat", ap);
+    std::vsnprintf(out, 512, fmt ? fmt : "save_%d.dat", ap);
     va_end(ap);
-    std::string full = Assets::ResolveWritePath(name);
-    std::snprintf(out, 512, "%s", full.c_str());
 }
 
 void Game::RemoveSaveFiles(int slot) {
     char name[512];
-    GetSaveName(name, "save%02d.dat", slot);
+    GetSaveName(name, "save_%d.dat", slot);
     std::remove(name);
-    GetSaveName(name, "save%02d.dat-journal", slot);
-    std::remove(name);
-    GetSaveName(name, "save%02d.dds", slot);
-    std::remove(name);
-    // Original has no header_*.dat — EXPS is inside save%02d.dat
 }
 
 void Game::SaveGameHeader(GameHeader& hdr, Stream& stream) {
-    int version = GameHeader::kVersion;
-    hdr.magic = GameHeader::kMagic;
-    hdr.reserved = 0;
-    hdr.version = version;
+    // Sequential 4-byte LE fields; expanded for list UI (magic/times/spawn)
     stream.Ser(hdr.magic);
-    stream.Ser(hdr.reserved);
-    stream.Ser(version);
-    stream.Ser(hdr.creationTime);
-    stream.Ser(hdr.modificationTime);
-    stream.Ser(hdr.sizeY);
-    stream.Ser(hdr.minX);
-    stream.Ser(hdr.minZ);
-    stream.Ser(hdr.maxX);
-    stream.Ser(hdr.maxZ);
+    stream.Ser(hdr.version);
+    stream.Ser(hdr.worldMinX); stream.Ser(hdr.worldMinY); stream.Ser(hdr.worldMinZ);
+    stream.Ser(hdr.worldMaxX); stream.Ser(hdr.worldMaxY); stream.Ser(hdr.worldMaxZ);
     stream.Ser(hdr.terrainType);
-    stream.Ser(hdr.groundLevel);
-    stream.Ser(hdr.flyingBlocks);
     stream.Ser(hdr.seed);
-    stream.Ser(hdr.timeOfDay);
-    stream.Ser(hdr.timeShift);
-    stream.Ser(hdr.position[0]);
-    stream.Ser(hdr.position[1]);
-    stream.Ser(hdr.position[2]);
-    stream.Ser(hdr.xRotation);
-    stream.Ser(hdr.yRotation);
     stream.Ser(hdr.flags);
-    stream.Ser(hdr.cloudsOffset[0]);
-    stream.Ser(hdr.cloudsOffset[1]);
+    stream.Ser(hdr.createTime);
+    stream.Ser(hdr.modifyTime);
+    stream.Ser(hdr.spawnX); stream.Ser(hdr.spawnY); stream.Ser(hdr.spawnZ);
+    stream.Ser(hdr.worldSizeX); stream.Ser(hdr.worldSizeY); stream.Ser(hdr.worldSizeZ);
 }
 
 void Game::LoadGameHeader(GameHeader& hdr, Stream& stream) {
-    hdr = GameHeader();
     stream.Ser(hdr.magic);
-    stream.Ser(hdr.reserved);
     stream.Ser(hdr.version);
-    if (hdr.magic != GameHeader::kMagic) return;
-    stream.Ser(hdr.creationTime);
-    stream.Ser(hdr.modificationTime);
-    stream.Ser(hdr.sizeY);
-    stream.Ser(hdr.minX);
-    stream.Ser(hdr.minZ);
-    stream.Ser(hdr.maxX);
-    stream.Ser(hdr.maxZ);
+    stream.Ser(hdr.worldMinX); stream.Ser(hdr.worldMinY); stream.Ser(hdr.worldMinZ);
+    stream.Ser(hdr.worldMaxX); stream.Ser(hdr.worldMaxY); stream.Ser(hdr.worldMaxZ);
     stream.Ser(hdr.terrainType);
-    stream.Ser(hdr.groundLevel);
-    stream.Ser(hdr.flyingBlocks);
     stream.Ser(hdr.seed);
-    stream.Ser(hdr.timeOfDay);
-    stream.Ser(hdr.timeShift);
-    stream.Ser(hdr.position[0]);
-    stream.Ser(hdr.position[1]);
-    stream.Ser(hdr.position[2]);
-    stream.Ser(hdr.xRotation);
-    stream.Ser(hdr.yRotation);
     stream.Ser(hdr.flags);
-    stream.Ser(hdr.cloudsOffset[0]);
-    stream.Ser(hdr.cloudsOffset[1]);
+    stream.Ser(hdr.createTime);
+    stream.Ser(hdr.modifyTime);
+    stream.Ser(hdr.spawnX); stream.Ser(hdr.spawnY); stream.Ser(hdr.spawnZ);
+    stream.Ser(hdr.worldSizeX); stream.Ser(hdr.worldSizeY); stream.Ser(hdr.worldSizeZ);
 }
 
 void Game::SaveGameSettings(GameSettings& settings, Stream& stream) {
-    settings.magic = GameSettings::kMagic;
-    settings.reserved = 0;
-    settings.version = GameSettings::kVersion;
-    stream.Ser(settings.magic);
-    stream.Ser(settings.reserved);
-    stream.Ser(settings.version);
-    stream.Ser(settings.currentGame);
-    stream.Ser(settings.gameState);
     stream.Ser(settings.drawDistance);
     stream.Ser(settings.leavesQuality);
     stream.Ser(settings.clouds);
     stream.Ser(settings.animatedWater);
-    stream.Ser(settings.screenSize);
     stream.Ser(settings.sensitivity);
-}
-
-void Game::LoadGameSettings(GameSettings& settings, Stream& stream) {
-    stream.Ser(settings.magic);
-    stream.Ser(settings.reserved);
-    stream.Ser(settings.version);
-    stream.Ser(settings.currentGame);
-    stream.Ser(settings.gameState);
-    stream.Ser(settings.drawDistance);
-    stream.Ser(settings.leavesQuality);
-    stream.Ser(settings.clouds);
-    stream.Ser(settings.animatedWater);
-    stream.Ser(settings.screenSize);
-    stream.Ser(settings.sensitivity);
+    stream.Ser(settings.timeOfDay);
 }
 
 void Game::UpdateAndSaveGameHeader() {
-    // EXPS only inside save%02d.dat StorageFile header object — never a separate file.
-    StorageFile* st = grid_.GetStorage();
-    if (!st || !st->IsOpen()) return;
-    GameHeader& hdr = header_;
-    hdr.magic = GameHeader::kMagic;
-    hdr.version = GameHeader::kVersion;
-    if (hdr.creationTime == 0)
-        hdr.creationTime = (int)std::time(nullptr);
-    hdr.modificationTime = (int)std::time(nullptr);
-    hdr.sizeY = grid_.sizeY > 0 ? grid_.sizeY : 128;
-    if (grid_.IsStreamingWorld()) {
-        hdr.minX = grid_.LogicalMinX();
-        hdr.minZ = grid_.LogicalMinZ();
-        hdr.maxX = grid_.LogicalMaxX();
-        hdr.maxZ = grid_.LogicalMaxZ();
-        int sy = grid_.LogicalMaxY() - grid_.LogicalMinY();
-        if (sy > 0) hdr.sizeY = sy;
-    } else {
-        hdr.minX = grid_.originX;
-        hdr.minZ = grid_.originZ;
-        hdr.maxX = grid_.originX + grid_.sizeX;
-        hdr.maxZ = grid_.originZ + grid_.sizeZ;
-    }
+    GameHeader hdr;
+    hdr.worldSizeX = (int)(grid_.worldMax.x - grid_.worldMin.x);
+    hdr.worldSizeY = (int)(grid_.worldMax.y - grid_.worldMin.y);
+    hdr.worldSizeZ = (int)(grid_.worldMax.z - grid_.worldMin.z);
     hdr.terrainType = (int)terrainType_;
-    // Persist generator sliders so reload/stream matches create (EXPS fields).
-    if (terrainType_ == TerrainType::Flat)
-        hdr.groundLevel = flatGroundLevel_;
-    else if (terrainType_ == TerrainType::Test)
-        hdr.groundLevel = testGroundLevel_;
-    else
-        hdr.groundLevel = 0.5f;
-    hdr.flyingBlocks = (terrainType_ == TerrainType::Test) ? testFlyingBlocks_ : 0.f;
-    hdr.seed = (uint64_t)worldSeed_;
-    hdr.timeOfDay = worldTimeMs_;
-    hdr.timeShift = worldTimeMs_;
-    if (player_) {
-        const Vector& sp = player_->GetPosition();
-        hdr.position[0] = sp.x;
-        hdr.position[1] = sp.y;
-        hdr.position[2] = sp.z;
-        // Binary: xRotation = pitch, yRotation = yaw
-        hdr.xRotation = player_->GetPitch();
-        hdr.yRotation = player_->GetYaw();
-        if (playerSet_.GetFlying())
-            hdr.flags |= 1;
-        else
-            hdr.flags &= ~1;
-    }
-    std::vector<uint8_t> blob;
-    MemStream ms(blob, true);
-    SaveGameHeader(hdr, ms);
-    if (!st->BeginTransaction()) return;
-    if (!st->SetHeaderObject(blob.data(), (int)blob.size())) {
-        st->CancelTransaction();
-        return;
-    }
-    st->CommitTransaction();
-    headerLoaded_ = true;
+    char path[512];
+    GetSaveName(path, "header.dat");
+    FileStream fs;
+    if (fs.Open(path, FileStream::Mode::Write))
+        SaveGameHeader(hdr, fs);
 }
 
-void Game::UpdateAndSaveGameSettings(GameState st) {
+void Game::UpdateAndSaveGameSettings(GameState) {
     GameSettings s;
     s.drawDistance = (int)drawDistance_;
     s.leavesQuality = 2;
     s.clouds = cloudsEnabled_ ? 1 : 0;
     s.animatedWater = animatedWater_ ? 1 : 0;
     s.sensitivity = sensitivity_;
-    // Binary: 100 = no current game; only write real slot while Playing
-    s.currentGame = (st == GameState::Playing && activeSaveSlot_ >= 0 && activeSaveSlot_ < 64)
-                        ? activeSaveSlot_ : 100;
-    s.gameState = (st == GameState::Playing) ? 1 : 0;
+    s.timeOfDay = timeOfDay_;
     char path[512];
-    GetSaveName(path, "game.dat");
+    GetSaveName(path, "settings.dat");
     FileStream fs;
-    if (fs.Open(path, FileStream::Mode::Write)) {
+    if (fs.Open(path, FileStream::Mode::Write))
         SaveGameSettings(s, fs);
-        GAME_LOGI("Wrote game.dat → %s current=%d", path, s.currentGame);
-    } else {
-        GAME_LOGE("FAILED write game.dat → %s", path);
-    }
 }
 
 void Game::SaveScreenshot() {
-    // Binary Game::SaveScreenshot @ 0x7c4a0 — DDSFile::Save(save%02d.dds)
-    if (!screenshotValid_) return;
-    if (screenshot_.width <= 0 || screenshot_.height <= 0 || screenshot_.pixels.empty())
-        return;
-    int slot = screenshotSlot_;
-    if (slot < 0 || slot >= kNumSaveSlots) slot = activeSaveSlot_;
-    if (slot < 0 || slot >= kNumSaveSlots) return;
-    char path[512];
-    GetSaveName(path, "save%02d.dds", slot);
-    if (SaveDDS(path, screenshot_))
-        GAME_LOGI("SaveScreenshot → %s (%dx%d) slot=%d", path,
-                  screenshot_.width, screenshot_.height, slot);
-    else
-        GAME_LOGE("SaveScreenshot FAILED → %s files=%s", path, Assets::FilesPath());
+    // Observed — captures GL framebuffer; not yet reconstructed
 }
 
 void Game::SetAnimatedWater(bool on) {
@@ -3330,20 +1789,12 @@ void Game::SetAnimatedWater(bool on) {
 
 void Game::TryBreakBlock() {
     if (!player_) return;
-    // Queues mode 1; SetCell in FixedUpdate
-    player_->AddOrDeleteBlock(true, 0, false);
+    player_->AddOrDeleteBlock(true, 0);
 }
 
 void Game::TryPlaceBlock(unsigned char blockType) {
     if (!player_) return;
-    // Queues mode 1 or 2; SetCell in FixedUpdate / FixedPostUpdate
-    player_->AddOrDeleteBlock(false, blockType, false);
-}
-
-// Binary: EntityPlayerSet flag +0x264 → mode 3 → ActivateCell in FixedUpdate
-void Game::TryActivateBlock() {
-    if (!player_) return;
-    player_->AddOrDeleteBlock(false, 0, true);
+    player_->AddOrDeleteBlock(false, blockType);
 }
 
 // Palette selection index is S-Index (blocks.txt column) stored in Material+0x20.
@@ -3359,65 +1810,16 @@ unsigned char Game::GetSelectedBlockType() const {
     return 1;
 }
 
-void Game::GenerateColumnRange(GridData& g, int x0, int z0, int x1, int z1, int slot) {
-    (void)slot;
-    if (terrainType_ == TerrainType::Earth)
-        genEarth_.Generate(g, x0, z0, x1, z1);
-    else if (terrainType_ == TerrainType::Flat)
-        genFlat_.Generate(g, x0, z0, x1, z1);
-    else if (terrainType_ == TerrainType::Test)
-        genTest_.Generate(g, x0, z0, x1, z1);
-    else if (terrainType_ == TerrainType::Shore)
-        genShore_.Generate(g, x0, z0, x1, z1);
-}
-
-void Game::StreamGenThunk(void* user, GridData& grid, int x0, int z0, int x1, int z1) {
-    if (!user) return;
-    Game* self = static_cast<Game*>(user);
-    self->GenerateColumnRange(grid, x0, z0, x1, z1, self->activeSaveSlot_);
-}
-
-void Game::LoadGameSettingsFile() {
-    char path[512];
-    GetSaveName(path, "game.dat");
-    FileStream fs;
-    if (!fs.Open(path, FileStream::Mode::Read)) {
-        GAME_LOGI("No game.dat yet at %s", path);
-        return;
-    }
-    GameSettings s;
-    LoadGameSettings(s, fs);
-    if (s.magic != 0 && s.magic != GameSettings::kMagic) return;
-    drawDistancePending_ = (DrawDistance)s.drawDistance;
-    drawDistance_ = drawDistancePending_;
-    cloudsEnabled_ = s.clouds != 0;
-    animatedWater_ = s.animatedWater != 0;
-    sensitivity_ = s.sensitivity;
-    // Binary: currentGame == 100 means "no current world"
-    if (s.currentGame >= 0 && s.currentGame < 64)
-        activeSaveSlot_ = s.currentGame;
-    else
-        activeSaveSlot_ = 100; // none
-}
-
 bool Game::SaveWorld(int slot) {
-    // Do not glReadPixels here — SaveWorld runs mid-play / on Create.
-    // Thumbnails: Create countdown, OpenMenu, EnterGameList, app pause.
     char path[256];
-    // Binary: save%02d.dat is EXP1 (StorageFile) of LZ4 columns
-    GetSaveName(path, "save%02d.dat", slot);
+    GetSaveName(path, "world_%d.elw", slot);
     UpdateAndSaveGameHeader();
-    UpdateAndSaveGameSettings(state_);
     return grid_.SaveWorld(path);
 }
 bool Game::LoadWorld(int slot) {
     char path[256];
-    GetSaveName(path, "save%02d.dat", slot);
-    if (!grid_.LoadWorld(path)) {
-        // Legacy host ELW1 fallback
-        GetSaveName(path, "world_%d.elw", slot);
-        if (!grid_.LoadWorld(path)) return false;
-    }
+    GetSaveName(path, "world_%d.elw", slot);
+    if (!grid_.LoadWorld(path)) return false;
     // re-spawn player above terrain
     SpawnPlayer();
     return true;

@@ -27,8 +27,6 @@ public:
     const std::vector<uint16_t>& Indices() const { return indices_; }
     int VertexCount() const { return (int)verts_.size(); }
     int IndexCount() const { return (int)indices_.size(); }
-    // Multiply RGB of every vertex by s (A unchanged). Used for day/night without remesh.
-    void ScaleVertexRgb(float s);
 
 private:
     std::vector<PCT1Vertex> verts_;
@@ -37,11 +35,11 @@ private:
 
 // RegionMesher mirrors Region::AddMesh @ 0x9b090.
 // Dispatch on Material[+0x01] (BMT class):
-//   1,4 → AddCross (diagonal / cane) @ 0x8d750
-//   2   → AddTorch @ 0x8db10 (unchanged; kiloblocks torch not ported)
+//   1,4 → AddCross @ 0x8d750
+//   2   → AddTorch @ 0x8db10
 //   3   → AddLadder @ 0x8dc50
-//   0,5,6,7,8,9,0xa → full NeedFace + AddBlockFace geometry
-// liquids (state 0x2000) → WaterNeedFace* + AddWaterFace
+//   0,5,6,7,8,9,0xa → NeedFace* + AddBlockFace @ 0x877a0
+// liquids (state 0x2000 / type water) → WaterNeedFace* + AddWaterFace
 //
 // Face index used by NeedFace / emitters (our convention):
 //   0=+X 1=-X 2=+Y 3=-Y 4=+Z 5=-Z
@@ -49,10 +47,12 @@ private:
 // (mapped at call site).
 class RegionMesher {
 public:
-    // layers[7] — binary MeshBuffer layers indexed by MBI (0..6).
     static void Build(GridData& grid, int originX, int originY, int originZ,
-                      const std::vector<BlockDef>& defs, MeshBuffer layers[7],
+                      const std::vector<BlockDef>& defs, MeshBuffer& out,
                       const LightMap* lights = nullptr);
+    static void Build(GridData& grid, int originX, int originY, int originZ,
+                      const std::vector<BlockDef>& defs, MeshBuffer& solidOut,
+                      MeshBuffer* waterOut, const LightMap* lights);
 
     // NeedFace* recovery (NeedFaceXP @ 0x833d0 template).
     // Returns: 0 = no face, 1 = emit face, 2 = special/partial.
@@ -62,18 +62,14 @@ public:
     static int WaterNeedFace(GridData& grid, int x, int y, int z, int face);
 
     static float WaterHeightFrac(GridData& grid, int x, int y, int z);
-    enum LiquidType { LiquidWater = 0, LiquidLava = 1 };
     static bool IsWaterCell(GridData& grid, int x, int y, int z);
-    static bool IsLavaCell(GridData& grid, int x, int y, int z);
-    static int CellLiquidType(GridData& grid, int x, int y, int z); // -1 none, 0 water, 1 lava
 
 private:
     static bool IsSolid(GridData& grid, int x, int y, int z);
 
     // Material UV for face (binary mat[+0x0c+face]/[+0x12+face], face=XP..ZN order).
     // ourFace 0..5 → mat slot via kOurToMatFace.
-    static void FaceUV(const Material& mat, int ourFace, float& u0, float& v0, float& u1, float& v1,
-                       unsigned short orientState = 0);
+    static void FaceUV(const Material& mat, int ourFace, float& u0, float& v0, float& u1, float& v1);
 
     static uint32_t FaceColor(const LightMap* lights, int x, int y, int z, int face);
 
@@ -94,11 +90,9 @@ private:
     // Geometry helpers used by AddBlockFace
     static void EmitAxisFace(MeshBuffer& out, float x0, float y0, float z0,
                              float x1, float y1, float z1, int ourFace,
-                             float u0, float v0, float u1, float v1, uint32_t color,
-                             int uvRot = 0);
+                             float u0, float v0, float u1, float v1, uint32_t color);
     static void EmitFace(MeshBuffer& out, int x, int y, int z, int face,
-                         float u0, float v0, float u1, float v1, uint32_t color,
-                         int uvRot = 0);
+                         float u0, float v0, float u1, float v1, uint32_t color);
     static void EmitWaterFace(GridData& grid, MeshBuffer& out, int x, int y, int z, int face,
                               float u0, float v0, float u1, float v1, uint32_t color);
 
@@ -109,8 +103,3 @@ private:
 
 void DrawPrimitive(unsigned int mode, const PCT1Vertex* verts, const uint16_t* indices,
                    int indexCount, int /*unused*/);
-
-// DrawCursor @ 0x59a70 — wire AABB of hit cell (GetCellSelectionBox ± eps),
-// then DrawPrimitive lines. face arg: binary 0..5 draws optional face emphasis
-// (jumptable); >=6 or -1 draws full box only. color is AABBGGRR packed (GLES).
-void DrawCursor(GridData& grid, int cellIndex, int unusedHitFlags, int face, uint32_t color);

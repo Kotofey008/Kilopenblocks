@@ -19,11 +19,11 @@ Texture::~Texture() {
 }
 
 void Texture::TileUV(int tileU, int tileV, float& u0, float& v0, float& u1, float& v1) {
-    // Atlas 16×16 on 256×256. blocks.txt (U,V)=(0,0) = top-left tile.
-    // PNG decoder: file-top → pixels_ row 0. glTexImage2D: first row → GL V=0.
-    // So tileV=0 samples near V=0 (top of PNG / bottom of conventional GL).
-    // Do NOT flip V — flip made all samples white (bottom of atlas).
     const float inv = 1.f / (float)kAtlasTiles;
+    // glTexImage2D places the first memory row at V=0 (bottom).
+    // Our PNG decoder stores file-top as memory row 0, so atlas tileV=0 (top of
+    // blocks.png) lives at the BOTTOM of the GL texture → low V, not high V.
+    // Previous "flip V" mapped tileV=0 to V≈1 (top of GL = bottom of PNG = white).
     u0 = (float)tileU * inv;
     u1 = u0 + inv;
     v0 = (float)tileV * inv;
@@ -219,55 +219,6 @@ bool Texture::LoadPNGAsset(const char* assetPath) {
     return LoadPNGFromMemory(buf.data(), buf.size());
 }
 
-bool Texture::LoadFromRGBA(int width, int height, const uint8_t* rgbaPixels) {
-    if (width <= 0 || height <= 0 || !rgbaPixels) return false;
-#if defined(__ANDROID__)
-    if (glId_) { glDeleteTextures(1, &glId_); glId_ = 0; }
-#endif
-    width_ = (unsigned)width;
-    height_ = (unsigned)height;
-    size_t n = (size_t)width * (size_t)height * 4;
-    pixels_.assign(rgbaPixels, rgbaPixels + n);
-    return UploadGL();
-}
-
-bool Texture::UpdateFromARGB(int width, int height, const uint32_t* argbPixels) {
-    if (!argbPixels || width <= 0 || height <= 0) return false;
-    width_ = (unsigned)width;
-    height_ = (unsigned)height;
-    const size_t n = (size_t)width * (size_t)height;
-    pixels_.resize(n * 4);
-    for (size_t i = 0; i < n; ++i) {
-        uint32_t p = argbPixels[i];
-        pixels_[i * 4 + 0] = (uint8_t)((p >> 16) & 0xff);
-        pixels_[i * 4 + 1] = (uint8_t)((p >> 8) & 0xff);
-        pixels_[i * 4 + 2] = (uint8_t)(p & 0xff);
-        pixels_[i * 4 + 3] = (uint8_t)((p >> 24) & 0xff);
-    }
-    return UploadGL();
-}
-
-
-bool Texture::LoadFromARGB(int width, int height, const uint32_t* argbPixels) {
-    if (width <= 0 || height <= 0 || !argbPixels) return false;
-#if defined(__ANDROID__)
-    if (glId_) { glDeleteTextures(1, &glId_); glId_ = 0; }
-#endif
-    width_ = (unsigned)width;
-    height_ = (unsigned)height;
-    size_t n = (size_t)width * (size_t)height;
-    pixels_.resize(n * 4);
-    for (size_t i = 0; i < n; ++i) {
-        uint32_t p = argbPixels[i];
-        // AARRGGBB → RGBA bytes
-        pixels_[i * 4 + 0] = (uint8_t)((p >> 16) & 0xff);
-        pixels_[i * 4 + 1] = (uint8_t)((p >> 8) & 0xff);
-        pixels_[i * 4 + 2] = (uint8_t)(p & 0xff);
-        pixels_[i * 4 + 3] = (uint8_t)((p >> 24) & 0xff);
-    }
-    return UploadGL();
-}
-
 bool Texture::UploadGL() const {
 #if defined(__ANDROID__)
     if (pixels_.empty()) return false;
@@ -285,29 +236,6 @@ bool Texture::UploadGL() const {
 #endif
 }
 
-
-
-void Texture::ConvertKeyBlackToAlpha() {
-    // Same idea as font grayscale mask, but keep original RGB (sun/moon/cloud art).
-    // Alpha = max(R,G,B) so pure black (0,0,0) becomes fully transparent.
-    if (pixels_.empty() || width_ == 0 || height_ == 0) return;
-    const size_t n = (size_t)width_ * (size_t)height_;
-    for (size_t i = 0; i < n; ++i) {
-        uint8_t* p = &pixels_[i * 4];
-        uint8_t a = p[0];
-        if (p[1] > a) a = p[1];
-        if (p[2] > a) a = p[2];
-        p[3] = a;
-    }
-#if defined(__ANDROID__)
-    if (glId_) {
-        glBindTexture(GL_TEXTURE_2D, glId_);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)width_, (GLsizei)height_,
-                     0, GL_RGBA, GL_UNSIGNED_BYTE, pixels_.data());
-        glBindTexture(GL_TEXTURE_2D, 0);
-    }
-#endif
-}
 
 void Texture::ConvertGrayscaleToAlphaMask() {
     if (pixels_.empty() || width_ == 0 || height_ == 0) return;

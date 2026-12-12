@@ -1,124 +1,19 @@
 #include "Lighting.h"
-// Steps 1–5: LightRules + heightmap + NeoMCPE LightUpdate queue (Sky/Block) with
-// budget. Mesh dirty only when a nibble actually changes (MarkRegionDirty).
+// Light storage (AddLight @ 0x95b90 / AddLightUpdate @ 0x94b60):
+//   per-cell value: low nibble 0x0f + high nibble 0xf0 (sky/block hypothesis)
+//   hierarchy maps at +0x280.. use value | 0x8000 as dirty/valid flag
+// Mode bits applied in GetLight @ 0x94480 by face arg (4th param):
+//   face 5: or ah,0x28 → mode 0x2800; face 4: returns 0x200e (mode 0x2000)
+// GetLightColor @ 0x947e0 only consumes the ushort from GetLight (AddBlockFace callers)
+// consumption (RGB scale). No OR of these constants found in AddLight/SetAddLights
+// bodies examined so far — assignment site still open (may be external context:
+// time-of-day / biome applied at color lookup, not stored per cell).
 
+#include "TreeBuilder.h"
 #include <algorithm>
 #include <cstring>
 #include <queue>
-#include <vector>
 
-// =============================================================================
-// LightRules
-// =============================================================================
-int LightRules::SignedL(const Material* m) {
-    if (!m) return 0;
-    uint8_t raw = m->sizeL();
-    int v = (raw & 0x80) ? ((int)raw - 256) : (int)raw;
-    if (v < -15) v = -15;
-    if (v > 15) v = 15;
-    return v;
-}
-
-int LightRules::Opacity(const GridData& grid, unsigned char type, unsigned short state) {
-    // World liquids are type 0 + state (same as binary/kiloblocks).
-    // Water absorbs (op 2); lava is a light source — no absorption penalty here
-    // (emission is applied in EmissionAt). Waterlogged solids still use mat path.
-    if (type == 0) {
-        if ((state & GridData::STATE_BIT_2000) != 0) return 2; // water
-        // pure lava or air
-        return 0;
-    }
-    const Material* m = grid.GetMaterial((int)type);
-    if (!m) return 15;
-    int L = SignedL(m);
-    uint8_t mbi = m->prop02();
-    uint8_t cls = m->prop01(); // BMT
-    // kiloblocks lightFlags (blocks.txt FTL → Material +0x1b):
-    //   bit0 = light passes  bit1 = source  bit2 = face emits  bit3 = partial
-    // Binary uses IsFlowAllowed(*, FLOW_LIGHT) with lightFlags; our LightMap is a
-    // scalar BFS, so FTL must drive opacity. Old code ignored FTL and returned 15
-    // for every Col=1 cell → slabs/stairs/doors/fences cast solid column shadows.
-    uint8_t lf = m->lightFlags(); // FTL
-    // bit0 = light passes: treat as air for falloff (BFS subtracts 1 per cell).
-    // Returning 1 here made every FTL-pass cell cost 2 effective levels
-    // (neighbor step + soft op) → L=15 died by ~radius 7–8.
-    if ((lf & 1) != 0)
-        return 0;
-    if (L > 0) return 0; // emitters do not occlude
-    if (L < 0) {
-        // Negative L = absorb (leaves/water in materials table)
-        int absL = -L;
-        if (absL < 1) absL = 1;
-        if (absL > 15) absL = 15;
-        return absL;
-    }
-    if (cls == 1 || cls == 2 || cls == 3 || cls == 4) return 0;
-    if (!m->col()) return 0;
-    if (mbi == 1 || mbi == 2) return 0;
-    return 15;
-}
-
-int LightRules::OpacityAt(const GridData& grid, int wx, int wy, int wz) {
-    int cidx = grid.CoordToIndex(wx, wy, wz);
-    if (cidx < 0) return 0;
-    unsigned char t = grid.cellTypes[cidx];
-    unsigned short st = (cidx < (int)grid.cellStates.size()) ? grid.cellStates[cidx] : 0;
-    return Opacity(grid, t, st);
-}
-
-int LightRules::Emission(const GridData& grid, unsigned char type) {
-    if (type == 0) return 0;
-    const Material* m = grid.GetMaterial((int)type);
-    int L = SignedL(m);
-    return (L > 0) ? LightPack::Clamp15(L) : 0;
-}
-
-int LightRules::EmissionAt(const GridData& grid, int wx, int wy, int wz) {
-    int cidx = grid.CoordToIndex(wx, wy, wz);
-    if (cidx < 0) return 0;
-    unsigned short st = (cidx < (int)grid.cellStates.size()) ? grid.cellStates[cidx] : 0;
-    // kiloblocks GridDataLight: lava state → value 0xff (block light 15)
-    // Applies to pure lava (type 0) and lavalogged solids alike.
-    if (GridData::IsLavaFluidState(st))
-        return 15;
-    return Emission(grid, grid.cellTypes[cidx]);
-}
-
-bool LightRules::BlocksSkyHeight(const GridData& grid, unsigned char type, unsigned short state) {
-    return Opacity(grid, type, state) >= 15;
-}
-
-// =============================================================================
-bool LightUpdateBox::expandToContain(int _x0, int _y0, int _z0, int _x1, int _y1, int _z1) {
-    // NeoMCPE LightUpdate::expandToContain — merge if nearly contained / adjacent.
-    if (_x0 >= x0 && _y0 >= y0 && _z0 >= z0 && _x1 <= x1 && _y1 <= y1 && _z1 <= z1)
-        return true;
-    const int r = 1;
-    if (_x0 >= x0 - r && _y0 >= y0 - r && _z0 >= z0 - r &&
-        _x1 <= x1 + r && _y1 <= y1 + r && _z1 <= z1 + r) {
-        int xs = x1 - x0, ys = y1 - y0, zs = z1 - z0;
-        if (_x0 > x0) _x0 = x0;
-        if (_y0 > y0) _y0 = y0;
-        if (_z0 > z0) _z0 = z0;
-        if (_x1 < x1) _x1 = x1;
-        if (_y1 < y1) _y1 = y1;
-        if (_z1 < z1) _z1 = z1;
-        int ns = (_x1 - _x0) * (_y1 - _y0) * (_z1 - _z0);
-        int os = xs * ys * zs;
-        if (ns - os <= 2) {
-            x0 = _x0; y0 = _y0; z0 = _z0;
-            x1 = _x1; y1 = _y1; z1 = _z1;
-            return true;
-        }
-        // still expand if overlap is useful (Lite: allow larger merges)
-        x0 = _x0; y0 = _y0; z0 = _z0;
-        x1 = _x1; y1 = _y1; z1 = _z1;
-        return true;
-    }
-    return false;
-}
-
-// =============================================================================
 int LightMap::Index(int x, int y, int z) const {
     int lx = x - ox_, ly = y - oy_, lz = z - oz_;
     if (lx < 0 || ly < 0 || lz < 0 || lx >= sizeX_ || ly >= sizeY_ || lz >= sizeZ_)
@@ -126,766 +21,181 @@ int LightMap::Index(int x, int y, int z) const {
     return lx + sizeX_ * (ly + sizeY_ * lz);
 }
 
-void LightMap::InitDefaultCurves() {
-    for (int i = 0; i < 16; ++i) {
-        float t = (float)i / 15.f;
-        curveR_[i] = curveG_[i] = curveB_[i] = curveRow_[i] = t;
-    }
-}
-
-int LightMap::GetSkyAt(int wx, int wy, int wz) const {
-    int i = Index(wx, wy, wz);
-    if (i < 0) {
-        if (wy >= oy_ + sizeY_) return 15;
-        return 0;
-    }
-    return LightPack::Sky(data_[(size_t)i]);
-}
-
-int LightMap::GetBlockAt(int wx, int wy, int wz) const {
-    int i = Index(wx, wy, wz);
-    if (i < 0) return 0;
-    return LightPack::Block(data_[(size_t)i]);
-}
-
-void LightMap::SetSky(int wx, int wy, int wz, int sky) {
-    int i = Index(wx, wy, wz);
-    if (i < 0) return;
-    int blk = LightPack::Block(data_[(size_t)i]);
-    data_[(size_t)i] = LightPack::Make(sky, blk);
-}
-
-void LightMap::SetBlock(int wx, int wy, int wz, int block) {
-    int i = Index(wx, wy, wz);
-    if (i < 0) return;
-    int sky = LightPack::Sky(data_[(size_t)i]);
-    data_[(size_t)i] = LightPack::Make(sky, block);
-}
-
-bool LightMap::RebaseToGrid(GridData& grid, int oldOx, int oldOz) {
-    if (data_.empty()) return false;
-    if (sizeX_ != grid.sizeX || sizeY_ != grid.sizeY || sizeZ_ != grid.sizeZ)
-        return false;
-    if (oy_ != grid.originY) return false;
-
-    const int newOx = grid.originX;
-    const int newOz = grid.originZ;
-    if (newOx == oldOx && newOz == oldOz) {
-        ox_ = newOx;
-        oz_ = newOz;
-        biasX_ = 0;
-        biasZ_ = 0;
-        return true;
-    }
-
-    const int rsx = sizeX_, rsy = sizeY_, rsz = sizeZ_;
-    const int oldMaxX = oldOx + rsx, oldMaxZ = oldOz + rsz;
-    const int newMaxX = newOx + rsx, newMaxZ = newOz + rsz;
-    const int ovMinX = (oldOx > newOx) ? oldOx : newOx;
-    const int ovMinZ = (oldOz > newOz) ? oldOz : newOz;
-    const int ovMaxX = (oldMaxX < newMaxX) ? oldMaxX : newMaxX;
-    const int ovMaxZ = (oldMaxZ < newMaxZ) ? oldMaxZ : newMaxZ;
-    if (ovMinX >= ovMaxX || ovMinZ >= ovMaxZ) {
-        return false; // caller Init
-    }
-
-    const int srcLx0 = ovMinX - oldOx;
-    const int srcLz0 = ovMinZ - oldOz;
-    const int dstLx0 = ovMinX - newOx;
-    const int dstLz0 = ovMinZ - newOz;
-    const int ovW = ovMaxX - ovMinX;
-    const int ovD = ovMaxZ - ovMinZ;
-    const int dColX = (newOx - oldOx) / 16;
-    const int dColZ = (newOz - oldOz) / 16;
-
-    const bool pureZ = (dColX == 0 && dColZ != 0 && ovW == rsx);
-    const bool pureX = (dColZ == 0 && dColX != 0 && ovD == rsz);
-    if (pureZ) {
-        const size_t slab = (size_t)rsx * (size_t)rsy;
-        if (dColZ > 0) {
-            std::memmove(data_.data() + (size_t)dstLz0 * slab,
-                         data_.data() + (size_t)srcLz0 * slab,
-                         (size_t)ovD * slab * sizeof(uint16_t));
-            const int clearLz0 = dstLz0 + ovD;
-            const int clearD = rsz - clearLz0;
-            if (clearD > 0)
-                std::memset(data_.data() + (size_t)clearLz0 * slab, 0,
-                            (size_t)clearD * slab * sizeof(uint16_t));
-        } else {
-            std::memmove(data_.data() + (size_t)dstLz0 * slab,
-                         data_.data() + (size_t)srcLz0 * slab,
-                         (size_t)ovD * slab * sizeof(uint16_t));
-            if (dstLz0 > 0)
-                std::memset(data_.data(), 0, (size_t)dstLz0 * slab * sizeof(uint16_t));
-        }
-        if (!skyHeight_.empty() && (int)skyHeight_.size() >= rsx * rsz) {
-            if (dColZ > 0) {
-                std::memmove(skyHeight_.data() + (size_t)dstLz0 * (size_t)rsx,
-                             skyHeight_.data() + (size_t)srcLz0 * (size_t)rsx,
-                             (size_t)ovD * (size_t)rsx * sizeof(uint16_t));
-                const int clearLz0 = dstLz0 + ovD;
-                const int clearD = rsz - clearLz0;
-                if (clearD > 0)
-                    std::memset(skyHeight_.data() + (size_t)clearLz0 * (size_t)rsx, 0,
-                                (size_t)clearD * (size_t)rsx * sizeof(uint16_t));
-            } else {
-                std::memmove(skyHeight_.data() + (size_t)dstLz0 * (size_t)rsx,
-                             skyHeight_.data() + (size_t)srcLz0 * (size_t)rsx,
-                             (size_t)ovD * (size_t)rsx * sizeof(uint16_t));
-                if (dstLz0 > 0)
-                    std::memset(skyHeight_.data(), 0, (size_t)dstLz0 * (size_t)rsx * sizeof(uint16_t));
-            }
-        }
-    } else if (pureX) {
-        for (int lz = 0; lz < rsz; ++lz) {
-            for (int ly = 0; ly < rsy; ++ly) {
-                uint16_t* row = data_.data() + (size_t)rsx * ((size_t)ly + (size_t)rsy * (size_t)lz);
-                if (dColX > 0) {
-                    std::memmove(row + dstLx0, row + srcLx0, (size_t)ovW * sizeof(uint16_t));
-                    std::memset(row + dstLx0 + ovW, 0, (size_t)(rsx - (dstLx0 + ovW)) * sizeof(uint16_t));
-                } else {
-                    std::memmove(row + dstLx0, row + srcLx0, (size_t)ovW * sizeof(uint16_t));
-                    std::memset(row, 0, (size_t)dstLx0 * sizeof(uint16_t));
-                }
-            }
-        }
-        if (!skyHeight_.empty() && (int)skyHeight_.size() >= rsx * rsz) {
-            for (int lz = 0; lz < rsz; ++lz) {
-                uint16_t* row = skyHeight_.data() + (size_t)lz * (size_t)rsx;
-                if (dColX > 0) {
-                    std::memmove(row + dstLx0, row + srcLx0, (size_t)ovW * sizeof(uint16_t));
-                    std::memset(row + dstLx0 + ovW, 0, (size_t)(rsx - (dstLx0 + ovW)) * sizeof(uint16_t));
-                } else {
-                    std::memmove(row + dstLx0, row + srcLx0, (size_t)ovW * sizeof(uint16_t));
-                    std::memset(row, 0, (size_t)dstLx0 * sizeof(uint16_t));
-                }
-            }
-        }
-    } else {
-        // Non-axis: fall back to full Init
-        return false;
-    }
-
-    ox_ = newOx;
-    oz_ = newOz;
-    biasX_ = 0;
-    biasZ_ = 0;
-    return true;
-}
-
 void LightMap::Init(GridData& grid) {
-    // Lightmap tracks the *resident window* only (same as GridData sizeX/Y/Z).
-    // Never fall back to full logical world bounds — that OOMs on 512+ worlds
-    // (std::bad_alloc → abort with fno-exceptions / uncaught).
-    ox_ = grid.originX;
-    oy_ = grid.originY;
-    oz_ = grid.originZ;
-    biasX_ = 0;
-    biasZ_ = 0;
-    sizeX_ = grid.sizeX;
-    sizeY_ = grid.sizeY;
-    sizeZ_ = grid.sizeZ;
-
-    // Cap to Far draw-distance window (binary kGridDataSizes[3] = 192×128×192).
-    // Anything larger is a bug in caller (InitDimensionsFromWorldBounds / Play).
-    static const int kMaxResX = 192;
-    static const int kMaxResY = 256;
-    static const int kMaxResZ = 192;
-    if (sizeX_ <= 0 || sizeX_ > kMaxResX) sizeX_ = kMaxResX;
-    if (sizeY_ <= 0 || sizeY_ > kMaxResY) sizeY_ = kMaxResY;
-    if (sizeZ_ <= 0 || sizeZ_ > kMaxResZ) sizeZ_ = kMaxResZ;
-
-    const size_t n = (size_t)sizeX_ * (size_t)sizeY_ * (size_t)sizeZ_;
-    const size_t nXZ = (size_t)sizeX_ * (size_t)sizeZ_;
-    data_.assign(n, 0);
-    skyHeight_.assign(nXZ, (uint16_t)sizeY_);
-    updates_.clear();
+    ox_ = grid.originX; oy_ = grid.originY; oz_ = grid.originZ;
+    sizeX_ = grid.sizeX > 0 ? grid.sizeX : (int)(grid.worldMax.x - grid.worldMin.x);
+    sizeY_ = grid.sizeY > 0 ? grid.sizeY : (int)(grid.worldMax.y - grid.worldMin.y);
+    sizeZ_ = grid.sizeZ > 0 ? grid.sizeZ : (int)(grid.worldMax.z - grid.worldMin.z);
+    if (sizeX_ <= 0) { ox_ = (int)grid.worldMin.x; sizeX_ = (int)(grid.worldMax.x - grid.worldMin.x); }
+    if (sizeY_ <= 0) { oy_ = (int)grid.worldMin.y; sizeY_ = (int)(grid.worldMax.y - grid.worldMin.y); }
+    if (sizeZ_ <= 0) { oz_ = (int)grid.worldMin.z; sizeZ_ = (int)(grid.worldMax.z - grid.worldMin.z); }
+    data_.assign((size_t)sizeX_ * sizeY_ * sizeZ_, 0);
     dirty_ = true;
-    InitDefaultCurves();
-    brightnessApplied_ = -1.f;
-    UpdateLightMap();
-    RebuildHeightmap(grid);
+    UpdateSunRays(grid);
     PropagateBlockLights(grid);
 }
 
-void LightMap::RecalcHeightColumn(GridData& grid, int lx, int lz) {
-    if (lx < 0 || lz < 0 || lx >= sizeX_ || lz >= sizeZ_) return;
-    int y = sizeY_;
-    while (y > 0) {
-        int wx = lx + ox_, wy = (y - 1) + oy_, wz = lz + oz_;
-        int cidx = grid.CoordToIndex(wx, wy, wz);
-        unsigned char t = (cidx >= 0) ? grid.cellTypes[cidx] : 0;
-        unsigned short st = (cidx >= 0 && cidx < (int)grid.cellStates.size())
-                                ? grid.cellStates[cidx] : 0;
-        if (LightRules::BlocksSkyHeight(grid, t, st))
-            break;
-        --y;
-    }
-    skyHeight_[(size_t)XZIndex(lx, lz)] = (uint16_t)y;
+static bool IsOpaque(unsigned char t) {
+    if (t == BlockId::Air || t == BlockId::Water) return false;
+    if (t == BlockId::Leaves1 || t == BlockId::Leaves2) return false;
+    if (t == BlockId::Flower1 || t == BlockId::Mushroom1 || t == BlockId::Mushroom2) return false;
+    if (t == 11) return false; // Glass
+    if (t == 17 || t == 18) return false; // Torch / Active Torch
+    return true;
 }
 
-void LightMap::RebuildHeightmap(GridData& grid) {
-    if (sizeX_ <= 0 || sizeZ_ <= 0) return;
-    skyHeight_.assign((size_t)sizeX_ * (size_t)sizeZ_, 0);
-    for (int z = 0; z < sizeZ_; ++z)
-        for (int x = 0; x < sizeX_; ++x)
-            RecalcHeightColumn(grid, x, z);
+// Emission level for light sources (from BMT/block type evidence)
+static int EmissionLevel(unsigned char t) {
+    if (t == 18) return 14; // Active Torch (observed AddTorch)
+    if (t == 17) return 14; // Torch
+    // Lava if present as fluid type with emission — check later
+    return 0;
 }
 
-int LightMap::GetSkyHeightLocal(int lx, int lz) const {
-    if (lx < 0 || lz < 0 || lx >= sizeX_ || lz >= sizeZ_ || skyHeight_.empty())
-        return sizeY_;
-    return (int)skyHeight_[(size_t)XZIndex(lx, lz)];
-}
-
-int LightMap::GetSkyHeightWorld(int wx, int wz) const {
-    return GetSkyHeightLocal(wx - ox_, wz - oz_);
-}
-
-bool LightMap::IsSkyLit(int wx, int wy, int wz) const {
-    if (wy >= oy_ + sizeY_) return true;
-    if (wy < oy_) return false;
-    int lx = wx - ox_, lz = wz - oz_;
-    if (lx < 0 || lz < 0 || lx >= sizeX_ || lz >= sizeZ_) return true;
-    int ly = wy - oy_;
-    return ly >= GetSkyHeightLocal(lx, lz);
-}
-
-// =============================================================================
-// Queue
-// =============================================================================
-void LightMap::Enqueue(LightLayer layer, int x0, int y0, int z0, int x1, int y1, int z1) {
-    if (x0 > x1) std::swap(x0, x1);
-    if (y0 > y1) std::swap(y0, y1);
-    if (z0 > z1) std::swap(z0, z1);
-    // Clamp to lightmap world bounds
-    int wx0 = ox_, wy0 = oy_, wz0 = oz_;
-    int wx1 = ox_ + sizeX_ - 1, wy1 = oy_ + sizeY_ - 1, wz1 = oz_ + sizeZ_ - 1;
-    if (x0 < wx0) x0 = wx0;
-    if (y0 < wy0) y0 = wy0;
-    if (z0 < wz0) z0 = wz0;
-    if (x1 > wx1) x1 = wx1;
-    if (y1 > wy1) y1 = wy1;
-    if (z1 > wz1) z1 = wz1;
-    if (x0 > x1 || y0 > y1 || z0 > z1) return;
-
-    for (size_t i = 0; i < updates_.size(); ++i) {
-        if (updates_[i].layer != layer) continue;
-        if (updates_[i].expandToContain(x0, y0, z0, x1, y1, z1))
-            return;
-    }
-    LightUpdateBox b;
-    b.layer = layer;
-    b.x0 = x0; b.y0 = y0; b.z0 = z0;
-    b.x1 = x1; b.y1 = y1; b.z1 = z1;
-    updates_.push_back(b);
-}
-
-void LightMap::OnBlockChange(GridData& grid, int wx, int wy, int wz, int emitRadius) {
-    int lx = wx - ox_, lz = wz - oz_;
-    if (lx >= 0 && lz >= 0 && lx < sizeX_ && lz < sizeZ_)
-        RecalcHeightColumn(grid, lx, lz);
-
-    // Sky: full column band ±1 (vertical occlusion + side spill for tunnel mouth)
-    int R = emitRadius > 0 ? emitRadius : 2;
-    if (R < 2) R = 2;
-    Enqueue(LightLayer::Sky, wx - R, oy_, wz - R, wx + R, oy_ + sizeY_ - 1, wz + R);
-    // Block: emitters need full L=15 falloff box (±15). Old threshold
-    // emitRadius>=8 → 15 else 2 left mid-range emitters under-queued; also
-    // budgeted BFS without re-enqueue stopped ~radius 8.
-    int br = (emitRadius > 0) ? 15 : 2;
-    if (emitRadius > br) br = emitRadius;
-    if (br > 15) br = 15;
-    Enqueue(LightLayer::Block, wx - br, wy - br, wz - br, wx + br, wy + br, wz + br);
-}
-
-int LightMap::RunUpdate(GridData& grid, const LightUpdateBox& box, int cellBudget) {
-    int xd = (box.x1 - box.x0) + 1;
-    int yd = (box.y1 - box.y0) + 1;
-    int zd = (box.z1 - box.z0) + 1;
-    int size = xd * yd * zd;
-    // Was 16*16*128 — a ±15 XYZ box is fine, but any taller strip
-    // (XZ radius × full height) exceeded the cap and RunUpdate became a no-op.
-    if (size > 192 * 128 * 192) return 0;
-
-    static const int dx[6] = {1,-1,0,0,0,0};
-    static const int dy[6] = {0,0,1,-1,0,0};
-    static const int dz[6] = {0,0,0,0,1,-1};
-
-    // ----- Sky: NeoMCPE horizontal+vertical flood (tunnel mouth daylight) -----
-    // Previous path only rewrote cells once in AABB order; sky from an open
-    // neighbour often arrived after the dark cell was already finalized at 0.
-    // Use a priority-style multi-pass / BFS so light walks into caves.
-    if (box.layer == LightLayer::Sky) {
-        // Heightmap for columns in box (isSkyLit)
-        for (int z = box.z0; z <= box.z1; ++z)
-            for (int x = box.x0; x <= box.x1; ++x) {
-                int lx = x - ox_, lz = z - oz_;
-                if (lx >= 0 && lz >= 0 && lx < sizeX_ && lz < sizeZ_)
-                    RecalcHeightColumn(grid, lx, lz);
-            }
-
-        // Seed: sky-lit cells → 15; opaque → 0; others keep current as starting point
-        std::queue<int> q;
-        auto tryPush = [&](int wx, int wy, int wz) {
-            int i = Index(wx, wy, wz);
-            if (i < 0) return;
-            q.push(i);
-        };
-
-        int visited = 0;
-        for (int x = box.x0; x <= box.x1; ++x)
-            for (int z = box.z0; z <= box.z1; ++z)
-                for (int y = box.y0; y <= box.y1; ++y) {
-                    int i = Index(x, y, z);
-                    if (i < 0) continue;
-                    int op = LightRules::OpacityAt(grid, x, y, z);
-                    int old = LightPack::Sky(data_[(size_t)i]);
-                    int next;
-                    if (op >= 15)
-                        next = 0;
-                    else if (IsSkyLit(x, y, z))
-                        next = 15;
-                    else
-                        next = old; // will be raised/lowered by BFS
-                    if (next != old) {
-                        SetSky(x, y, z, next);
-                        grid.MarkRegionDirty(x, y, z);
-                    }
-                    if (LightPack::Sky(data_[(size_t)i]) > 0)
-                        q.push(i);
-                    ++visited;
-                    if (visited >= cellBudget) break;
+void LightMap::UpdateSunRays(GridData& grid) {
+    for (int z = 0; z < sizeZ_; ++z) {
+        for (int x = 0; x < sizeX_; ++x) {
+            int sky = 15;
+            for (int y = sizeY_ - 1; y >= 0; --y) {
+                int idx = x + sizeX_ * (y + sizeY_ * z);
+                int wx = x + ox_, wy = y + oy_, wz = z + oz_;
+                int cidx = grid.CoordToIndex(wx, wy, wz);
+                unsigned char t = (cidx >= 0) ? grid.cellTypes[cidx] : BlockId::Air;
+                if (IsOpaque(t)) {
+                    sky = 0;
+                } else if (t == BlockId::Leaves1 || t == BlockId::Leaves2 || t == BlockId::Water) {
+                    if (sky > 0) sky -= 1;
                 }
-
-        // BFS: spread sky into non-sky-lit cells (horizontal entrance blend)
-        while (!q.empty() && visited < cellBudget) {
-            int idx = q.front();
-            q.pop();
-            int level = LightPack::Sky(data_[(size_t)idx]);
-            if (level <= 1) continue;
-            int x = (idx % sizeX_) + ox_;
-            int y = ((idx / sizeX_) % sizeY_) + oy_;
-            int z = (idx / (sizeX_ * sizeY_)) + oz_;
-            for (int d = 0; d < 6; ++d) {
-                int nx = x + dx[d], ny = y + dy[d], nz = z + dz[d];
-                // Allow one cell past box so light reaches tunnel just outside AABB
-                if (nx < box.x0 - 1 || nx > box.x1 + 1) continue;
-                if (ny < box.y0 - 1 || ny > box.y1 + 1) continue;
-                if (nz < box.z0 - 1 || nz > box.z1 + 1) continue;
-                int ni = Index(nx, ny, nz);
-                if (ni < 0) continue;
-                int op = LightRules::OpacityAt(grid, nx, ny, nz);
-                if (op >= 15) continue;
-                int step = (op <= 0) ? 1 : op;
-                int nl = LightPack::SaturateSub(level, step);
-                int cur = LightPack::Sky(data_[(size_t)ni]);
-                if (nl > cur) {
-                    SetSky(nx, ny, nz, nl);
-                    grid.MarkRegionDirty(nx, ny, nz);
-                    q.push(ni);
-                }
-                ++visited;
-                if (visited >= cellBudget) break;
+                int block = LightPack::Block(data_[idx]);
+                data_[idx] = LightPack::Make(sky, block);
             }
         }
-
-        // Do not re-queue incomplete sky — left a permanent ProcessLightQueue drain.
-        // Next edit / Init will request sky again if needed.
-        return visited;
     }
-
-    // ----- Block layer: same NeoMCPE cell formula + BFS -----
-    int visited = 0;
-    std::queue<int> q;
-    for (int x = box.x0; x <= box.x1 && visited < cellBudget; ++x)
-        for (int z = box.z0; z <= box.z1 && visited < cellBudget; ++z)
-            for (int y = box.y0; y <= box.y1 && visited < cellBudget; ++y) {
-                ++visited;
-                int i = Index(x, y, z);
-                if (i < 0) continue;
-                int op = LightRules::OpacityAt(grid, x, y, z);
-                int emit = LightRules::EmissionAt(grid, x, y, z);
-                int old = LightPack::Block(data_[(size_t)i]);
-                int next = (op >= 15) ? 0 : emit;
-                if (next != old && next >= old) {
-                    // only raise here; decrease path via full recompute below
-                }
-                // Recompute from emit + will BFS from emitters
-                if (emit > 0) {
-                    if (emit != old) {
-                        SetBlock(x, y, z, emit);
-                        if (emit != old) grid.MarkRegionDirty(x, y, z);
-                    }
-                    q.push(i);
-                } else if (op >= 15 && old != 0) {
-                    SetBlock(x, y, z, 0);
-                    grid.MarkRegionDirty(x, y, z);
-                }
-            }
-
-    // Decrease pass: for non-emit cells in box, recompute max(neighbors)-step
-    for (int x = box.x0; x <= box.x1 && visited < cellBudget; ++x)
-        for (int z = box.z0; z <= box.z1 && visited < cellBudget; ++z)
-            for (int y = box.y0; y <= box.y1 && visited < cellBudget; ++y) {
-                ++visited;
-                int i = Index(x, y, z);
-                if (i < 0) continue;
-                int op = LightRules::OpacityAt(grid, x, y, z);
-                int emit = LightRules::EmissionAt(grid, x, y, z);
-                if (emit > 0 || op >= 15) continue;
-                int best = 0;
-                for (int d = 0; d < 6; ++d) {
-                    int n = GetBlockAt(x + dx[d], y + dy[d], z + dz[d]);
-                    if (n > best) best = n;
-                }
-                int step = (op <= 0) ? 1 : op;
-                int target = LightPack::SaturateSub(best, step);
-                int old = LightPack::Block(data_[(size_t)i]);
-                if (target != old) {
-                    SetBlock(x, y, z, target);
-                    grid.MarkRegionDirty(x, y, z);
-                    if (target > 0) q.push(i);
-                }
-            }
-
-    while (!q.empty() && visited < cellBudget) {
-        int idx = q.front();
-        q.pop();
-        int level = LightPack::Block(data_[(size_t)idx]);
-        if (level <= 1) continue;
-        int x = (idx % sizeX_) + ox_;
-        int y = ((idx / sizeX_) % sizeY_) + oy_;
-        int z = (idx / (sizeX_ * sizeY_)) + oz_;
-        for (int d = 0; d < 6; ++d) {
-            int nx = x + dx[d], ny = y + dy[d], nz = z + dz[d];
-            if (nx < box.x0 - 1 || nx > box.x1 + 1) continue;
-            if (ny < box.y0 - 1 || ny > box.y1 + 1) continue;
-            if (nz < box.z0 - 1 || nz > box.z1 + 1) continue;
-            int ni = Index(nx, ny, nz);
-            if (ni < 0) continue;
-            int op = LightRules::OpacityAt(grid, nx, ny, nz);
-            if (op >= 15) continue;
-            int nl = LightPack::SaturateSub(level, 1);
-            int cur = LightPack::Block(data_[(size_t)ni]);
-            if (nl > cur) {
-                SetBlock(nx, ny, nz, nl);
-                grid.MarkRegionDirty(nx, ny, nz);
-                q.push(ni);
-            }
-            ++visited;
-        }
-    }
-    // Incomplete block flood: do not re-queue (same FPS trap as sky).
-    return visited;
+    dirty_ = false;
 }
 
-int LightMap::ProcessLightQueue(GridData& grid, int maxCells) {
-    if (updates_.empty() || maxCells <= 0) return 0;
-    int processed = 0;
-    int blockBudget = maxCells / 2;
-    int skyBudget = maxCells - blockBudget;
-
-    auto drainLayer = [&](LightLayer layer, int budget) {
-        int left = budget;
-        int guard = 64;
-        while (left > 0 && guard-- > 0) {
-            int found = -1;
-            for (size_t i = 0; i < updates_.size(); ++i) {
-                if (updates_[i].layer == layer) { found = (int)i; break; }
-            }
-            if (found < 0) break;
-            LightUpdateBox box = updates_[(size_t)found];
-            updates_.erase(updates_.begin() + found);
-            int v = RunUpdate(grid, box, left);
-            left -= v;
-            processed += v;
-        }
-        return left;
-    };
-    int leftover = drainLayer(LightLayer::Block, blockBudget);
-    drainLayer(LightLayer::Sky, skyBudget + (leftover > 0 ? leftover : 0));
-    return processed;
-}
-
-// =============================================================================
-// Immediate full-column sky (init only)
-// =============================================================================
-void LightMap::PropagateSky(GridData& grid, int lx0, int lx1, int ly0, int ly1, int lz0, int lz1) {
-    (void)ly0; (void)ly1;
-    if (lx0 < 0) lx0 = 0;
-    if (lz0 < 0) lz0 = 0;
-    if (lx1 > sizeX_) lx1 = sizeX_;
-    if (lz1 > sizeZ_) lz1 = sizeZ_;
+void LightMap::UpdateSunRaysLocal(GridData& grid, int minX, int maxX, int minZ, int maxZ) {
+    if (data_.empty() || sizeX_ <= 0 || sizeY_ <= 0 || sizeZ_ <= 0) return;
+    // Clamp to lightmap bounds (local indices)
+    int lx0 = minX - ox_; if (lx0 < 0) lx0 = 0;
+    int lx1 = maxX - ox_; if (lx1 > sizeX_) lx1 = sizeX_;
+    int lz0 = minZ - oz_; if (lz0 < 0) lz0 = 0;
+    int lz1 = maxZ - oz_; if (lz1 > sizeZ_) lz1 = sizeZ_;
     if (lx0 >= lx1 || lz0 >= lz1) return;
 
     for (int z = lz0; z < lz1; ++z) {
         for (int x = lx0; x < lx1; ++x) {
-            RecalcHeightColumn(grid, x, z);
-            int br = 15;
+            int sky = 15;
             for (int y = sizeY_ - 1; y >= 0; --y) {
                 int idx = x + sizeX_ * (y + sizeY_ * z);
                 int wx = x + ox_, wy = y + oy_, wz = z + oz_;
-                int op = LightRules::OpacityAt(grid, wx, wy, wz);
-                if (op < 0) op = 0;
-                int blk = LightPack::Block(data_[(size_t)idx]);
-                if (op >= 15) {
-                    for (int yy = y; yy >= 0; --yy) {
-                        int i2 = x + sizeX_ * (yy + sizeY_ * z);
-                        int b2 = LightPack::Block(data_[(size_t)i2]);
-                        data_[(size_t)i2] = LightPack::Make(0, b2);
-                    }
-                    break;
+                int cidx = grid.CoordToIndex(wx, wy, wz);
+                unsigned char t = (cidx >= 0) ? grid.cellTypes[cidx] : BlockId::Air;
+                if (IsOpaque(t)) {
+                    sky = 0;
+                } else if (t == BlockId::Leaves1 || t == BlockId::Leaves2 || t == BlockId::Water) {
+                    if (sky > 0) sky -= 1;
                 }
-                br = LightPack::SaturateSub(br, op);
-                data_[(size_t)idx] = LightPack::Make(br, blk);
-                if (br == 0) {
-                    for (int yy = y - 1; yy >= 0; --yy) {
-                        int i2 = x + sizeX_ * (yy + sizeY_ * z);
-                        int b2 = LightPack::Block(data_[(size_t)i2]);
-                        data_[(size_t)i2] = LightPack::Make(0, b2);
-                    }
-                    break;
-                }
+                int block = LightPack::Block(data_[idx]);
+                data_[idx] = LightPack::Make(sky, block);
             }
         }
     }
 }
 
-void LightMap::PropagateBlock(GridData& grid, int lx0, int lx1, int ly0, int ly1, int lz0, int lz1) {
-    for (int z = lz0; z < lz1; ++z)
-        for (int y = ly0; y < ly1; ++y)
-            for (int x = lx0; x < lx1; ++x) {
-                int idx = x + sizeX_ * (y + sizeY_ * z);
-                int sky = LightPack::Sky(data_[(size_t)idx]);
-                data_[(size_t)idx] = LightPack::Make(sky, 0);
-            }
-
-    std::queue<int> q;
-    auto inR = [&](int x, int y, int z) {
-        return x >= lx0 && x < lx1 && y >= ly0 && y < ly1 && z >= lz0 && z < lz1;
-    };
-    auto setBlk = [&](int x, int y, int z, int blk) {
-        blk = LightPack::Clamp15(blk);
-        int idx = x + sizeX_ * (y + sizeY_ * z);
-        int sky = LightPack::Sky(data_[(size_t)idx]);
-        int cur = LightPack::Block(data_[(size_t)idx]);
-        if (blk > cur) {
-            data_[(size_t)idx] = LightPack::Make(sky, blk);
-            q.push(idx);
-        }
-    };
-
-    for (int z = lz0; z < lz1; ++z)
-        for (int y = ly0; y < ly1; ++y)
-            for (int x = lx0; x < lx1; ++x) {
-                int emit = LightRules::EmissionAt(grid, x + ox_, y + oy_, z + oz_);
-                if (emit > 0) setBlk(x, y, z, emit);
-            }
-
-    static const int dx[6] = {1,-1,0,0,0,0};
-    static const int dy[6] = {0,0,1,-1,0,0};
-    static const int dz[6] = {0,0,0,0,1,-1};
-    while (!q.empty()) {
-        int idx = q.front();
-        q.pop();
-        int level = LightPack::Block(data_[(size_t)idx]);
-        if (level <= 1) continue;
-        int x = idx % sizeX_;
-        int y = (idx / sizeX_) % sizeY_;
-        int z = idx / (sizeX_ * sizeY_);
-        for (int d = 0; d < 6; ++d) {
-            int nx = x + dx[d], ny = y + dy[d], nz = z + dz[d];
-            if (!inR(nx, ny, nz)) continue;
-            int op = LightRules::OpacityAt(grid, nx + ox_, ny + oy_, nz + oz_);
-            if (op >= 15) continue;
-            // Exactly −1 per cell through any non-solid (MC/kiloblocks).
-            // Using op as step made water/soft cells eat 2+ levels and cut
-            // effective range of L=15 down to ~7–8.
-            int nl = LightPack::SaturateSub(level, 1);
-            setBlk(nx, ny, nz, nl);
-        }
-    }
+void LightMap::AddLight(int x, int y, int z, uint16_t packed) {
+    // Matches GridData::AddLight(x,y,z,ushort) — seeds block-light channel
+    int i = Index(x, y, z);
+    if (i < 0) return;
+    int newBlock = LightPack::Block(packed);
+    int sky = LightPack::Sky(data_[i]);
+    int cur = LightPack::Block(data_[i]);
+    if (newBlock > cur)
+        data_[i] = LightPack::Make(sky, newBlock);
 }
 
 void LightMap::PropagateBlockLights(GridData& grid) {
-    updates_.clear();
-    RebuildHeightmap(grid);
-    PropagateSky(grid, 0, sizeX_, 0, sizeY_, 0, sizeZ_);
-    PropagateBlock(grid, 0, sizeX_, 0, sizeY_, 0, sizeZ_);
-}
+    // BFS outward from emitters; level decreases by 1 per step through air
+    // Mirrors AddLightUpdate flood behavior (large 4132 B function)
+    std::queue<int> q;
+    // Seed from all torch-like blocks
+    for (int z = 0; z < sizeZ_; ++z)
+    for (int y = 0; y < sizeY_; ++y)
+    for (int x = 0; x < sizeX_; ++x) {
+        int wx = x + ox_, wy = y + oy_, wz = z + oz_;
+        int cidx = grid.CoordToIndex(wx, wy, wz);
+        if (cidx < 0) continue;
+        int emit = EmissionLevel(grid.cellTypes[cidx]);
+        if (emit <= 0) continue;
+        int idx = x + sizeX_ * (y + sizeY_ * z);
+        int sky = LightPack::Sky(data_[idx]);
+        data_[idx] = LightPack::Make(sky, emit);
+        q.push(idx);
+    }
 
-void LightMap::PropagateBlockLightsLocal(GridData& grid, int minX, int maxX, int minY, int maxY,
-                                         int minZ, int maxZ) {
-    // One-shot block light rebuild in the dirty AABB (expanded to L=15 falloff).
-    // Previous increase-only flood left residual light after breaking emitters;
-    // full-map sync + sky re-queue every frame caused FPS death when lamps visible.
-    int y0 = minY, y1 = maxY - 1;
-    if (y1 < y0) y1 = y0;
+    const int dx[6] = {1,-1,0,0,0,0};
+    const int dy[6] = {0,0,1,-1,0,0};
+    const int dz[6] = {0,0,0,0,1,-1};
 
-    // Expand to at least ±15 around centre so L=15 can reach full distance
-    int cx = (minX + maxX) / 2;
-    int cy = (y0 + y1) / 2;
-    int cz = (minZ + maxZ) / 2;
-    const int R = 15;
-    int wx0 = cx - R, wx1 = cx + R + 1;
-    int wy0 = cy - R, wy1 = cy + R + 1;
-    int wz0 = cz - R, wz1 = cz + R + 1;
-    if (minX < wx0) wx0 = minX;
-    if (maxX > wx1) wx1 = maxX;
-    if (y0 < wy0) wy0 = y0;
-    if (y1 + 1 > wy1) wy1 = y1 + 1;
-    if (minZ < wz0) wz0 = minZ;
-    if (maxZ > wz1) wz1 = maxZ;
-
-    int bx0 = wx0 - ox_; if (bx0 < 0) bx0 = 0;
-    int bx1 = wx1 - ox_; if (bx1 > sizeX_) bx1 = sizeX_;
-    int by0 = wy0 - oy_; if (by0 < 0) by0 = 0;
-    int by1 = wy1 - oy_; if (by1 > sizeY_) by1 = sizeY_;
-    int bz0 = wz0 - oz_; if (bz0 < 0) bz0 = 0;
-    int bz1 = wz1 - oz_; if (bz1 > sizeZ_) bz1 = sizeZ_;
-    if (bx0 >= bx1 || by0 >= by1 || bz0 >= bz1) return;
-
-    // Clear + reseeds emitters + BFS (handles place AND break of L>0 blocks)
-    PropagateBlock(grid, bx0, bx1, by0, by1, bz0, bz1);
-
-    // Remesh only XZ columns that intersect the box — stride 16, once
-    for (int z = bz0; z < bz1; z += 16)
-        for (int x = bx0; x < bx1; x += 16)
-            grid.MarkRegionDirty(x + ox_, 0, z + oz_);
-    if ((bz1 - 1) > bz0)
-        for (int x = bx0; x < bx1; x += 16)
-            grid.MarkRegionDirty(x + ox_, 0, (bz1 - 1) + oz_);
-    if ((bx1 - 1) > bx0)
-        for (int z = bz0; z < bz1; z += 16)
-            grid.MarkRegionDirty((bx1 - 1) + ox_, 0, z + oz_);
-
-    // Drop any pending budgeted updates — we just rebuilt block light in this area.
-    // Stale Sky/Block boxes were the permanent FPS drain while lamps stayed on-screen.
-    updates_.clear();
-}
-
-void LightMap::RefreshColumnSky(GridData& grid, int worldOx, int worldOz, int colsX, int colsZ) {
-    int lx0 = worldOx - ox_;
-    int lz0 = worldOz - oz_;
-    int lx1 = lx0 + (colsX > 0 ? colsX * 16 : 16);
-    int lz1 = lz0 + (colsZ > 0 ? colsZ * 16 : 16);
-    if (lx0 < 0) lx0 = 0;
-    if (lz0 < 0) lz0 = 0;
-    if (lx1 > sizeX_) lx1 = sizeX_;
-    if (lz1 > sizeZ_) lz1 = sizeZ_;
-    PropagateSky(grid, lx0, lx1, 0, sizeY_, lz0, lz1);
-}
-
-void LightMap::UpdateSunRays(GridData& grid) {
-    RebuildHeightmap(grid);
-    PropagateSky(grid, 0, sizeX_, 0, sizeY_, 0, sizeZ_);
-}
-
-void LightMap::UpdateSunRaysLocal(GridData& grid, int minX, int maxX, int minZ, int maxZ) {
-    Enqueue(LightLayer::Sky, minX, oy_, minZ, maxX, oy_ + sizeY_ - 1, maxZ);
-    (void)grid;
-}
-
-void LightMap::InvalidateSunRays(int, int) { dirty_ = true; }
-
-void LightMap::AddLight(int x, int y, int z, uint16_t packed) {
-    int i = Index(x, y, z);
-    if (i < 0) return;
-    int nb = LightPack::Block(packed);
-    int sky = LightPack::Sky(data_[(size_t)i]);
-    int cur = LightPack::Block(data_[(size_t)i]);
-    if (nb > cur)
-        data_[(size_t)i] = LightPack::Make(sky, nb);
+    while (!q.empty()) {
+        int idx = q.front(); q.pop();
+        int level = LightPack::Block(data_[idx]);
+        if (level <= 1) continue;
+        int lx = idx % sizeX_;
+        int ly = (idx / sizeX_) % sizeY_;
+        int lz = idx / (sizeX_ * sizeY_);
+        for (int d = 0; d < 6; ++d) {
+            int nx = lx + dx[d], ny = ly + dy[d], nz = lz + dz[d];
+            if (nx < 0 || ny < 0 || nz < 0 || nx >= sizeX_ || ny >= sizeY_ || nz >= sizeZ_)
+                continue;
+            int nidx = nx + sizeX_ * (ny + sizeY_ * nz);
+            int wx = nx + ox_, wy = ny + oy_, wz = nz + oz_;
+            int cidx = grid.CoordToIndex(wx, wy, wz);
+            unsigned char t = (cidx >= 0) ? grid.cellTypes[cidx] : BlockId::Air;
+            if (IsOpaque(t)) continue;
+            int newLevel = level - 1;
+            int cur = LightPack::Block(data_[nidx]);
+            if (newLevel > cur) {
+                int sky = LightPack::Sky(data_[nidx]);
+                data_[nidx] = LightPack::Make(sky, newLevel);
+                q.push(nidx);
+            }
+        }
+    }
 }
 
 uint16_t LightMap::GetLight(int x, int y, int z) const {
     int i = Index(x, y, z);
-    if (i < 0) {
-        if (y >= oy_ + sizeY_) return LightPack::Make(15, 0);
-        return 0;
-    }
-    uint16_t v = data_[(size_t)i];
-    return LightPack::Make(LightPack::Sky(v), LightPack::Block(v), LightPack::Mode(v));
+    if (i < 0) return LightPack::Make(15, 0);
+    return data_[i];
 }
 
 uint16_t LightMap::GetFaceLight(int x, int y, int z, int face) const {
     int nx = x, ny = y, nz = z;
-    uint16_t mode = LightPack::MODE_DEFAULT;
     switch (face) {
-        case 0: nx++; mode = LightPack::MODE_DEFAULT; break;
-        case 1: nx--; mode = LightPack::MODE_1800;    break;
-        case 2: ny++; mode = LightPack::MODE_0800;    break;
-        case 3: ny--; mode = LightPack::MODE_2000;    break;
-        case 4: nz++; mode = LightPack::MODE_1000;    break;
-        case 5: nz--; mode = LightPack::MODE_2800;    break;
-        default: break;
+        case 0: nx++; break; case 1: nx--; break;
+        case 2: ny++; break; case 3: ny--; break;
+        case 4: nz++; break; case 5: nz--; break;
     }
-    return (uint16_t)((GetLight(nx, ny, nz) & ~LightPack::MODE_MASK) | mode);
+    return GetLight(nx, ny, nz);
 }
 
-void LightMap::SetBrightness(float b) {
-    if (b < 0.f) b = 0.f;
-    if (b > 1.f) b = 1.f;
-    brightness_ = b;
-}
-
-void LightMap::UpdateLightMap() {
-    static const int kSky[16] = {
-        12,  28,  44,  60,  78,  96, 116, 136,
-       156, 176, 196, 216, 236, 255, 255, 255
-    };
-    static const int kBlk[16] = {
-        12,  28,  44,  60,  78,  96, 116, 136,
-       156, 176, 196, 216, 236, 255, 255, 255
-    };
-    if (brightnessApplied_ >= 0.f) {
-        brightnessApplied_ = brightness_;
-        return;
-    }
-    brightnessApplied_ = brightness_;
-    for (int sky = 0; sky < 16; ++sky) {
-        for (int block = 0; block < 16; ++block) {
-            int s = kSky[sky];
-            int b = kBlk[block];
-            int r = s > b ? s : b;
-            int g = s > b ? s : b;
-            int bl = s > b ? s : b;
-            if (b > s) {
-                r = b;
-                g = (b * 230) / 255;
-                bl = (b * 200) / 255;
-            }
-            colorTable_[sky * 16 + block] =
-                0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)bl;
-        }
-    }
-    tableDirty_ = false;
-}
-
-uint32_t LightMap::GetLightColor(uint16_t packed) const {
+uint32_t LightMap::GetLightColor(uint16_t packed) {
     int sky = LightPack::Sky(packed);
     int block = LightPack::Block(packed);
-    // NeoMCPE-style skyDarken: night dims sky nibble only, block (L>0) stays full.
-    // Outdoor night sky=15 → skyEff~4–6 so torch block=14 actually shows.
-    // Uniform vertex dayScale was dimming sky and block equally → torch invisible outdoors.
-    int darken = (int)((1.f - brightness_) * 11.f + 0.5f);
-    if (darken < 0) darken = 0;
-    if (darken > 15) darken = 15;
-    int skyEff = sky - darken;
-    if (skyEff < 0) skyEff = 0;
-    // Cave residual: no pure black
-    if (skyEff == 0 && block == 0)
-        skyEff = 1;
-    uint32_t uVar1 = colorTable_[(skyEff << 4) | block];
-    uint32_t mode = (uint32_t)(packed & LightPack::MODE_MASK);
-    int scale;
-    if (mode == 0x2000) scale = 0x94;
-    else if (mode == 0x2800 || mode == 0x1000) scale = 0xd2;
-    else if (mode == 0x1800 || mode == 0) scale = 0xa4;
-    else return uVar1;
-    uint32_t r = ((uVar1 >> 16) & 0xff) * scale >> 8;
-    uint32_t g = ((uVar1 >> 8) & 0xff) * scale >> 8;
-    uint32_t b = (uVar1 & 0xff) * scale >> 8;
-    return 0xFF000000u | (r << 16) | (g << 8) | b;
+    int level = sky > block ? sky : block;
+    float t = level / 15.f;
+    t = t * t;
+    int c = (int)(t * 255.f);
+    if (c < 48) c = 48; // playable visibility floor
+    int r = c, g = c, b = c;
+    if (sky >= block) {
+        b = std::min(255, c + 10);
+    } else {
+        // torch-ish warm tint when block light dominates
+        r = std::min(255, c + 20);
+        g = std::min(255, c + 10);
+        b = std::max(16, c - 5);
+    }
+    return (uint32_t)(0xFF000000u | (r) | (g << 8) | (b << 16));
 }

@@ -9,9 +9,6 @@
 #include <EGL/egl.h>
 #include <GLES/gl.h>
 #include <cmath>
-#include <unordered_map>
-#include <algorithm>
-#include <chrono>
 
 #define LOGI(...) ((void)__android_log_print(ANDROID_LOG_INFO, "ExplorationLite", __VA_ARGS__))
 #define LOGE(...) ((void)__android_log_print(ANDROID_LOG_ERROR, "ExplorationLite", __VA_ARGS__))
@@ -69,115 +66,75 @@ void GLApplication::OnCreateGLContext() {
 
     Assets::Init(mApp);
 
-    // Binary does not re-run full Game::Play / InitUI on every surface recreate.
-    // TERM_WINDOW only destroys the EGL context; CPU game state + decoded
-    // texture pixels remain. Re-doing Play/InitUI on resume wiped UI styles
-    // (frame_background B4000000 → broken) and left a solid black frame.
-    if (!gameContentInited_) {
-        // ---- first launch only ----
-        {
-            char lang[3] = {'e', 'n', 0};
-            if (mApp && mApp->config) {
-                AConfiguration_getLanguage(mApp->config, lang);
-                lang[2] = 0;
-            }
-            Localization::Instance().InitFromSystem(lang);
-            LOGI("system language '%.2s'", lang);
+    // Parse start.scene first so GridModel paths drive texture/material load
+    // (binary: GridModel::SetProperties then LoadResources → LoadTextures/Effects)
+    // Binary: GLApplication loads loc/<GetLanguageCodeString()>.csv (AConfiguration language)
+    {
+        char lang[3] = {'e', 'n', 0};
+        if (mApp && mApp->config) {
+            AConfiguration_getLanguage(mApp->config, lang);
+            lang[2] = 0;
         }
-        game_.InitUI();
+        Localization::Instance().InitFromSystem(lang);
+        LOGI("system language '%.2s'", lang);
+    }
+    game_.InitUI();
 
-        {
-            const SceneGridModelConfig& gm = game_.GetGridModelConfig();
-            const char* mtl = gm.present && !gm.mtlDescFileName.empty()
-                ? gm.mtlDescFileName.c_str() : "scenes/blocks.txt";
-            const char* blocksTex = gm.present && !gm.blocksTextureFileName.empty()
-                ? gm.blocksTextureFileName.c_str() : "textures/blocks.png";
+    {
+        const SceneGridModelConfig& gm = game_.GetGridModelConfig();
+        const char* mtl = gm.present && !gm.mtlDescFileName.empty()
+            ? gm.mtlDescFileName.c_str() : "scenes/blocks.txt";
+        const char* blocksTex = gm.present && !gm.blocksTextureFileName.empty()
+            ? gm.blocksTextureFileName.c_str() : "textures/blocks.png";
 
-            blockDefs_ = LoadBlockDefs(mtl);
-            LOGI("blockDefs=%d from %s", (int)blockDefs_.size(), mtl);
+        blockDefs_ = LoadBlockDefs(mtl);
+        LOGI("blockDefs=%d from %s", (int)blockDefs_.size(), mtl);
 
-            if (!blocksAtlas_.LoadPNGAsset(blocksTex))
-                LOGE("blocks atlas FAILED path=%s", blocksTex);
-            else
-                LOGI("blocks atlas %ux%u path=%s", blocksAtlas_.Width(), blocksAtlas_.Height(), blocksTex);
-
-            if (gm.present) {
-                if (!gm.waterTextureFileName.empty()) {
-                    if (!waterTex_.LoadPNGAsset(gm.waterTextureFileName.c_str()))
-                        LOGE("water tex FAILED %s", gm.waterTextureFileName.c_str());
-                }
-                if (!gm.lavaTextureFileName.empty()) {
-                    if (!lavaTex_.LoadPNGAsset(gm.lavaTextureFileName.c_str()))
-                        LOGE("lava tex FAILED %s", gm.lavaTextureFileName.c_str());
-                }
-                if (gm.useProceduralTextures) {
-                    if (!gm.waterPaletteFileName.empty())
-                        waterPal_.LoadPNGAsset(gm.waterPaletteFileName.c_str());
-                    if (!gm.lavaPaletteFileName.empty())
-                        lavaPal_.LoadPNGAsset(gm.lavaPaletteFileName.c_str());
-                // Binary TextureEffects: procedural noise + palette → texture pixels
-                waterEffectOk_ = waterEffect_.Init(waterTex_, waterPal_);
-                lavaEffectOk_ = lavaEffect_.Init(lavaPal_);
-
-                }
-            }
-        }
-
-        // Start at main menu — Create/Play are explicit user actions (not auto-Play).
-        game_.SelectTerrainType(Game::TerrainType::Earth);
-        game_.GetGrid().AllocateResident(96, 128, 96, 0, -64, 0);
-        if (game_.GetScene().clouds.present)
-            clouds_.ApplyConfig(game_.GetScene().clouds);
+        if (!blocksAtlas_.LoadPNGAsset(blocksTex))
+            LOGE("blocks atlas FAILED path=%s", blocksTex);
         else
-            clouds_.LoadResources("textures/clouds.png");
-        if (game_.GetScene().skyBox.present)
-            skyBox_.ApplyConfig(game_.GetScene().skyBox);
-        skyBox_.LoadResources();
-        skyBox_.EnsureStarsMesh();
-        skyBox_.UpdateSkyMesh();
-        hudFont_.Load(nullptr, nullptr);
-        lightMap_.Init(game_.GetGrid());
-        gameContentInited_ = true;
-        LOGI("Menu ready (no auto-Play); files=%s", Assets::FilesPath());
+            LOGI("blocks atlas %ux%u path=%s", blocksAtlas_.Width(), blocksAtlas_.Height(), blocksTex);
+
+        // Water/lava source textures + palettes (GridModel::LoadTextures / LoadTextureEffects).
+        // Full WaterTextureEffect procedural rewrite is not reconstructed; we load the PNGs
+        // so paths from start.scene are honored and assets are available to the GL path.
+        if (gm.present) {
+            if (!gm.waterTextureFileName.empty()) {
+                if (!waterTex_.LoadPNGAsset(gm.waterTextureFileName.c_str()))
+                    LOGE("water tex FAILED %s", gm.waterTextureFileName.c_str());
+            }
+            if (!gm.lavaTextureFileName.empty()) {
+                if (!lavaTex_.LoadPNGAsset(gm.lavaTextureFileName.c_str()))
+                    LOGE("lava tex FAILED %s", gm.lavaTextureFileName.c_str());
+            }
+            if (gm.useProceduralTextures) {
+                if (!gm.waterPaletteFileName.empty())
+                    waterPal_.LoadPNGAsset(gm.waterPaletteFileName.c_str());
+                if (!gm.lavaPaletteFileName.empty())
+                    lavaPal_.LoadPNGAsset(gm.lavaPaletteFileName.c_str());
+                LOGI("procedural textures flag=1 pal water=%d lava=%d",
+                     waterPal_.Valid() ? 1 : 0, lavaPal_.Valid() ? 1 : 0);
+            }
+        }
     }
 
-    // ---- every context create (first + resume) ----
-    // Re-upload CPU-backed textures; GL names died with the old context.
+    game_.SelectTerrainType(Game::TerrainType::Earth);
+    game_.Play(0);
+    clouds_.LoadResources("textures/clouds.png");
+    // SkyBox from start.scene (windows, colors, scales, star counts, texture paths)
+    if (game_.GetScene().skyBox.present)
+        skyBox_.ApplyConfig(game_.GetScene().skyBox);
+    skyBox_.LoadResources();
+    skyBox_.EnsureStarsMesh();
+    hudFont_.Load(nullptr, nullptr);
+    // Context (re)created: re-upload any textures that only held CPU pixels
     game_.GetFonts().EnsureAllUploaded();
     blocksAtlas_.EnsureUploaded();
-    waterTex_.EnsureUploaded();
-    lavaTex_.EnsureUploaded();
-    waterPal_.EnsureUploaded();
-    lavaPal_.EnsureUploaded();
-    hudFont_.GetTexture().EnsureUploaded();
-    skyBox_.LoadResources(); // re-bind sky textures if any
-    if (game_.GetScene().clouds.present)
-            clouds_.ApplyConfig(game_.GetScene().clouds);
-        else
-            clouds_.LoadResources("textures/clouds.png");
-    // Layout / hit-test against current window size
-    {
-        int ww = ANativeWindow_getWidth(mApp->window);
-        int hh = ANativeWindow_getHeight(mApp->window);
-        if (ww > 0 && hh > 0) {
-            glViewport(0, 0, ww, hh);
-            game_.SetScreenSize(ww, hh);
-        }
-    }
-    game_.ApplyUIMetrics(); // preserves panel visibility; restores HUD/select if wiped
-    // Fonts may gain new sizes during metrics — upload again after UI reload
-    game_.GetFonts().EnsureAllUploaded();
-    hudFont_.GetTexture().EnsureUploaded();
-    // Rebuild GPU meshes (VBOs invalid after context loss)
-    regionMeshes_.clear();
-    lightMap_.Init(game_.GetGrid());
     worldReady_ = true;
+    lightMap_.Init(game_.GetGrid());
     EnsureRegionMeshes();
-    LOGI("World ready meshes=%d (contentInited=%d)", (int)regionMeshes_.size(),
-         gameContentInited_ ? 1 : 0);
+    LOGI("World ready meshes=%d", (int)regionMeshes_.size());
 
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     eglSwapBuffers(mDisplay, mSurface);
 }
@@ -194,202 +151,92 @@ void GLApplication::OnDeleteGLContext() {
     lavaPal_.InvalidateGL();
     hudFont_.GetTexture().InvalidateGL();
     game_.GetFonts().InvalidateGL();
-    // Sky/cloud textures were previously left with stale glIds → EnsureUploaded
-    // no-op'd after resume (if(glId_) return) and text/UI draws could bind junk.
-    skyBox_.InvalidateGL();
-    clouds_.InvalidateGL();
     ApplicationBase::OnDeleteGLContext();
 }
 
 void GLApplication::EnsureRegionMeshes() {
     GridData& grid = game_.GetGrid();
-    // Binary contract (Region::Update @ 0x9bcf0 / SetCell region+0x1f):
-    //   - dirty is a per-XZ-column flag on GridData::Region (+0x1f)
-    //   - Update clears mesh buffers, AddMesh, clears dirty
-    //   - Draw path also does streaming / GC; dirty does NOT stop GC
-    // Host keeps 16³ mesh slabs in regionMeshes_; a dirty XZ column rebuilds
-    // every existing Y-slab for that column (binary column spans full height).
-
-    // When SetView moved the resident window: try a cheap light rebase (shift
-    // overlap samples) instead of full Init. Fall back to Init if size/empty.
-    if (lightMap_.Empty()) {
-        lightMap_.Init(grid);
-    } else if (lightMap_.OriginX() != grid.originX
-            || lightMap_.OriginY() != grid.originY
-            || lightMap_.OriginZ() != grid.originZ) {
-        const int oldOx = lightMap_.OriginX();
-        const int oldOz = lightMap_.OriginZ();
-        if (!lightMap_.RebaseToGrid(grid, oldOx, oldOz))
-            lightMap_.Init(grid);
-    }
-
-    struct Key { int ox, oy, oz; };
-    struct KeyHash {
-        size_t operator()(const Key& k) const {
-            return (size_t)k.ox * 73856093u ^ (size_t)k.oy * 19349663u ^ (size_t)k.oz * 83492791u;
-        }
-    };
-    struct KeyEq {
-        bool operator()(const Key& a, const Key& b) const {
-            return a.ox == b.ox && a.oy == b.oy && a.oz == b.oz;
-        }
-    };
-    // Persistent index — rebuilding unordered_map every frame caused periodic
-    // allocator hitches on mobile (~0.5–1s). Rebuild only when mesh count changes
-    // or after GC mutations (indexInvalidated).
-    static std::unordered_map<Key, size_t, KeyHash, KeyEq> index;
-    static size_t indexEpoch = (size_t)-1;
-    if (indexEpoch != regionMeshes_.size()) {
-        index.clear();
-        index.reserve(regionMeshes_.size() * 2 + 16);
-        for (size_t i = 0; i < regionMeshes_.size(); ++i)
-            index.insert({Key{regionMeshes_[i].ox, regionMeshes_[i].oy, regionMeshes_[i].oz}, i});
-        indexEpoch = regionMeshes_.size();
-    }
+    // Binary: region+0x1f dirty → Region::Update / AddMesh only for those regions.
+    // Origins MUST be identical to full-build (coord & ~15) or the erase/replace
+    // misses the stored mesh and the old geometry stays (collision updates, view not).
 
     auto rebuildOne = [&](int ox, int oy, int oz) {
         ox &= ~15; oy &= ~15; oz &= ~15;
-        Key k{ox, oy, oz};
-        RegionMesh* slot = nullptr;
-        auto it = index.find(k);
-        if (it != index.end()) {
-            slot = &regionMeshes_[it->second];
-            for (int li = 0; li < 7; ++li) slot->layers[li].Clear();
-        } else {
-            regionMeshes_.push_back(RegionMesh{});
-            size_t ni = regionMeshes_.size() - 1;
-            index[k] = ni;
-            slot = &regionMeshes_[ni];
-            slot->ox = ox; slot->oy = oy; slot->oz = oz;
+        for (auto it = regionMeshes_.begin(); it != regionMeshes_.end(); ) {
+            if (it->ox == ox && it->oy == oy && it->oz == oz)
+                it = regionMeshes_.erase(it);
+            else
+                ++it;
         }
-        RegionMesher::Build(grid, ox, oy, oz, blockDefs_, slot->layers, &lightMap_);
-        // Day/night is skyDarken inside GetLightColor (block light stays full).
-        // No uniform ScaleVertexRgb — that hid outdoor torches at night.
-        slot->valid = false;
-        for (int li = 0; li < 7; ++li)
-            if (slot->layers[li].IndexCount() > 0) { slot->valid = true; break; }
+        RegionMesh rm;
+        rm.ox = ox; rm.oy = oy; rm.oz = oz;
+        RegionMesher::Build(grid, ox, oy, oz, blockDefs_, rm.buffer, &rm.waterBuffer, &lightMap_);
+        rm.valid = rm.buffer.IndexCount() > 0 || rm.waterBuffer.IndexCount() > 0;
+        if (rm.valid)
+            regionMeshes_.push_back(std::move(rm));
     };
 
-    auto hasMesh = [&](int ox, int oy, int oz) -> bool {
-        ox &= ~15; oy &= ~15; oz &= ~15;
-        return index.find(Key{ox, oy, oz}) != index.end();
-    };
+    // Snapshot dirty list (SetCell may still run during water in same frame before us,
+    // but we must not hold a reference across ClearDirtyRegions).
+    std::vector<GridData::RegionKey> dirty = grid.dirtyRegions_;
 
-    int vd = grid.GetViewDistanceCells();
-    if (vd < 16) vd = 16;
-    int rad = (vd + 15) / 16;
-    if (rad < 1) rad = 1;
-
-    Vector cam = game_.GetCamera().GetPosition();
-    int cx = ((int)cam.x) & ~15;
-    int cy = ((int)cam.y) & ~15;
-    int cz = ((int)cam.z) & ~15;
-
-    int wMinX = (int)grid.worldMin.x & ~15;
-    int wMinY = (int)grid.worldMin.y & ~15;
-    int wMinZ = (int)grid.worldMin.z & ~15;
-    int wMaxX = ((int)grid.worldMax.x + 15) & ~15;
-    int wMaxY = ((int)grid.worldMax.y + 15) & ~15;
-    int wMaxZ = ((int)grid.worldMax.z + 15) & ~15;
-
-    // ---- 1) GC far past view distance (ALWAYS — binary dirty is not a global stop) ----
-    {
-        const int dropCells = vd + 24;
-        for (size_t i = 0; i < regionMeshes_.size(); ) {
-            const auto& rm = regionMeshes_[i];
-            int dx = (rm.ox + 8) - (int)cam.x;
-            int dy = (rm.oy + 8) - (int)cam.y;
-            int dz = (rm.oz + 8) - (int)cam.z;
-            if (std::abs(dx) > dropCells || std::abs(dz) > dropCells || std::abs(dy) > dropCells) {
-                Key k{rm.ox, rm.oy, rm.oz};
-                index.erase(k);
-                regionMeshes_[i] = std::move(regionMeshes_.back());
-                if (i < regionMeshes_.size() - 1) {
-                    Key sk{regionMeshes_[i].ox, regionMeshes_[i].oy, regionMeshes_[i].oz};
-                    index[sk] = i;
-                }
-                regionMeshes_.pop_back();
-            } else {
-                ++i;
-            }
+    if (!dirty.empty()) {
+        // Expand with face-adjacent regions so boundary faces on the neighbour
+        // chunk also refresh (NeedFace looks across the 16³ boundary).
+        auto addKey = [&](int rx, int ry, int rz) {
+            GridData::RegionKey k{rx, ry, rz};
+            for (const auto& d : dirty)
+                if (d == k) return;
+            dirty.push_back(k);
+        };
+        // Expand from a copy of the original set size
+        const size_t n0 = dirty.size();
+        for (size_t i = 0; i < n0; ++i) {
+            const auto& k = dirty[i];
+            addKey(k.rx + 1, k.ry, k.rz);
+            addKey(k.rx - 1, k.ry, k.rz);
+            addKey(k.rx, k.ry + 1, k.rz);
+            addKey(k.rx, k.ry - 1, k.rz);
+            addKey(k.rx, k.ry, k.rz + 1);
+            addKey(k.rx, k.ry, k.rz - 1);
         }
-    }
 
-    // ---- 2a) LightUpdate queue (NeoMCPE-style, steps 3–5) ----
-    // SetCell → NoteLightDirty AABB → enqueue Sky/Block boxes; drain with budget.
-    // MarkRegionDirty only when a cell nibble actually changes (inside RunUpdate).
-    if (!lightMap_.Empty() && grid.PeekLightDirty()) {
-        int lx0, ly0, lz0, lx1, ly1, lz1;
-        grid.ConsumeLightDirty();
-        if (grid.GetLightDirtyAABB(lx0, ly0, lz0, lx1, ly1, lz1)) {
-            // Enqueue only (no synchronous full BFS).
-            lightMap_.PropagateBlockLightsLocal(grid, lx0, lx1, ly0, ly1, lz0, lz1);
-        }
-    }
-    if (!lightMap_.Empty() && lightMap_.HasPendingLight()) {
-        // ~800–1500 cell evals/frame: smooth on weak devices, catches up in 1–3 frames.
-        // Higher budget when queue pending after dig — black holes must fill same session.
-        lightMap_.ProcessLightQueue(grid, 1500);
-    }
-
-    // ---- 2b) Dirty XZ columns — budgeted mesh rebuild ----
-    // Sparse dirtyRegionIndices_ — skip entirely when idle (no O(world) scan).
-    if (grid.AnyRegionDirty()) {
-        int dirtyOx[16], dirtyOz[16];
-        int nDirty = grid.CollectDirtyRegions(dirtyOx, dirtyOz, 16);
-        // Higher drain when many columns dirty (day/night LUT catch-up).
-        // Place: 2/frame. Day/night catch-up of many cols: 3/frame (smooth, no hitch).
-        int kMaxDirtyCols = (nDirty > 8) ? 3 : 2;
-        int nRebuild = nDirty < kMaxDirtyCols ? nDirty : kMaxDirtyCols;
-
-        for (int i = 0; i < nRebuild; ++i) {
-            const int ox = dirtyOx[i];
-            const int oz = dirtyOz[i];
-            // Sky for newly streamed columns (SetView rebase leaves new strips dark).
-            if (!lightMap_.Empty())
-                lightMap_.RefreshColumnSky(grid, ox, oz, 1, 1);
-            // Rebuild every Y-slab already resident for this XZ column.
-            for (size_t mi = 0; mi < regionMeshes_.size(); ++mi) {
-                if (regionMeshes_[mi].ox == ox && regionMeshes_[mi].oz == oz)
-                    rebuildOne(ox, regionMeshes_[mi].oy, oz);
+        if (!lightMap_.Empty()) {
+            int minX = dirty[0].rx * 16, maxX = minX + 16;
+            int minZ = dirty[0].rz * 16, maxZ = minZ + 16;
+            for (const auto& k : dirty) {
+                int x0 = k.rx * 16, z0 = k.rz * 16;
+                if (x0 < minX) minX = x0;
+                if (x0 + 16 > maxX) maxX = x0 + 16;
+                if (z0 < minZ) minZ = z0;
+                if (z0 + 16 > maxZ) maxZ = z0 + 16;
             }
-            // Ensure view-ring Y slabs for this column (binary column = full height).
-            for (int dy = -rad; dy <= rad; ++dy) {
-                int oy = cy + dy * 16;
-                if (oy < wMinY || oy >= wMaxY) continue;
-                if (!hasMesh(ox, oy, oz))
-                    rebuildOne(ox, oy, oz);
-            }
-            grid.ClearRegionDirtyAt(ox, oz);
+            lightMap_.UpdateSunRaysLocal(grid, minX - 1, maxX + 1, minZ - 1, maxZ + 1);
         }
+
+        for (const auto& k : dirty) {
+            // origin = index * 16; for negative indices e.g. -1 → -16, matches & ~15
+            rebuildOne(k.rx * 16, k.ry * 16, k.rz * 16);
+        }
+        grid.ClearDirtyRegions();
+        return;
     }
 
-    // ---- 3) Stream missing view-ring slots (same frame as dirty — binary does) ----
-    int budget = 8;
-    if (regionMeshes_.size() < (size_t)((2 * rad + 1) * (2 * rad + 1)))
-        budget = 16;
+    // Full rebuild (initial load / Invalidate / empty dirty + meshesDirty)
+    lightMap_.Init(grid);
+    regionMeshes_.clear();
+    int minX = (int)grid.worldMin.x & ~15;
+    int minY = (int)grid.worldMin.y & ~15;
+    int minZ = (int)grid.worldMin.z & ~15;
+    int maxX = ((int)grid.worldMax.x + 15) & ~15;
+    int maxY = ((int)grid.worldMax.y + 15) & ~15;
+    int maxZ = ((int)grid.worldMax.z + 15) & ~15;
 
-    int built = 0;
-    for (int r = 0; r <= rad && built < budget; ++r) {
-        for (int dz = -r; dz <= r && built < budget; ++dz) {
-            for (int dx = -r; dx <= r && built < budget; ++dx) {
-                if (r > 0 && std::abs(dx) != r && std::abs(dz) != r) continue;
-                for (int dy = -rad; dy <= rad && built < budget; ++dy) {
-                    int ox = cx + dx * 16;
-                    int oy = cy + dy * 16;
-                    int oz = cz + dz * 16;
-                    if (ox < wMinX || ox >= wMaxX) continue;
-                    if (oy < wMinY || oy >= wMaxY) continue;
-                    if (oz < wMinZ || oz >= wMaxZ) continue;
-                    if (hasMesh(ox, oy, oz)) continue;
-                    // Lightmap was full-built at Init; streaming only needs mesh.
-                    rebuildOne(ox, oy, oz);
-                    ++built;
-                }
-            }
-        }
+    for (int z = minZ; z < maxZ; z += 16)
+    for (int y = minY; y < maxY; y += 16)
+    for (int x = minX; x < maxX; x += 16) {
+        rebuildOne(x, y, z);
     }
-    indexEpoch = regionMeshes_.size();
 }
 
 void GLApplication::RenderWorld() {
@@ -426,59 +273,26 @@ void GLApplication::RenderWorld() {
     glMatrixMode(GL_MODELVIEW);
     glLoadMatrixf(view.m);
 
-    // SkyBox::Render3D @ 0xefb90: clear already done; horizon, stars, sun/moon, then clouds.
-    // Texture enable is per-pass (DrawPrimitive no longer forces GL_TEXTURE_2D).
+    // Stars (night) + sun/moon billboards — positions follow camera eye
     {
         Vector eye = game_.GetCamera().GetPosition();
-        Vector right = game_.GetCamera().GetRight();
-        Vector up = game_.GetCamera().GetUp();
-
-        glDisable(GL_FOG);
-        glDisable(GL_LIGHTING);
-        glDisable(GL_CULL_FACE);
-        glDepthMask(GL_FALSE);
-        glDisable(GL_DEPTH_TEST);
-
-        // --- Horizon mesh (untextured, vertex colors) ---
-        if (skyBox_.HorizonEnabled()) {
-            skyBox_.UpdateSkyMesh();
-            const MeshBuffer& hm = skyBox_.HorizonMesh();
-            if (hm.IndexCount() > 0) {
-                glDisable(GL_TEXTURE_2D);
-                glDisable(GL_BLEND);
-                glMatrixMode(GL_MODELVIEW);
-                glPushMatrix();
-                glTranslatef(eye.x, eye.y, eye.z);
-                DrawPrimitive(0x0004, hm.Vertices().data(), hm.Indices().data(), hm.IndexCount(), 0);
-                glPopMatrix();
-            }
-        }
-
-        // --- Stars (untextured, vertex colors + alpha) ---
         if (skyBox_.StarsVisible()) {
             skyBox_.EnsureStarsMesh();
             const MeshBuffer& sm = skyBox_.StarsMesh();
             if (sm.IndexCount() > 0) {
                 glDisable(GL_TEXTURE_2D);
-                glEnable(GL_BLEND);
-                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                glColor4f(1.f, 1.f, 1.f, 1.f);
+                // Translate star mesh with eye so sky is centered on viewer
                 glMatrixMode(GL_MODELVIEW);
                 glPushMatrix();
                 glTranslatef(eye.x, eye.y, eye.z);
                 DrawPrimitive(0x0004, sm.Vertices().data(), sm.Indices().data(), sm.IndexCount(), 0);
                 glPopMatrix();
-                glDisable(GL_BLEND);
+                glEnable(GL_TEXTURE_2D);
             }
         }
-
-        // --- Sun / Moon (textured billboards, camera-facing) ---
         MeshBuffer sunM, moonM;
-        skyBox_.BuildSunMoonMeshes(eye, right, up, 120.f, sunM, moonM);
-        glEnable(GL_TEXTURE_2D);
-        glTexEnvf(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
-        glColor4f(1.f, 1.f, 1.f, 1.f);
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        skyBox_.BuildSunMoonMeshes(eye, 200.f, sunM, moonM);
         if (sunM.IndexCount() > 0) {
             skyBox_.SunTexture().Bind();
             DrawPrimitive(0x0004, sunM.Vertices().data(), sunM.Indices().data(), sunM.IndexCount(), 0);
@@ -487,179 +301,53 @@ void GLApplication::RenderWorld() {
             skyBox_.MoonTexture().Bind();
             DrawPrimitive(0x0004, moonM.Vertices().data(), moonM.Indices().data(), moonM.IndexCount(), 0);
         }
-        glDisable(GL_BLEND);
-
-        glDepthMask(GL_TRUE);
-        glEnable(GL_DEPTH_TEST);
-        glEnable(GL_CULL_FACE);
     }
-
+    // Clouds (drawn first, no depth write ideally)
+    // EnableClouds @ 0x63b80 sets Clouds::SetEnabled; sync from Game applied flag
+    clouds_.SetEnabled(game_.CloudsEnabled());
+    if (clouds_.IsEnabled()) {
+        clouds_.Bind();
+        // rebuild plane UV from offset
+        Vector eye = game_.GetCamera().GetPosition();
+        clouds_.BuildMesh(eye.x, eye.z, eye.y + 80.f, 512.f);
+        DrawPrimitive(0x0004 /*GL_TRIANGLES*/,
+                      clouds_.GetMesh().Vertices().data(),
+                      clouds_.GetMesh().Indices().data(),
+                      clouds_.GetMesh().IndexCount(), 0);
+    }
     glEnable(GL_TEXTURE_2D);
-    glDisable(GL_BLEND);
-    blocksAtlas_.EnsureUploaded();
     blocksAtlas_.Bind();
     glTexEnvf(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
     glColor4f(1.f, 1.f, 1.f, 1.f);
-    // Binary GridData::Draw → DrawMeshes(layer) per MBI:
-    //   0 opaque, 1 cutout AlphaFunc(GEQUAL,0.5), 2 translucent blend,
-    //   3–4 water, 5–6 lava. NeedFace/BH geometry unchanged — only layer routing.
-    auto drawLayer = [&](int layer) {
-        for (auto& rm : regionMeshes_) {
-            if (!rm.valid || rm.layers[layer].IndexCount() <= 0) continue;
-            DrawPrimitive(GL_TRIANGLES,
-                          rm.layers[layer].Vertices().data(),
-                          rm.layers[layer].Indices().data(),
-                          rm.layers[layer].IndexCount(), 0);
-        }
-    };
-
-    glEnable(GL_TEXTURE_2D);
-    glTexEnvf(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
-    // Day/night without remesh: modulate baked daylight colors (weak-device friendly).
-    {
-        float ds = lightMap_.Empty() ? 1.f : lightMap_.GetDayScale();
-        glColor4f(ds, ds, ds, 1.f);
+    // Pass 1: opaque solids (depth write on)
+    for (auto& rm : regionMeshes_) {
+        if (!rm.valid || rm.buffer.IndexCount() <= 0) continue;
+        DrawPrimitive(GL_TRIANGLES,
+                      rm.buffer.Vertices().data(),
+                      rm.buffer.Indices().data(),
+                      rm.buffer.IndexCount(), 0);
     }
+    // Pass 2: liquid faces (AddWaterFace path) — blend, no depth write so
+    // submerged solid faces remain visible through the surface. Cull off so
+    // dual-sided YP (underwater looking up) is visible.
 #if defined(__ANDROID__)
-    glDisable(GL_BLEND);
-    glDisable(GL_ALPHA_TEST);
-    glDepthMask(GL_TRUE);
-    glEnable(GL_CULL_FACE);
-#endif
-    blocksAtlas_.Bind();
-    drawLayer(0); // MBI=0 opaque
-
-#if defined(__ANDROID__)
-    // Layer 1 — MBI=1 cutout (binary: AlphaFunc GEQUAL, ref 0x80)
-    glEnable(GL_ALPHA_TEST);
-    glAlphaFunc(GL_GEQUAL, 128.f / 255.f);
-    glDisable(GL_BLEND);
-    glDepthMask(GL_TRUE);
-#endif
-    blocksAtlas_.Bind();
-    drawLayer(1);
-#if defined(__ANDROID__)
-    glDisable(GL_ALPHA_TEST);
-#endif
-
-#if defined(__ANDROID__)
-    // Layer 2 — MBI=2 translucent (binary DrawMeshes 2,2):
-    //   optional depth-only pass (colorMask 0) then color+blend.
-    // Depth func must be LEQUAL on the color pass: after depth-only the Z buffer
-    // already holds equal values; GL_LESS would discard every fragment (invisible ice).
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); // 0x302 / 0x303
-    glDepthFunc(GL_LEQUAL);
-    glDepthMask(GL_TRUE);
-    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
-    blocksAtlas_.Bind();
-    drawLayer(2); // depth pre-pass
-    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glDepthMask(GL_FALSE); // binary keeps depth from pre-pass; color composites
-    blocksAtlas_.Bind();
-    drawLayer(2); // color + blend
-    glDepthMask(GL_TRUE);
-    glDepthFunc(GL_LESS);
-    glDisable(GL_BLEND);
-#else
-    blocksAtlas_.Bind();
-    drawLayer(2);
-#endif
-
-#if defined(__ANDROID__)
-    // Water (layers 3–4): translucent; animation is TextureEffect pixel update, not UV scroll.
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glDepthMask(GL_FALSE);
     glDisable(GL_CULL_FACE);
-    glMatrixMode(GL_TEXTURE);
-    glLoadIdentity();
-    glMatrixMode(GL_MODELVIEW);
 #endif
-    if (waterTex_.GLId()) waterTex_.Bind();
-    else blocksAtlas_.Bind();
-    drawLayer(3);
-    drawLayer(4);
-
-#if defined(__ANDROID__)
-    // Lava (layers 5–6): same face set as water. Internal faces already omitted
-    // by WaterNeedFace — do NOT enable GL_CULL_FACE (it dropped two opposite
-    // outer faces when winding disagreed with the current front-face mode).
-    glMatrixMode(GL_TEXTURE);
-    glLoadIdentity();
-    glMatrixMode(GL_MODELVIEW);
-    glDisable(GL_CULL_FACE);
-    glDepthFunc(GL_LEQUAL);
-    glDepthMask(GL_TRUE);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-#endif
-    if (lavaTex_.GLId()) lavaTex_.Bind();
-    else blocksAtlas_.Bind();
-    drawLayer(5);
-    drawLayer(6);
-#if defined(__ANDROID__)
-    glDepthMask(GL_TRUE);
-    glDepthFunc(GL_LESS);
-#endif
-
-    // EntityPlayerSet::Render @ 0x5de40 → DrawCursor @ 0x59a70
-    // Gate: local player hit cellIndex >= 0 (binary this+0x26c → +0x100).
-    // Color: EntityPlayerSet +0x1a4 = 0xFFFFFFFF (ctor).
-    if (game_.HasCrosshairHit()) {
-        const GridDataTraceResult& hit = game_.GetCrosshairHit();
-        if (hit.cellIndex >= 0) {
-            uint32_t col = game_.GetPlayerSet().GetCursorColor();
-            DrawCursor(game_.GetGrid(), hit.cellIndex, 0, hit.face, col);
-        }
+    for (auto& rm : regionMeshes_) {
+        if (!rm.valid || rm.waterBuffer.IndexCount() <= 0) continue;
+        DrawPrimitive(GL_TRIANGLES,
+                      rm.waterBuffer.Vertices().data(),
+                      rm.waterBuffer.Indices().data(),
+                      rm.waterBuffer.IndexCount(), 0);
     }
-
 #if defined(__ANDROID__)
-    glMatrixMode(GL_TEXTURE);
-    glLoadIdentity();
-    glMatrixMode(GL_MODELVIEW);
     glEnable(GL_CULL_FACE);
     glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);
-    glDisable(GL_ALPHA_TEST);
 #endif
-
-    // Clouds AFTER liquids. Depth test + write so cells occlude each other
-    // (inside a cloud you no longer see every distant cell through the volume).
-    // Cull back faces — mesh windings are outward CCW.
-    {
-        Vector eye = game_.GetCamera().GetPosition();
-        clouds_.SetEnabled(game_.CloudsEnabled());
-        if (clouds_.IsEnabled()) {
-#if defined(__ANDROID__)
-            glEnable(GL_DEPTH_TEST);
-            glDepthMask(GL_TRUE);
-            glEnable(GL_CULL_FACE);
-            glCullFace(GL_BACK);
-            glEnable(GL_BLEND);
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-            glAlphaFunc(GL_GREATER, 0.01f);
-            glEnable(GL_ALPHA_TEST);
-#endif
-            glEnable(GL_TEXTURE_2D);
-            glTexEnvf(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
-            glColor4f(1.f, 1.f, 1.f, 1.f);
-            clouds_.Bind();
-            clouds_.UpdateMesh(eye.x, eye.z);
-            const MeshBuffer& cm = clouds_.GetMesh();
-            if (cm.IndexCount() > 0) {
-                DrawPrimitive(0x0004, cm.Vertices().data(), cm.Indices().data(), cm.IndexCount(), 0);
-            }
-#if defined(__ANDROID__)
-            glDisable(GL_ALPHA_TEST);
-            glDisable(GL_BLEND);
-            glDepthMask(GL_TRUE);
-            glEnable(GL_CULL_FACE);
-#endif
-            // Restore atlas bind so later HUD/UI paths don't inherit clouds.png
-            blocksAtlas_.Bind();
-        }
-    }
 
     // Underwater plane tint — start.scene WaterPlaneColor (ARGB 64 232 144 5).
     // When the eye sample is underwater, full-screen translucent quad modulates
@@ -671,13 +359,6 @@ void GLApplication::RenderWorld() {
             Vector eye = pl->GetEyePosition();
             if (game_.GetGrid().IsUnderwater(eye)) {
                 const SceneGridModelConfig& gm = game_.GetGridModelConfig();
-                // LavaPlaneColor when eye is in lava; WaterPlaneColor otherwise.
-                const bool inLava = game_.GetGrid().IsLavaFluidCell(
-                    (int)std::floor(eye.x), (int)std::floor(eye.y), (int)std::floor(eye.z));
-                const float pr = inLava ? gm.lavaPlaneR : gm.waterPlaneR;
-                const float pg = inLava ? gm.lavaPlaneG : gm.waterPlaneG;
-                const float pb = inLava ? gm.lavaPlaneB : gm.waterPlaneB;
-                const float pa = inLava ? gm.lavaPlaneA : gm.waterPlaneA;
                 glMatrixMode(GL_PROJECTION);
                 glPushMatrix();
                 glLoadIdentity();
@@ -689,41 +370,7 @@ void GLApplication::RenderWorld() {
                 glDisable(GL_DEPTH_TEST);
                 glEnable(GL_BLEND);
                 glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-                glColor4f(pr, pg, pb, pa);
-                const GLfloat verts[] = {
-                    0,0, 1,0, 1,1,
-                    0,0, 1,1, 0,1
-                };
-                glEnableClientState(GL_VERTEX_ARRAY);
-                glVertexPointer(2, GL_FLOAT, 0, verts);
-                glDrawArrays(GL_TRIANGLES, 0, 6);
-                glDisableClientState(GL_VERTEX_ARRAY);
-                glColor4f(1, 1, 1, 1);
-                glDisable(GL_BLEND);
-                glEnable(GL_DEPTH_TEST);
-                glEnable(GL_TEXTURE_2D);
-                glPopMatrix();
-                glMatrixMode(GL_PROJECTION);
-                glPopMatrix();
-                glMatrixMode(GL_MODELVIEW);
-            }
-            // In-cloud fog tint — only when eye is inside an occupied cloud cell
-            // (not just at cloud altitude). Same ortho overlay path as water/lava.
-            if (clouds_.IsEnabled() && clouds_.ContainsEye(eye.x, eye.y, eye.z)) {
-                // Light gray, soft alpha — readable but not opaque
-                const float pr = 0.82f, pg = 0.85f, pb = 0.88f, pa = 0.38f;
-                glMatrixMode(GL_PROJECTION);
-                glPushMatrix();
-                glLoadIdentity();
-                glOrthof(0, 1, 0, 1, -1, 1);
-                glMatrixMode(GL_MODELVIEW);
-                glPushMatrix();
-                glLoadIdentity();
-                glDisable(GL_TEXTURE_2D);
-                glDisable(GL_DEPTH_TEST);
-                glEnable(GL_BLEND);
-                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-                glColor4f(pr, pg, pb, pa);
+                glColor4f(gm.waterPlaneR, gm.waterPlaneG, gm.waterPlaneB, gm.waterPlaneA);
                 const GLfloat verts[] = {
                     0,0, 1,0, 1,1,
                     0,0, 1,1, 0,1
@@ -819,105 +466,30 @@ void GLApplication::DrawMenuMaterialSlots(int /*screenW*/, int /*screenH*/) {
         if (cell == 0) continue; // empty / air
         const Material* mat = grid.GetMaterial(cell);
         if (!mat) continue;
-
-        // GetBlockIcon @ 0x8e3a0 solid branch: single PushQuads (1 quad).
-        // height!=0 → Y scale (height<<3)/128 and UV V0 = V1 - height (tile units).
-        float pad = r.w * 0.12f;
-        float xx0 = r.x + pad, yy0 = r.y + pad;
-        float xx1 = r.x + r.w - pad, yy1 = r.y + r.h - pad;
-        float cx = (xx0 + xx1) * 0.5f;
-        int bmt = (int)mat->prop01();
-        int ht = (int)mat->height();
-
-        auto drawQuad = [&](const GLfloat* verts, float u0, float v0, float u1, float v1) {
-            const GLfloat uvs[] = { u0,v0, u1,v0, u1,v1, u0,v1 };
-            glEnableClientState(GL_VERTEX_ARRAY);
-            glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-            glVertexPointer(2, GL_FLOAT, 0, verts);
-            glTexCoordPointer(2, GL_FLOAT, 0, uvs);
-            glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
-            glDisableClientState(GL_TEXTURE_COORD_ARRAY);
-            glDisableClientState(GL_VERTEX_ARRAY);
-        };
-
-        int tu = (int)(signed char)mat->raw[0x0e];
-        int tv = (int)(signed char)mat->raw[0x14];
-        if (tu < 0) tu = 0;
-        if (tv < 0) tv = 0;
-
-        if (bmt == 2) {
-            tu = (int)mat->uFace(0);
-            tv = (int)mat->vFace(0);
-            xx0 = cx - r.w * 0.12f;
-            xx1 = cx + r.w * 0.12f;
-            float u0, v0, u1, v1;
-            Texture::TileUV(tu, tv, u0, v0, u1, v1);
-            const GLfloat verts[] = { xx0,yy0, xx1,yy0, xx1,yy1, xx0,yy1 };
-            drawQuad(verts, u0, v0, u1, v1);
-            continue;
-        }
-
-        if (!(bmt == 4 || bmt < 2 || bmt == 3 || bmt == 7)) {
-            tu = (int)mat->uFace(0);
-            tv = (int)mat->vFace(0);
-        }
-
+        // Top face UV (YP = face index 1 in XP,YP,ZP,XN,YN,ZN order → 1)
+        int tu = mat->uFace(1);
+        int tv = mat->vFace(1);
         float u0, v0, u1, v1;
         Texture::TileUV(tu, tv, u0, v0, u1, v1);
-        if (ht != 0) {
-            float hFrac = (float)ht / 16.f;
-            if (hFrac > 1.f) hFrac = 1.f;
-            if (hFrac < 0.f) hFrac = 0.f;
-            float bodyH = (yy1 - yy0) * hFrac;
-            yy0 = yy1 - bodyH;
-            v0 = v1 + (v0 - v1) * hFrac;
-        }
-        const GLfloat verts[] = { xx0,yy0, xx1,yy0, xx1,yy1, xx0,yy1 };
-        drawQuad(verts, u0, v0, u1, v1);
+
+        float pad = r.w * 0.12f;
+        float x0 = r.x + pad, y0 = r.y + pad;
+        float x1 = r.x + r.w - pad, y1 = r.y + r.h - pad;
+        const GLfloat verts[] = { x0,y0, x1,y0, x1,y1, x0,y1 };
+        const GLfloat uvs[]   = { u0,v0, u1,v0, u1,v1, u0,v1 };
+        glEnableClientState(GL_VERTEX_ARRAY);
+        glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+        glVertexPointer(2, GL_FLOAT, 0, verts);
+        glTexCoordPointer(2, GL_FLOAT, 0, uvs);
+        glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+        glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+        glDisableClientState(GL_VERTEX_ARRAY);
     }
     glBindTexture(GL_TEXTURE_2D, 0);
     glDisable(GL_TEXTURE_2D);
     glEnable(GL_DEPTH_TEST);
     glEnable(GL_CULL_FACE);
 #endif
-}
-
-
-void GLApplication::OnWorldChanged() {
-    // Same recovery path as minimize→resume (OnDelete + OnCreate texture reupload),
-    // without destroying the EGL context: drop stale region meshes, reinit lightmap,
-    // force GPU re-upload of block atlas / fluids / fonts.
-    LOGI("OnWorldChanged epoch=%d slot=%d — clear meshes + reupload textures",
-         game_.GetWorldEpoch(), game_.GetActiveSaveSlot());
-    regionMeshes_.clear();
-    blocksAtlas_.InvalidateGL();
-    waterTex_.InvalidateGL();
-    lavaTex_.InvalidateGL();
-    waterPal_.InvalidateGL();
-    lavaPal_.InvalidateGL();
-    hudFont_.GetTexture().InvalidateGL();
-    game_.GetFonts().InvalidateGL();
-
-    if (blocksAtlas_.Width() == 0) {
-        const SceneGridModelConfig& gm = game_.GetGridModelConfig();
-        const char* blocksTex = gm.present && !gm.blocksTextureFileName.empty()
-            ? gm.blocksTextureFileName.c_str() : "textures/blocks.png";
-        if (!blocksAtlas_.LoadPNGAsset(blocksTex))
-            LOGE("OnWorldChanged blocks atlas load FAILED");
-    }
-    game_.GetFonts().EnsureAllUploaded();
-    blocksAtlas_.EnsureUploaded();
-    waterTex_.EnsureUploaded();
-    lavaTex_.EnsureUploaded();
-    waterPal_.EnsureUploaded();
-    lavaPal_.EnsureUploaded();
-    hudFont_.GetTexture().EnsureUploaded();
-
-    GridData& g = game_.GetGrid();
-    if (g.sizeX > 0) {
-        lightMap_.Init(g);
-        EnsureRegionMeshes();
-    }
 }
 
 void GLApplication::Frame() {
@@ -928,38 +500,6 @@ void GLApplication::Frame() {
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         eglSwapBuffers(mDisplay, mSurface);
         return;
-    }
-    // World switch (Play) or size/origin change — same recovery as app resume
-    if (game_.GetState() == Game::GameState::Playing) {
-        const int epoch = game_.GetWorldEpoch();
-        if (epoch != lastWorldEpoch_) {
-            lastWorldEpoch_ = epoch;
-            OnWorldChanged();
-        } else {
-            if (blocksAtlas_.Width() == 0) {
-                const SceneGridModelConfig& gm = game_.GetGridModelConfig();
-                const char* blocksTex = gm.present && !gm.blocksTextureFileName.empty()
-                    ? gm.blocksTextureFileName.c_str() : "textures/blocks.png";
-                if (blocksAtlas_.LoadPNGAsset(blocksTex))
-                    LOGI("blocks atlas reloaded %ux%u", blocksAtlas_.Width(), blocksAtlas_.Height());
-                else
-                    LOGE("blocks atlas reload FAILED %s", blocksTex);
-            }
-            blocksAtlas_.EnsureUploaded();
-            waterTex_.EnsureUploaded();
-            lavaTex_.EnsureUploaded();
-
-            GridData& g = game_.GetGrid();
-            if (g.sizeX > 0 && (lightMap_.Empty() || lightMap_.SizeX() != g.sizeX ||
-                                lightMap_.SizeY() != g.sizeY || lightMap_.SizeZ() != g.sizeZ ||
-                                lightMap_.OriginX() != g.originX || lightMap_.OriginZ() != g.originZ)) {
-                lightMap_.Init(g);
-                regionMeshes_.clear();
-                EnsureRegionMeshes();
-                LOGI("LightMap reinit size=%dx%dx%d origin=%d,%d",
-                     g.sizeX, g.sizeY, g.sizeZ, g.originX, g.originZ);
-            }
-        }
     }
     {
         int sw = 800, sh = 480;
@@ -984,69 +524,29 @@ void GLApplication::Frame() {
             game_.GetInput().SyncHudRects(hr);
         }
     }
-    // Real frame delta (monotonic). Physics inside Game::Update uses fixed 0.02
-    // substeps so walk/jump speed is independent of display refresh (60/90/144 Hz).
-    static auto s_prev = std::chrono::steady_clock::now();
-    static bool s_havePrev = false;
-    auto now = std::chrono::steady_clock::now();
-    float frameDt = 1.f / 60.f;
-    if (s_havePrev) {
-        frameDt = std::chrono::duration<float>(now - s_prev).count();
-        if (frameDt < 0.f) frameDt = 0.f;
-        if (frameDt > 0.1f) frameDt = 0.1f; // hitch / resume clamp
-    }
-    s_prev = now;
-    s_havePrev = true;
-
-    game_.Update(frameDt);
-    clouds_.Update(frameDt);
-    // UpdateTime already runs inside Game::Update — do not double-advance world clock.
+    game_.Update();
+    clouds_.Update(1.f/60.f);
+    game_.UpdateTime();
     skyBox_.SetTimeOfDay(game_.GetTimeOfDay());
-    // Render3D: glClearColor from lower sky color (+0x18c), not average
-    float lr, lg, lb;
-    skyBox_.GetSkyLowerColor(lr, lg, lb);
+    float sr, sg, sb; skyBox_.GetSkyColor(sr, sg, sb);
 #if defined(__ANDROID__)
-    glClearColor(lr, lg, lb, 1.f);
+    glClearColor(sr, sg, sb, 1.f);
 #endif
-    // Game::UpdateSkyBox: Clouds::SetSkyLightScale = 0.2 + 0.8 * dayFactor
-    float dayF = skyBox_.GetDayFactor();
-    clouds_.SetSkyLightScale(0.2f + 0.8f * dayF);
-    // Binary: GridData+0x1f4 brightness feeds UpdateLightMap (16×16 LUT).
-    // Day factor → brightness (night dim, noon full). Remesh when LUT changes
-    // so baked vertex colors track the cycle (GetLightColor table path).
-    if (!lightMap_.Empty()) {
-        // Match Clouds::SetSkyLightScale path: 0.2 + 0.8 * dayFactor (night not pure black)
-        float newB = 0.2f + 0.8f * dayF;
-        float oldB = lightMap_.GetBrightness();
-        lightMap_.SetBrightness(newB);
-        lightMap_.UpdateLightMap();
-        // skyDarken changed → remesh loaded columns so GetLightColor picks new skyEff
-        // (torches stay bright; sky dims). Budgeted drain avoids hitch.
-        float db = newB - oldB;
-        if (db < 0.f) db = -db;
-        if (db >= 0.08f) {
-            GridData& g = game_.GetGrid();
-            for (size_t i = 0; i < regionMeshes_.size(); ++i)
-                g.MarkRegionDirty(regionMeshes_[i].ox, 0, regionMeshes_[i].oz);
-        }
+    // periodic water tick
+    static int waterTick = 0;
+    if (++waterTick >= 15) { // ~4 Hz at 60fps
+        waterTick = 0;
+        game_.GetGrid().UpdateWater(32);
     }
-    // Binary UpdateWaterState @ 0xa1040: gate on +0x2d8 vs now; period +0x2d4=200.
-    // Advance water/SAU clocks by real frame ms so sim rate is Hz-independent.
-    const int frameMs = (int)(frameDt * 1000.f + 0.5f);
-    const int tickMs = frameMs > 0 ? (frameMs < 100 ? frameMs : 100) : 16;
-    game_.GetGrid().TickWater(tickMs, 200);
-    // SELF-MADE SAU fall (not in binary): one cell / 100ms, budget 32.
-    game_.GetGrid().TickSau(tickMs, 100, 32);
-    // Stream/rebuild: dirty is per-Region +0x1f; GC always runs (no global stop).
-    EnsureRegionMeshes();
-    game_.GetGrid().ClearMeshesDirty();
-    // Procedural water/lava textures (binary Water/LavaTextureEffect @ 50ms)
-    if (game_.fluidAnim.enabled) {
-        ProceduralFrame frame;
-        if (waterEffectOk_ && waterEffect_.Update(frameDt, frame))
-            waterTex_.UpdateFromARGB(frame.width, frame.height, frame.pixels.data());
-        if (lavaEffectOk_ && lavaEffect_.Update(frameDt, frame))
-            lavaTex_.UpdateFromARGB(frame.width, frame.height, frame.pixels.data());
+    if (game_.GetGrid().MeshesDirty()) {
+        // Binary does NOT recompute the full light map on every block edit.
+        // lightMap_.Init is O(world volume) and was the main cause of the
+        // half-second freeze on place/break. Lightmap is built once at world
+        // load (OnCreateGLContext); local light refresh is handled separately
+        // when lighting is explicitly invalidated or a light source changes.
+        // Meshes: only dirty regions are rebuilt (see EnsureRegionMeshes).
+        EnsureRegionMeshes();
+        game_.GetGrid().ClearMeshesDirty();
     }
     RenderWorld();
     {
@@ -1055,55 +555,8 @@ void GLApplication::Frame() {
             w = ANativeWindow_getWidth(mApp->window);
             h = ANativeWindow_getHeight(mApp->window);
         }
-        // Capture 3D framebuffer before HUD (binary / 3rd-party screenshot path)
-        game_.CaptureScreenshotIfPending(w, h);
         RenderHUD(w, h);
     }
     if (mDisplay != EGL_NO_DISPLAY && mSurface != EGL_NO_SURFACE)
         eglSwapBuffers(mDisplay, mSurface);
-}
-
-void GLApplication::CaptureThumbnailNow() {
-    // Used on app pause / home / back — must finish while GL context is alive.
-    if (!worldReady_) return;
-    if (game_.GetState() != Game::GameState::Playing) return;
-    if (mDisplay == EGL_NO_DISPLAY || mSurface == EGL_NO_SURFACE || mContext == EGL_NO_CONTEXT)
-        return;
-    if (!eglMakeCurrent(mDisplay, mSurface, mSurface, mContext)) return;
-
-    // Full world flush (columns + EXPS header) before process is killed
-    int slot = game_.GetActiveSaveSlot();
-    if (slot >= 0)
-        game_.SaveWorld(slot);
-
-    int w = 800, h = 480;
-    if (mApp && mApp->window) {
-        w = ANativeWindow_getWidth(mApp->window);
-        h = ANativeWindow_getHeight(mApp->window);
-    }
-    if (w <= 0 || h <= 0) return;
-
-    // Fresh 3D frame without HUD, then immediate readback → save%02d.dds
-    game_.RequestScreenshotCapture();
-    RenderWorld();
-    game_.CaptureScreenshotIfPending(w, h);
-    LOGI("CaptureThumbnailNow slot=%d", game_.GetActiveSaveSlot());
-}
-
-void GLApplication::OnAppCmd(struct android_app* app, int32_t cmd) {
-    switch (cmd) {
-        case APP_CMD_PAUSE:
-        case APP_CMD_STOP:
-        case APP_CMD_LOST_FOCUS:
-            // Home / overview / sleep — write thumb before process is backgrounded
-            CaptureThumbnailNow();
-            break;
-        case APP_CMD_TERM_WINDOW:
-            // Last chance before GL teardown
-            CaptureThumbnailNow();
-            break;
-        default:
-            break;
-    }
-    ApplicationBase::OnAppCmd(app, cmd);
 }

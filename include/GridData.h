@@ -1,10 +1,8 @@
 #pragma once
 #include "Vector.h"
-#include "StorageFile.h"
 #include <cstdint>
 #include <vector>
 #include <string>
-#include <memory>
 
 // Evidence from symbols + disassembly:
 // - SetCell(x, y, z, unsigned char type, unsigned short state)
@@ -29,21 +27,12 @@
 //   +0x1c int  cellY
 //   +0x20 int  cellZ
 //   +0x24 int  0 (padding / unused)
-//
-// Binary face enum (GetAddingPosition jumptable @ 0x99320 + BoxLineSegIntersect):
-//   0 = XP (+X face of cell → place offset x+1)
-//   1 = YP (+Y face of cell → place offset y+1)
-//   2 = ZP (+Z face of cell → place offset z+1)
-//   3 = XN (−X face of cell → place offset x−1)
-//   4 = YN (−Y face of cell → place offset y−1)
-//   5 = ZN (−Z face of cell → place offset z−1)
-// Confirmed: slab merge uses face==1 (YP) / face==4 (YN); GetDirectionMarker
-// compares face to 0/1/2/3/4/5 with the same numbering.
+// Current struct is a readable projection of that layout.
 struct GridDataTraceResult {
     bool hit = false;
     int cellX = 0, cellY = 0, cellZ = 0;
     int cellIndex = -1;     // linear index when available
-    int face = -1;          // binary: 0=XP 1=YP 2=ZP 3=XN 4=YN 5=ZN
+    int face = -1;          // 0=+X 1=-X 2=+Y 3=-Y 4=+Z 5=-Z (binary face enum)
     float distance = 0.f;   // t along ray (0..1 of segment or absolute)
     Vector hitPos;
     unsigned char blockType = 0;
@@ -100,15 +89,7 @@ struct Material {
     uint8_t sizeW() const { return raw[0x18]; }
     uint8_t sizeH() const { return raw[0x19]; }
     uint8_t sizeL() const { return raw[0x1a]; }
-    // kiloblocks: lightFlags=FTL (+0x1b), flowFlags=FTW (+0x1c).
-    // Water IsFlowAllowed uses flowFlags for ALL axes; light uses lightFlags.
-    uint8_t lightFlags() const { return raw[0x1b]; }
-    uint8_t flowFlags() const { return raw[0x1c]; }
-    uint8_t flowPerm(int /*flowType*/) const {
-        // Prefer FTW; fall back to FTL so air (both=1) still works.
-        return raw[0x1c] ? raw[0x1c] : raw[0x1b];
-    }
-    bool allowsLiquid() const { return flowFlags() != 0 || lightFlags() != 0; }
+    uint8_t flowPerm(int flowType) const { return raw[0x1b + (flowType % 6)]; }
     int16_t selIndex() const {
         return (int16_t)(raw[0x20] | (raw[0x21] << 8));
     }
@@ -118,12 +99,6 @@ struct Material {
         raw[0x00] = 0x10;
         raw[0x04] = 0x07;
         raw[0x06] = 0x01;
-        // Air (index 0): FTL/FTW = 1 so liquids can enter empty cells before/without LoadMaterials
-        if (index == 0) {
-            raw[0x06] = 0; // col = 0 (not solid)
-            raw[0x1b] = 1;
-            raw[0x1c] = 1;
-        }
         raw[0x1e] = (uint8_t)(index & 0xff);
         raw[0x1f] = (uint8_t)((index >> 8) & 0xff);
         raw[0x20] = 0xff;
@@ -136,36 +111,15 @@ static_assert(sizeof(Material) == 0x22, "Material must be 34 bytes");
 
 class GridData {
 public:
-    enum class LeavesQuality : int { Off = 0, Fast = 1, Fancy = 2 }; // binary Game strings
+    enum class LeavesQuality : int { Low = 0, Medium = 1, High = 2, Ultra = 3 };
 
-    // Binary GridData::Region stride 0xa4 (164). Confirmed layout fragments:
-    //   +0x00 / +0x04 = 0x7fffffff (Init)
-    //   +0x08 / +0x0c / +0x10 = region coords (Init args)
-    //   +0x18 / +0x19 = flags written in Region::Update (mesh-gen path)
-    //   +0x1e = region active (FindFirstUsedCell tests)
-    //   +0x1f = dirty (SetCell stores 1; Region::Update rebuilds then clears)
-    //   +0x90 = MeshBuffer (cleared in Region::Update before AddMesh)
-    // Host keeps GPU/CPU mesh payloads in GLApplication::regionMeshes_;
-    // this struct owns the binary control flags + XZ identity.
     struct Region {
-        int unknown0 = 0x7fffffff; // +0x00
-        int unknown1 = 0x7fffffff; // +0x04
-        int x = 0;                 // +0x08 world/region X
-        int y = 0;                 // +0x0c
-        int z = 0;                 // +0x10 world/region Z
-        uint8_t pad14_[0x0e] = {}; // +0x14 .. +0x21 (covers +0x18,+0x19,+0x1e,+0x1f)
-        // Accessors for confirmed flag bytes inside pad
-        uint8_t& flag18() { return pad14_[0x18 - 0x14]; }
-        uint8_t& flag19() { return pad14_[0x19 - 0x14]; }
-        uint8_t& active() { return pad14_[0x1e - 0x14]; } // +0x1e
-        uint8_t& dirty()  { return pad14_[0x1f - 0x14]; } // +0x1f
-        const uint8_t& dirty() const { return pad14_[0x1f - 0x14]; }
-        const uint8_t& active() const { return pad14_[0x1e - 0x14]; }
+        int unknown0 = 0x7fffffff;
+        int unknown1 = 0x7fffffff;
+        int x = 0, y = 0, z = 0; // from Init
         void Init(int rx, int ry, int rz);
         void Free();
     };
-    static constexpr int kRegionStride = 0xa4;
-    static constexpr int kRegionSize = 16;
 
     GridData();
     ~GridData();
@@ -182,33 +136,12 @@ public:
     // Binary OnLadder @ 0x7b090 — not fully recovered; returns false until ladder mats wired.
     bool OnLadder(const Vector& feet, const Vector& bodySize, const Vector& offset) const;
     // Trace / interaction (binary-recovered)
-    // FindFirstUsedCell @ 0x79dd0 — outFace from BoxLineSegIntersect against
-    // GetCellCollisionBoxArray AABBs (not DDA step axis). Binary writes face
-    // to param_4; TracePoint copies it to result+0x14.
-    bool FindFirstUsedCell(const Vector& from, const Vector& to, float& outT,
-                           int& outCellIndex, int& outFace);
+    bool FindFirstUsedCell(const Vector& from, const Vector& to, float& outT, int& outCellIndex);
     bool IsHidden(int regionCoordA, int regionCoordB) const;
     void TracePoint(const Vector& from, const Vector& to, GridDataTraceResult& result, void* entity);
-    // GetAddingPosition @ 0x99240 — neighbour cell, or same cell + full type when
-    // stacking matching partial BH slabs (FullHeightBlockVariant merge).
-    bool GetAddingPosition(const GridDataTraceResult& tr, unsigned char blockType,
-                           int& outCellIndex, unsigned char& outFace,
-                           unsigned char* outType = nullptr);
+    bool GetAddingPosition(const GridDataTraceResult& tr, unsigned char blockType, int& outCellIndex, unsigned char& outFace);
     bool IsPossibleToAdd(const GridDataTraceResult& tr, unsigned char blockType, int flags,
                          const Vector* playerPos = nullptr, const Vector* playerSize = nullptr);
-    // FullHeightBlockVariant @ 0x98f20 — BMT0 + height!=0x10 → find UV-matching height==0x10 type
-    bool FullHeightBlockVariant(unsigned char partialType, unsigned char* outFullType) const;
-    // SAU (+0x05): ConfigureState place-mode gate (binary).
-    bool ComputeSauPlaceFlag(unsigned char blockType, int cellIndex) const;
-    // =========================================================================
-    // SELF-MADE EXTENSION (not in binary .so — intentional):
-    // Visible SAU fall: one cell down per TickSau step so motion is stepwise,
-    // not an instant multi-cell teleport. Gate rules still follow ConfigureState
-    // (mat[+0x05], Sand/Gravel 0x18/0x19, support = type below != 0).
-    // DO NOT remove in "match binary" cleanups without explicit user request.
-    // =========================================================================
-    void ScheduleSauCheck(int worldX, int worldY, int worldZ);
-    void TickSau(int dtMs, int periodMs = 100, int maxSteps = 32);
     // Material S-Index (+0x20 short) → cell type; binary MtlSelIndexToCell @ 0x98ed0
     unsigned char MtlSelIndexToCell(int selIndex) const;
     int CellToMtlSelIndex(unsigned char cellType) const;
@@ -216,17 +149,8 @@ public:
     int MaxSelIndex() const { return maxSelIndex_; }
     unsigned short ConfigureState(const GridDataTraceResult& tr, unsigned char blockType, const Vector& lookDir);
     bool PlaceBlock(const GridDataTraceResult& tr, unsigned char blockType,
-                    const Vector* playerPos = nullptr, const Vector* playerSize = nullptr,
-                    const Vector* playerLook = nullptr);
+                    const Vector* playerPos = nullptr, const Vector* playerSize = nullptr);
     bool BreakBlock(const GridDataTraceResult& tr);
-    // ConfigureAirState @ 0x99af0 — state for breaking: SetLiquidState merge then |0xC000
-    void ConfigureAirState(int cellIndex, unsigned short& outState);
-    // kiloblocks SetLiquidState — OR liquid bits from cell into outState if placeType FTW
-    void MergeLiquidFromCell(unsigned char placeType, unsigned short& outState, int cellIndex) const;
-    // Wake liquid neighbours after place/waterlog (SpreadWater/Lava + 0x4000)
-    void ScheduleLiquidAfterPlace(int wx, int wy, int wz, unsigned short state);
-    // kiloblocks LavaBurns — leaves/flowers/cane/grass etc. destroyed by lava → type 0
-    static bool LavaBurns(unsigned char type);
     void GetCellSelectionBox(int cellIndex, Vector& outMin, Vector& outMax);
     // GetCellCollisionBoxArray @ 0x8xx — up to 4 world-space AABBs for physics.
     // Returns count written to outMins/outMaxs (arrays of size >= 4).
@@ -235,34 +159,12 @@ public:
     int GetCellCollisionBoxArray(int cellIndex, CellAabb* out, int maxOut) const;
     // True if material has collision (Col flag) and is not a pure decoration class.
     bool CellHasCollision(int cellIndex) const;
-    // ActivateCell @ 0xa1a60 — cellIndex linear. Type-swap pairs (torch/furnace/…)
-    // or open-bit toggle (door/trapdoor/gate BMT 7/9/10). Returns true if modified.
-    bool ActivateCell(int cellIndex, const Vector* viewDir = nullptr);
-    // GridData::IsActiveCell @ 0xa1a20 — jump table type-0x11 .. type-0x52.
-    // True only for 18 types recovered from the table:
-    // 17,18,34,35,39,40,44,45,67..71,78..82.
-    bool IsActiveCellType(unsigned char blockType) const;
+    void ActivateCell(int, const Vector&);
     void Invalidate();
     void MarkModifiedRegions();
-    // Public: Game marks resident columns after LoadWorld / Generate so meshes rebuild.
-    void MarkColumnAndNeighborsDirty(int worldX, int worldZ);
     bool MeshesDirty() const { return meshesDirty_; }
     void ClearMeshesDirty() { meshesDirty_ = false; }
     void UpdateWater(int maxSteps = 64);
-
-    // Binary liquid pipeline (UpdateWaterState @ 0xa1040):
-    //   UpdateOneWaterState → queue 0xFE SpreadWater / 0xFF SpreadLava / SetCell
-    //   Spread* mark-only receive gates; SetCell applies state.
-    void UpdateOneWaterState(int x, int y, int z);
-    void SpreadWater(int x, int y, int z, int srcLevel);
-    void SpreadLava(int x, int y, int z, int srcLevel);
-    bool WaterThresholdTest(int fromIdx, int toIdx, int levelHint) const;
-    unsigned short FindFlow(int x, int y, int z, int cellIdx, int maxDepth);
-    // GetWaterBlockHeight @ 0x8b4a0 — height units 0..0x80
-    int GetWaterBlockHeight(int x, int y, int z, int dx = 0, int dz = 0) const;
-    // GetWaterFlowDirection @ binary — returns -1 (still) or 0..15 flow sector
-    int GetWaterFlowDirection(int x, int y, int z) const;
-    Vector GetWaterFlowDirectionVec(const Vector& p) const;
     // InitMaterials @ 0x98720 / LoadMaterials @ 0x987d0 (blocks.txt)
     bool InitMaterials();
     bool LoadMaterials(const char* path);
@@ -309,30 +211,12 @@ public:
     void UpdateHierarchy4000(int cellIndex, bool bitOn);
     int sizeX = 0, sizeY = 0, sizeZ = 0;     // dims used for index (orig +0x44 / +0x50 related)
     int originX = 0, originY = 0, originZ = 0;
-    // Ring bias (kiloblocks PosMod-style): physical index = (local + bias) mod size.
-    // Lets SetView re-center without memmoving the entire resident volume (chunk lag).
-    int biasX_ = 0, biasZ_ = 0;
     // materials at binary +0xe8; capacity +0xe0 (=256)
     std::vector<Material> materials;
     int materialCount = 0;
     int maxSelIndex_ = 0; // binary +0xe4
-    // Liquid command queue: type 0xFE=SpreadWater, 0xFF=SpreadLava, else SetCell type
-    struct LiquidCmd {
-        int x, y, z;
-        unsigned char type;   // 0xFE / 0xFF / cell type for SetCell
-        unsigned short state; // level for Spread*, full state for SetCell
-    };
-    std::vector<LiquidCmd> liquidQueue_;
-    void QueueLiquidCmd(int x, int y, int z, unsigned char type, unsigned short state);
-    void FlushLiquidQueue(int& stepsLeft);
-
     bool meshesDirty_ = true;
-    // Light dirty one-shot (MCPE path)
-    bool lightDirty_ = false;
-    int lightDirtyMinX_ = 0, lightDirtyMinY_ = 0, lightDirtyMinZ_ = 0;
-    int lightDirtyMaxX_ = 0, lightDirtyMaxY_ = 0, lightDirtyMaxZ_ = 0;
-
-    LeavesQuality leavesQuality_ = LeavesQuality::Fancy; // +0xec default 2
+    LeavesQuality leavesQuality_ = LeavesQuality::High; // +0xec default 2
     int viewDistanceCells_ = 64; // binary GridData +0x22c (from draw-distance table)
     // Store() snapshot for Resize/Restore (binary 0xa3770 / 0xa4d50)
     std::vector<unsigned char> storeTypes_;
@@ -340,229 +224,34 @@ public:
     int storeOriginX_ = 0, storeOriginY_ = 0, storeOriginZ_ = 0;
     int storeSizeX_ = 0, storeSizeY_ = 0, storeSizeZ_ = 0;
 
-    // Binary region array at GridData+0x80, stride 0xa4, indexed by XZ only.
-    // SetCell writes region[rx,rz]+0x1f = 1; Region::Update clears after AddMesh.
-    std::vector<Region> regions_;
-    int regionOriginRx_ = 0; // world region index of regions_[0]
-    int regionOriginRz_ = 0;
-    int regionCountX_ = 0;
-    int regionCountZ_ = 0;
-    // +0xf0 batch/generation flag: when non-zero, neighbour SetState |0xC000 skipped
-    uint8_t batchFlag_ = 0; // binary this+0xf0
-
-    // SELF-MADE SAU fall queue (see TickSau). Key = packed world cell.
-    std::vector<int> sauPending_; // cell indices pending one-step fall
-    int sauClockMs_ = 0;
-    int sauDeadlineMs_ = 0;
-
-    // UpdateWaterState schedule (binary GridData +0x2d0..+0x2dc):
-    //   +0x2d4 period (200), +0x2d8 next deadline, +0x2dc long deadline
-    // Gate: if now < +0x2d8 → entire UpdateWaterState returns; else +0x2d8 = now+period
-    int waterPeriod_ = 200;          // +0x2d4
-    int waterDeadline_ = 0;          // +0x2d8
-    int waterLongDeadline_ = 0;      // +0x2dc
-    int waterClockMs_ = 0;           // accumulated scene time (ms) for gate
-    uint8_t waterWasDue_ = 0;        // +0x2d0 setle result
-    bool lavaTick_ = false;         // +0x2d1: true when long deadline fires (period*8)
-
-    void InitRegions();
-    Region* GetRegionByWorld(int worldX, int worldZ);
-    const Region* GetRegionByWorld(int worldX, int worldZ) const;
-    Region* GetRegionByIndex(int rx, int rz);
-    void MarkRegionDirty(int worldX, int worldY, int worldZ);
-    bool IsRegionDirtyWorld(int worldX, int worldZ) const;
-    bool AnyRegionDirty() const { return !dirtyRegionIndices_.empty(); }
-    // Collect up to maxOut dirty XZ regions (world-aligned origins); does NOT clear.
-    int CollectDirtyRegions(int* outOx, int* outOz, int maxOut) const;
-    void ClearRegionDirtyAt(int worldOx, int worldOz);
-    void ClearAllRegionDirty();
-
-    // One-shot light rebuild (SetCell). EnsureRegionMeshes consumes once — never
-    // re-run full light BFS every dirty-mesh frame (that destroyed FPS).
-    void NoteLightDirty(int x, int y, int z, int radius = 15);
-    bool ConsumeLightDirty();
-    bool PeekLightDirty() const { return lightDirty_; }
-    bool GetLightDirtyAABB(int& minX, int& minY, int& minZ,
-                           int& maxX, int& maxY, int& maxZ) const;
-    // Rebuild hierarchical 0x4000 maps from cellStates (post-gen / after bulk PutCell).
-    void SyncHierarchyFromStates();
-    void SetBatchFlag(uint8_t v) { batchFlag_ = v; }
-    uint8_t GetBatchFlag() const { return batchFlag_; }
-    // Advance water clock and run UpdateWaterState only when binary deadline fires.
-    void TickWater(int deltaMs, int maxSteps);
-
-    // Sparse index of dirty regions (flat index into regions_[]). Authority is still
-    // region.dirty (+0x1f); this list avoids O(regionCount) scans every frame.
-    std::vector<int> dirtyRegionIndices_;
-
-    // Legacy compatibility
+    // Region dirty tracking (region size 16, stride 0xa4 observed in InitRegions).
+    // Key = EncodeWorldPos(regionX*16, regionZ*16) or simpler (rx,ry,rz) for now.
     struct RegionKey {
         int rx, ry, rz;
         bool operator==(const RegionKey& o) const { return rx==o.rx && ry==o.ry && rz==o.rz; }
     };
     std::vector<RegionKey> dirtyRegions_;
-    void ClearDirtyRegions() { ClearAllRegionDirty(); dirtyRegions_.clear(); }
+    void MarkRegionDirty(int x, int y, int z);
+    bool IsRegionDirty(int rx, int ry, int rz) const;
+    void ClearDirtyRegions() { dirtyRegions_.clear(); }
 
     // Observed state bit masks from SetCell / SetState disassembly
-    // --- Liquid state (binary world model, NOT material type 5) ---
-    // AddGrassAndWater: type=0, state=0x2000
-    // AddLiquidSource(LiquidType==0): type=0, state=0xe000  (water source)
-    // AddLiquidSource(LiquidType!=0): type=0, state=0xc3c0  (lava source)
-    // AddOrDeleteBlock place type5 → type=0, state=0xc3c0 (lava!)
-    // Material id 5 in blocks.txt is a hidden UV/icon row (S-Index -1); never used
-    // by natural generation. Flowing water keeps type=0 and packs level in bits 10-12.
-    static constexpr unsigned short STATE_BIT_2000 = 0x2000;   // fluid (water) flag
-    static constexpr unsigned short STATE_BIT_3C0  = 0x03C0;   // lava / logged liquid nibble
+    static constexpr unsigned short STATE_BIT_2000 = 0x2000;
+    static constexpr unsigned short STATE_BIT_3C0  = 0x03C0;
     static constexpr unsigned short STATE_BIT_4000 = 0x4000;
     static constexpr unsigned short STATE_MASK_BFFF = 0xBFFF;
-    static constexpr unsigned short STATE_LIQUID_ANY = 0x3FC0; // any liquid present
-    static constexpr unsigned short STATE_LEVEL_MASK = 0x1C00;
-    static constexpr unsigned short STATE_LEVEL_SHIFT = 10;
-    static constexpr unsigned short WATER_FILL_STATE   = 0x2000; // lake fill
-    static constexpr unsigned short WATER_SOURCE_STATE = 0xE000; // 0xC000|0x2000
-    static constexpr unsigned short LAVA_SOURCE_STATE  = 0xC3C0; // 0xC000|0x03C0
-
-    // LiquidType @ AddWaterFace / AddLiquidSource
-    enum LiquidType : int { LiquidWater = 0, LiquidLava = 1 };
-
-    static bool HasLiquidState(unsigned short st) { return (st & STATE_LIQUID_ANY) != 0; }
-    static bool IsWaterFluidState(unsigned short st) { return (st & STATE_BIT_2000) != 0; }
-    static bool IsLavaFluidState(unsigned short st) {
-        return (st & STATE_BIT_3C0) != 0 && (st & STATE_BIT_2000) == 0;
-    }
-    static int LiquidLevel(unsigned short st) {
-        return (int)((st & STATE_LEVEL_MASK) >> STATE_LEVEL_SHIFT);
-    }
-    // Build water state for level 0..7 (source=0). Keeps fluid bit; sources may use 0xE000.
-    static unsigned short MakeWaterState(int level, bool asSource = false) {
-        level = level < 0 ? 0 : (level > 7 ? 7 : level);
-        if (asSource && level == 0) return WATER_SOURCE_STATE;
-        return (unsigned short)(STATE_BIT_2000 | ((level & 7) << STATE_LEVEL_SHIFT));
-    }
-    static unsigned short MakeLavaState(int level = 0) {
-        level = level < 0 ? 0 : (level > 7 ? 7 : level);
-        // presence 0x3C0 must stay set even at level 0 (source)
-        return (unsigned short)(0xC000 | STATE_BIT_3C0 | ((level & 7) << STATE_LEVEL_SHIFT));
-    }
-
-    // True if cell is world-liquid (air+state or any type with fluid bits). Type 5 alone
-    // without liquid state is the hidden material block, not simulated water.
-    bool IsLiquidCell(int x, int y, int z) const;
-    bool IsWaterFluidCell(int x, int y, int z) const;
-    bool IsLavaFluidCell(int x, int y, int z) const;
 
     void InitDimensionsFromWorldBounds();
     int CoordToIndex(int x, int y, int z) const;
-    // Window-local → physical (applies bias). lx,lz in [0,size).
-    int LocalToPhysicalIndex(int lx, int ly, int lz) const;
-    int BiasX() const { return biasX_; }
-    int BiasZ() const { return biasZ_; }
 
-    // Chunk key encoding (Ghidra EncodeWorldPos @ 0xb2300):
-    // key = ((floor_div16(z)+0x8000)<<16) | (floor_div16(x)+0x8000)  — Z high, X low
+    // Chunk key encoding (recovered from disassembly @ 0xa2300):
+    // region = floor_div16(coord); key = ((regionX+0x8000)<<16) | (regionZ+0x8000)
     static unsigned int EncodeWorldPos(int x, int z);
     static void DecodeWorldPos(int& x, int& z, unsigned int key);
 
-    // ChunkDataSize @ 0xb2360 = ry * 0x3000 + 0x210 (ry = sizeY/16)
-    int ChunkDataSize() const;
-
-    // EXP1 storage (StorageFile) — binary GridData storage pointer
-    void SetStorage(StorageFile* storage) { storage_ = storage; }
-    StorageFile* GetStorage() const { return storage_; }
-    void EnsureChunkBuffers();
-
-    // Column pack/unpack (16 × sizeY × 16) into chunk_ buffer
-    void CopyRegionsToChunk(int rx, int rz);
-    void CopyChunkToRegions(int rx, int rz);
-
-    // SaveChunk @ 0xb25d0 / LoadChunk @ 0xb24b0 — LZ4 + StorageFile object
+    // Save one chunk region (observed @ 0xa25d0)
     void SaveChunk();
-    bool LoadChunk(int worldX, int worldZ, bool& loaded);
-    bool SaveColumn(int rx, int rz, bool useTransaction = true);
-    bool LoadColumn(int rx, int rz, int worldX, int worldZ);
-
-    // Full world via EXP1 (replaces host-only ELW1)
+    bool LoadChunk(int regionX, int regionZ);
     bool SaveWorld(const char* path);
     bool LoadWorld(const char* path);
-
-    bool OpenStorage(const char* path, bool createIfMissing);
-    void CloseStorage();
-
-    // Logical world bounds (disk) — may exceed resident sizeX/Y/Z
-    void SetLogicalWorldBounds(int minX, int minY, int minZ, int maxX, int maxY, int maxZ);
-    int LogicalMinX() const { return logicalMinX_; }
-    int LogicalMaxX() const { return logicalMaxX_; }
-    int LogicalMinY() const { return logicalMinY_; }
-    int LogicalMaxY() const { return logicalMaxY_; }
-    int LogicalMinZ() const { return logicalMinZ_; }
-    int LogicalMaxZ() const { return logicalMaxZ_; }
-    bool IsStreamingWorld() const { return streamingWorld_; }
-    void SetStreamingWorld(bool v) { streamingWorld_ = v; }
-
-    // Allocate only a resident window (draw-distance size)
-    void AllocateResident(int sx, int sy, int sz, int ox, int oy, int oz);
-
-    // Draw-distance change: reallocate resident window around focus; keep logical
-    // bounds + column storage. Saves old columns, loads/generates the new footprint.
-    // Do NOT use Resize(±table) for this — that overwrites logical worldMin/Max.
-    bool ResizeResidentWindow(int newSX, int newSY, int newSZ, float focusX, float focusZ);
-
-    // Re-center window on world XZ; flush outgoing columns, queue incoming loads.
-    // Binary/kiloblocks: SetView only queues; ProcessChunk drains 1 column/frame.
-    bool SetView(float worldX, float worldZ);
-
-    // Drain pending save/load queue. budget = max columns processed this call.
-    // Returns number of columns processed. Call every frame while streaming.
-    int ProcessStreaming(int budget = 2);
-
-    bool HasPendingStreaming() const {
-        return !pendingLoads_.empty() || !pendingSaves_.empty();
-    }
-
-    // On-demand terrain for columns missing from EXP1 (kiloblocks FillRegions).
-    // When LoadColumn fails, ProcessStreaming calls this for the 16×16 strip.
-    typedef void (*ColumnGenFn)(void* user, GridData& grid, int x0, int z0, int x1, int z1);
-    void SetStreamGenerator(ColumnGenFn fn, void* user) {
-        streamGenFn_ = fn;
-        streamGenUser_ = user;
-    }
-    void ClearStreamGenerator() { streamGenFn_ = nullptr; streamGenUser_ = nullptr; }
-
-    // Pre-generate full logical world column-by-column into EXP1, then load window
-    bool GenerateWorldStreamingFn(ColumnGenFn fn, void* user, int centerX, int centerZ,
-                                  int residentSX, int residentSY, int residentSZ);
-
-private:
-    struct PendingColumn {
-        int rx = 0, rz = 0;
-        int worldX = 0, worldZ = 0;
-    };
-
-    void SyncHierarchyColumn(int rx, int rz);
-
-    StorageFile* storage_ = nullptr;
-    std::unique_ptr<StorageFile> ownedStorage_;
-    std::vector<uint8_t> chunk_;
-    std::vector<uint8_t> compressed_;
-    int chunkWorldX_ = 0;
-    int chunkWorldZ_ = 0;
-    int chunkFlags_ = 0;
-
-    int logicalMinX_ = 0, logicalMinY_ = 0, logicalMinZ_ = 0;
-    int logicalMaxX_ = 0, logicalMaxY_ = 0, logicalMaxZ_ = 0;
-    bool streamingWorld_ = false;
-
-    // Deferred streaming (binary ProcessChunk / kiloblocks pendingChunks_)
-    std::vector<PendingColumn> pendingSaves_;
-    std::vector<PendingColumn> pendingLoads_;
-    // Per XZ-column dirty for EXP1 save skip (kiloblocks ChunkColumn.modified)
-    std::vector<uint8_t> columnModified_; // rxCount * rzCount, 1 if edited since load/save
-    void EnsureColumnModifiedSize();
-    void MarkColumnModified(int rx, int rz);
-    bool IsColumnModified(int rx, int rz) const;
-    void ClearColumnModified(int rx, int rz);
-    void ClearColumnCells(int rx, int rz); // zero 16×Y×16 physical cells
-
-    ColumnGenFn streamGenFn_ = nullptr;
-    void* streamGenUser_ = nullptr;
 };

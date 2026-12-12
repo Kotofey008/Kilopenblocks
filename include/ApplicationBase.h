@@ -16,7 +16,7 @@ public:
     virtual void OnCreateGLContext();
     virtual void OnDeleteGLContext();
     void ProcessInput(struct android_app*, struct android_poll_source*);
-    virtual void OnAppCmd(struct android_app*, int32_t);
+    void OnAppCmd(struct android_app*, int32_t);
     int32_t OnInputEvent(struct android_app*, AInputEvent*);
 
     bool mRunning = false;

@@ -200,65 +200,6 @@ UIElement
   Font = "Sans"
 End
 
-// Test-only Terrain Size (third slider). Earth/Flat/Shore keep shared terrain_size.
-UISliderElement
-  Visible = 0
-  Name = "test_terrain_size"
-  Parent = "frame"
-  Size = $vSliderSize
-  XAlign = 0
-  YAlign = 0.5
-  Position = $margin1 0
-  State[0].Default.BackgroundFrame[0].Width = $buttonFrame0Width
-  State[0].Default.BackgroundColor = $fillColor
-  State[0].Pressed.BackgroundFrame[0].Width = $buttonFrame0Width
-  State[0].Pressed.BackgroundColor = $fillColor
-  CurrentValue = 0.5
-  Horizontal = 0
-  LineWidth = $sliderLineWidth
-End
-
-UIElement
-  Visible = 0
-  Name = "test_terrain_size_i"
-  Parent = "test_terrain_size"
-  Size = $buttonSize
-  XAlign = 0.5
-  YAlign = 0.5
-  Position = 0 0
-  State[0].Default.BackgroundFrame[0].Width = $buttonFrame0Width
-  State[0].Default.BackgroundFrame[1].Width = $buttonFrame1Width
-  State[0].Default.BackgroundFrame[1].Color = $buttonDefaultFrameColor
-  State[0].Default.BackgroundColor = $buttonDefaultBackgroundColor
-  State[0].Default.TextColor = $buttonDefaultTextColor
-  State[0].Default.TextShadowColor = $buttonDefaultTextShadowColor
-  State[0].Pressed.BackgroundFrame[0].Width = $buttonFrame0Width
-  State[0].Pressed.BackgroundFrame[1].Width = $buttonFrame1Width
-  State[0].Pressed.BackgroundFrame[1].Color = $buttonPressedFrameColor
-  State[0].Pressed.BackgroundColor = $buttonPressedBackgroundColor
-  State[0].Pressed.TextColor = $buttonPressedTextColor
-  State[0].Pressed.TextShadowColor = $buttonPressedTextShadowColor
-  Text = "/TerrainSize/Terrain\nSize"
-  Font = "Sans"
-  Draggable = 1
-End
-
-UIElement
-  Visible = 0
-  Name = "test_terrain_size_v"
-  Parent = "frame"
-  Size = $sliderValueSize
-  XAlign = 0
-  YAlign = 0.5
-  Position = $margin1 $vSliderValueOffset
-  HitTest = 0
-  State[0].Default.BackgroundFrame[0].Width = $buttonFrame0Width
-  State[0].Default.BackgroundColor = $fillColor
-  State[0].Default.TextColor = $textColor
-  State[0].Default.TextShadowColor = $textShadowColor
-  Font = "Sans"
-End
-
 UISliderElement
   Visible = 0
   Name = "test_ground_level"
@@ -266,7 +207,7 @@ UISliderElement
   Size = $vSliderSize
   XAlign = 0
   YAlign = 0.5
-  Position = $marginA 0
+  Position = $margin1 0
   State[0].Default.BackgroundFrame[0].Width = $buttonFrame0Width
   State[0].Default.BackgroundColor = $fillColor
   State[0].Pressed.BackgroundFrame[0].Width = $buttonFrame0Width
@@ -308,7 +249,7 @@ UIElement
   Size = $sliderValueSize
   XAlign = 0
   YAlign = 0.5
-  Position = $marginA $vSliderValueOffset
+  Position = $margin1 $vSliderValueOffset
   HitTest = 0
   State[0].Default.BackgroundFrame[0].Width = $buttonFrame0Width
   State[0].Default.BackgroundColor = $fillColor
@@ -324,7 +265,7 @@ UISliderElement
   Size = $vSliderSize
   XAlign = 0
   YAlign = 0.5
-  Position = $margin4 0
+  Position = $marginA 0
   State[0].Default.BackgroundFrame[0].Width = $buttonFrame0Width
   State[0].Default.BackgroundColor = $fillColor
   State[0].Pressed.BackgroundFrame[0].Width = $buttonFrame0Width
@@ -366,7 +307,7 @@ UIElement
   Size = $sliderValueSize
   XAlign = 0
   YAlign = 0.5
-  Position = $margin4 $vSliderValueOffset
+  Position = $marginA $vSliderValueOffset
   HitTest = 0
   State[0].Default.BackgroundFrame[0].Width = $buttonFrame0Width
   State[0].Default.BackgroundColor = $fillColor
