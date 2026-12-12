@@ -39,6 +39,15 @@ int FileStream::Size() {
     return (int)sz;
 }
 
+void FileStream::Seek(int pos) {
+    if (fp_) std::fseek(fp_, (long)pos, SEEK_SET);
+}
+
+int FileStream::Tell() const {
+    if (!fp_) return 0;
+    return (int)std::ftell(fp_);
+}
+
 void FileStream::Serialize(void* data, int size) {
     if (!fp_ || size <= 0) return;
     if (mode_ == Mode::Write)

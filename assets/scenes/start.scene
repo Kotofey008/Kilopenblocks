@@ -293,10 +293,10 @@ UISceneObject
   RenderInCamera:Integer = 1
   FileName:String = "Screen/ui/menu_new_terrain.txt"
   ElementClickedMessage.Size:Integer = 4
-  ElementClickedMessage[0]:String = "frame*;ClearInput;menu_* SetVisible 1;terrain_options_* SetVisible 0;new_terrain_* SetVisible 0"
+  ElementClickedMessage[0]:String = "frame*;ClearInput;new_terrain_* SetVisible 0;terrain_options_* SetVisible 0;Game Call LeaveGameList"
   ElementClickedMessage[1]:String = "terrain_type;Game Call UpdateTerrainType"
-  ElementClickedMessage[2]:String = "terrain_options;ClearInput;menu_* SetVisible 0;terrain_options_* SetVisible 1;new_terrain_* SetVisible 0"
-  ElementClickedMessage[3]:String = "terrain_create;ClearInput;menu_* SetVisible 0;terrain_options_* SetVisible 0;new_terrain_* SetVisible 0;Game CreateElement"
+  ElementClickedMessage[2]:String = "terrain_options;ClearInput;menu_* SetVisible 0;terrain_options_* SetVisible 1;new_terrain_* SetVisible 0;start_* SetVisible 0"
+  ElementClickedMessage[3]:String = "terrain_create;ClearInput;menu_* SetVisible 0;terrain_options_* SetVisible 0;new_terrain_* SetVisible 0;start_* SetVisible 0;Game CreateElement"
   ElementDraggedMessage.Size:Integer = 0
   ElementTouchPressedMessage.Size:Integer = 0
   ElementTouchReleasedMessage.Size:Integer = 0
@@ -369,9 +369,9 @@ UISceneObject
   RenderInCamera:Integer = 1
   FileName:String = "Screen/ui/menu_select_terrain.txt"
   ElementClickedMessage.Size:Integer = 5
-  ElementClickedMessage[0]:String = "frame*;ClearInput;menu_* SetVisible 1;select_terrain_* SetVisible 0;terrain_info_* SetVisible 0;Game Call LeaveGameList"
-  ElementClickedMessage[1]:String = "file;ClearInput;menu_* SetVisible 0;select_terrain_* SetVisible 0;terrain_info_* SetVisible 1"
-  ElementClickedMessage[2]:String = "play;ClearInput;Game Play;Game Call LeaveGameList;hud_* SetVisible 1;menu_* SetVisible 0;select_terrain_* SetVisible 0;terrain_info_* SetVisible 0"
+  ElementClickedMessage[0]:String = "frame*;ClearInput;select_terrain_* SetVisible 0;terrain_info_* SetVisible 0;Game Call LeaveGameList"
+  ElementClickedMessage[1]:String = "file;ClearInput;menu_* SetVisible 0;select_terrain_* SetVisible 0;terrain_info_* SetVisible 1;start_* SetVisible 0"
+  ElementClickedMessage[2]:String = "play;ClearInput;Game Play;Game Call LeaveGameList;hud_* SetVisible 1;menu_* SetVisible 0;select_terrain_* SetVisible 0;terrain_info_* SetVisible 0;start_* SetVisible 0"
   ElementClickedMessage[3]:String = "prev;Game SelectElement 0"
   ElementClickedMessage[4]:String = "next;Game SelectElement 1"
   ElementDraggedMessage.Size:Integer = 0
@@ -546,6 +546,29 @@ UISceneObject
   ElementClickedMessage[1]:String = "apply;ClearInput;hud_* SetVisible 1;options_* SetVisible 0;game_options_* SetVisible 0;Game Call ApplyGameSettings"
   ElementDraggedMessage.Size:Integer = 1
   ElementDraggedMessage[0]:String = "time_i;Game Call UpdateTimeOfDay"
+  ElementTouchPressedMessage.Size:Integer = 0
+  ElementTouchReleasedMessage.Size:Integer = 0
+  ElementTouchOverMessage.Size:Integer = 0
+  ElementTouchMovedMessage.Size:Integer = 0
+  ResizeToViewport:Bool = 1
+End
+
+UISceneObject
+  ID:Integer = 21
+  Name:String = "start_ui"
+  Position:Vector = 0 0 0
+  Rotation:Quaternion = 0 0 0 1
+  Scale:Vector = 1 1 1
+  Visible:Bool = 0
+  UpdateOrder:Integer = 1
+  RenderOrder:Integer = 1
+  RenderFlags:Integer = 24
+  RenderInCamera:Integer = 1
+  FileName:String = "Screen/ui/menu_start.txt"
+  ElementClickedMessage.Size:Integer = 2
+  ElementClickedMessage[0]:String = "start_select_terrain;ClearInput;start_* SetVisible 0;select_terrain_* SetVisible 1;new_terrain_* SetVisible 0;menu_* SetVisible 0;Game Call EnterGameList"
+  ElementClickedMessage[1]:String = "start_new_terrain;ClearInput;start_* SetVisible 0;new_terrain_* SetVisible 1;select_terrain_* SetVisible 0;menu_* SetVisible 0;Game Call FinishScreenshot"
+  ElementDraggedMessage.Size:Integer = 0
   ElementTouchPressedMessage.Size:Integer = 0
   ElementTouchReleasedMessage.Size:Integer = 0
   ElementTouchOverMessage.Size:Integer = 0

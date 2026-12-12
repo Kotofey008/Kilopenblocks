@@ -32,6 +32,8 @@ public:
     bool Open(const char* path, Mode mode);
     void Close();
     int Size();
+    void Seek(int pos);
+    int Tell() const;
     bool IsOpen() const override { return fp_ != nullptr; }
     void Serialize(void* data, int size) override;
 private:

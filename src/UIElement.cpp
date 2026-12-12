@@ -167,32 +167,17 @@ bool UIDocument::LoadFromText(const std::string& text) {
             elements_.push_back(UIElement{});
             curIdx = elements_.size() - 1;
             UIElement* e = &elements_[curIdx];
-            // seed default styles from document color vars
-            e->styleDefault.backgroundColor = GetColorVar("buttonDefaultBackgroundColor", 0);
-            e->styleDefault.textColor = GetColorVar("buttonDefaultTextColor", 0xFFDCDCDC);
-            e->styleDefault.textShadowColor = GetColorVar("buttonDefaultTextShadowColor", 0x641E1E1E);
-            // Binary defaults: frame colors 0 until SetProperty; UI files set Width/Color per state.
-            // Seed widths from document vars (same as typical $buttonFrame*Width in UI txt).
-            e->styleDefault.frame0Width = GetVar("buttonFrame0Width", 4);
-            e->styleDefault.frame0Color = 0; // only Width in most UI files → inset, no stroke
-            e->styleDefault.frame1Width = GetVar("buttonFrame1Width", 2);
-            e->styleDefault.frame1Color = GetColorVar("buttonDefaultFrameColor", 0x78DCDCDC);
-            e->styleDefault.frame2Width = 0;
-            e->styleDefault.frame2Color = 0;
+            // Binary UIElement::Style::Style + Frame::Frame (0x...):
+            //   Frame[0..2]: Width=0, Color=0
+            //   BackgroundColor=0; ImageColor=0xFFFFFFFF; TextColor=0xFFFFFFFF; Shadow=0
+            // DrawBackground early-out: if bg alpha==0 AND all three frame widths==0 → return
+            // Frames only when UI .txt sets BackgroundFrame[*] via SetProperty.
+            // Do NOT seed $buttonFrame* / $buttonDefault* onto every element.
+            e->styleDefault = UIStyle{};
+            e->styleDefault.textColor = 0xFFFFFFFFu;
             e->stylePressed = e->styleDefault;
-            e->stylePressed.backgroundColor = GetColorVar("buttonPressedBackgroundColor", 0x64FAFAFA);
-            e->stylePressed.textColor = GetColorVar("buttonPressedTextColor", 0xFFFFFFFF);
-            e->stylePressed.frame1Color = GetColorVar("buttonPressedFrameColor", 0xFFDCDCDC);
             e->styleSelected = e->styleDefault;
-            e->styleSelected.frame0Width = 0;
-            e->styleSelected.frame1Width = 0;
-            e->styleSelected.frame2Width = 0;
-            e->styleSelected.backgroundColor = 0;
-            e->styleSelectedPressed = e->stylePressed;
-            e->styleSelectedPressed.frame0Width = 0;
-            e->styleSelectedPressed.frame1Width = 0;
-            e->styleSelectedPressed.frame2Width = 0;
-            e->styleSelectedPressed.backgroundColor = 0;
+            e->styleSelectedPressed = e->styleDefault;
             if (line == "UISpriteButton") e->type = UIElement::Type::SpriteButton;
             else if (line == "UITextureView") e->type = UIElement::Type::TextureView;
             else if (line == "UISliderElement") e->type = UIElement::Type::Slider;
@@ -442,6 +427,10 @@ void UIDocument::ApplyMetrics(const GameUIMetrics& m) {
         if (e.sizeH > 0.f) e.sizeH *= s;
         e.posX *= s;
         e.posY *= s;
+        // LineWidth (+0x1e8) is metrics-scaled in binary LoadUIObjects via $sliderLineWidth.
+        // After design parse, scale it the same as other sizes.
+        if (e.lineWidth > 0.f)
+            e.lineWidth *= s;
         auto scaleStyle = [s](UIStyle& st) {
             st.frame0Width *= s;
             st.frame1Width *= s;
@@ -451,6 +440,14 @@ void UIDocument::ApplyMetrics(const GameUIMetrics& m) {
         scaleStyle(e.stylePressed);
         scaleStyle(e.styleSelected);
         scaleStyle(e.styleSelectedPressed);
+    }
+    // After scale: rewrite menu_mtl_sets posY from metrics (height-correct), not
+    // from design -203 * widthScale. Binary GameUIMetrics substitutes $mtlSetsPos.
+    if (UIElement* sets = Find("menu_mtl_sets")) {
+        sets->posY = (float)m.mtlSetsPosY;
+        sets->posX = (float)m.mtlSetsPosX;
+        if (sets->sizeW > 0.f) sets->sizeW = (float)m.mtlSetsW;
+        if (sets->sizeH > 0.f) sets->sizeH = (float)m.mtlSetsH;
     }
 }
 
@@ -510,52 +507,56 @@ void UIDocument::ResolveAll(float screenW, float screenH) {
     // Children with AutoResizeX/Y expand with their parent (e.g. "frame").
     LayoutSliders();
 
-    // ---- Palette strip pin (menu.txt design relation, not an ad-hoc gap) ----
-    // Design 800×480 (menu.txt):
-    //   menu_mtl_sets: YAlign=0.5, Position Y=-203, H=75
-    //     → y=(480-75)*0.5-203 = 0  → TOP of strip = TOP of frame
-    //   menu_mtl_0..2: YAlign=0.5, Position Y=-offset1 (-110), H=110
-    //     → y=(480-110)*0.5-110 = 75 → TOP of icon row = BOTTOM of strip
-    // Binary keeps this via metrics $mtlSetsPos for the active layout height.
-    // Width-only scale of design -203 breaks when frame.h ≠ 480*(logicalW/800)
-    // (AutoResizeY → physical height). Every frame ResolveLayout rebuilds from
-    // posY, so we must fix both screenRect AND posY or the next frame undoes it.
+    // ---- Palette strip pin (menu.txt design relation) ----
+    // Design 800×480:
+    //   menu_mtl_sets bottom == menu_mtl_0 top (top row of 3×3 slot buttons)
+    //   y_sets = (frameH-75)*0.5 + (-203) = frameTop
+    //   y_mtl0 = (frameH-110)*0.5 + (-110) = frameTop+75
+    // Metrics posY based on width scale breaks when frame.h ≠ designH*scale.
+    // Previous pin forced newY=parentTop on both sides of a comparison → no-op
+    // whenever ResolveLayout already produced that, and never used mtl0.
+    // Fix: set posY so sets.bottom == mtl0.top, then re-ResolveLayout the subtree.
     {
         UIElement* sets = Find("menu_mtl_sets");
-        if (sets && sets->screenRect.h > 0.f) {
+        UIElement* mtl0 = Find("menu_mtl_0");
+        if (sets && sets->screenRect.h > 0.f && mtl0 && mtl0->screenRect.h > 0.f) {
             float parentTop = sets->parent ? sets->parent->screenRect.y : 0.f;
             float parentH = sets->parent ? sets->parent->screenRect.h : screenH;
+            float h = sets->screenRect.h;
 
-            // Design target: strip top = frame top; bottom meets top of menu_mtl_0.
-            float newY = parentTop;
-            if (UIElement* mtl0 = Find("menu_mtl_0")) {
-                if (mtl0->screenRect.h > 0.f) {
-                    // Prefer sets.bottom == mtl0.top (exact design abutment).
-                    newY = mtl0->screenRect.y - sets->screenRect.h;
-                }
+            // Anchor = highest top among palette slot row and GridModelMtl icons.
+            // Y grows downward: smaller y is higher on screen.
+            float anchorTop = mtl0->screenRect.y;
+            if (UIElement* grid = Find("menu_GM0_mtl")) {
+                if (grid->screenRect.h > 0.f && grid->screenRect.y < anchorTop)
+                    anchorTop = grid->screenRect.y;
             }
-            // Never sit below frame top (would only push further into icons).
-            if (newY > parentTop)
-                newY = parentTop;
-            // Keep inside parent
+
+            // Gap between strip bottom and palette top (glyphs + selection fill).
+            // Do NOT bottom-align digits inside the strip — that pushed them into
+            // the 3×3 on the previous attempt.
+            const float kGap = 8.f;
+            float newY = anchorTop - h - kGap;
+
+            // Clamp inside parent (prefer keeping above palette over clamping down)
             if (newY < parentTop)
                 newY = parentTop;
-            if (newY + sets->screenRect.h > parentTop + parentH)
-                newY = parentTop + parentH - sets->screenRect.h;
+            // Only clamp bottom if we would leave the parent entirely
+            if (newY + h > parentTop + parentH && parentH > h)
+                newY = parentTop + parentH - h;
 
-            float dy = newY - sets->screenRect.y;
-            if (dy != 0.f) {
-                sets->screenRect.y = newY;
-                // Back-solve posY so the next ResolveLayout yields the same y:
-                //   y = parentTop + (parentH - h)*yAlign + posY
-                //   posY = y - parentTop - (parentH - h)*yAlign
-                float h = sets->screenRect.h;
-                sets->posY = newY - parentTop - (parentH - h) * sets->yAlign;
-                for (auto* ch : sets->children) {
-                    if (!ch) continue;
-                    ch->screenRect.y += dy;
-                    // children are laid out relative to sets; their pos stays valid
-                }
+            // y = parentTop + (parentH - h)*yAlign + posY  →  solve for posY
+            sets->posY = newY - parentTop - (parentH - h) * sets->yAlign;
+            sets->screenRect.y = newY;
+            sets->screenRect.h = h;
+
+            // Numbers at TOP of strip so the dead band is below them (air above
+            // the palette), not under the digits.
+            for (auto* ch : sets->children) {
+                if (!ch) continue;
+                ch->yAlign = 0.f;
+                ch->posY = 2.f;
+                ch->ResolveLayout(screenW, screenH);
             }
         }
     }
@@ -647,15 +648,16 @@ void UIDocument::LayoutSliders() {
         } else {
             float range = th - kh;
             if (range < 0.f) range = 0.f;
-            // Vertical: value 0 at bottom
-            float y = e.screenRect.y + (1.f - v) * range;
+            // Vertical (binary): value 0 at TOP, 1 at BOTTOM.
+            // With UpdateTerrainSize index=(1-v)*(n-1)+0.5 → top=largest size.
+            float y = e.screenRect.y + v * range;
             float x = e.screenRect.x + (tw - kw) * 0.5f;
             thumb->screenRect.x = x;
             thumb->screenRect.y = y;
             thumb->screenRect.w = kw;
             thumb->screenRect.h = kh;
             thumb->posX = (tw - kw) * 0.5f;
-            thumb->posY = (1.f - v) * range;
+            thumb->posY = v * range;
         }
     }
 }
@@ -710,8 +712,8 @@ void UIDocument::UpdateDragAction(UIElement* e, float touchX, float touchY) {
         } else {
             float range = slider->screenRect.h - thumbH;
             if (range < 1.f) range = 1.f;
-            // Binary vertical: 0 at bottom, 1 at top
-            v = 1.f - (touchY - slider->screenRect.y - thumbH * 0.5f) / range;
+            // Binary vertical: 0 at TOP, 1 at BOTTOM (matches LayoutSliders).
+            v = (touchY - slider->screenRect.y - thumbH * 0.5f) / range;
         }
         if (v < 0.f) v = 0.f;
         if (v > 1.f) v = 1.f;
@@ -841,8 +843,12 @@ void UIDocument::DrawElement(const UIElement& e, float clipX, float clipY, float
 #else
     (void)clipX; (void)clipY; (void)clipW; (void)clipH;
 
-    // Layout-only frames
-    if (e.name == "frame_background" || e.name == "frame") return;
+    // Binary: frame_background is a full-screen UIElement with
+    //   BackgroundColor = $backgroundColor (menu.txt: B4000000 → A=0xB4 black).
+    // That is the menu dim overlay. Previously skipped as "layout-only" — wrong.
+    // "frame" is a transparent layout parent (no BackgroundColor in menu.txt) —
+    // skip only the empty layout container, still draw children via DrawH.
+    if (e.name == "frame") return;
     if (e.name == "menu_mtl_sets") return;
 
     auto splitARGB = [](uint32_t c, float& r, float& g, float& b, float& a) {
@@ -883,16 +889,79 @@ void UIDocument::DrawElement(const UIElement& e, float clipX, float clipY, float
     }
 
     // ------------------------------------------------------------------
-    // UIElement::DrawBackground @ 0x103b60 (~4707B)
-    // for i in 0..2: if width!=0 inset; if color alpha draw ring
-    // then fill remaining with backgroundColor
+    // UISliderElement::DrawBackground @ 0x105350
+    // if children==0 OR LineWidth(+0x1e8)==0 → fall through to UIElement::DrawBackground
+    // else: do NOT call base DrawBackground; draw track only:
+    //   color = style BackgroundColor (pfVar11[6]); if alpha==0 → return
+    //   parentInset = sum of Frame[i].Width while Frame[i].Color alpha==0
+    //   thumbInset  = same for child0 style
+    //   thickness   = LineWidth
+    //   horizontal: Y = center - LineWidth/2; X segments left/right of thumb
+    // ------------------------------------------------------------------
+    const bool sliderTrackPath = (e.type == UIElement::Type::Slider
+                                  && e.lineWidth > 0.f
+                                  && !e.children.empty());
+    if (sliderTrackPath) {
+        uint32_t lineCol = st.backgroundColor;
+        if (((lineCol >> 24) & 0xff) == 0)
+            return; // binary: no bg alpha → nothing drawn
+
+        auto transparentFrameInset = [](const UIStyle& s) -> float {
+            float sum = 0.f;
+            const float ws[3] = { s.frame0Width, s.frame1Width, s.frame2Width };
+            const uint32_t cs[3] = { s.frame0Color, s.frame1Color, s.frame2Color };
+            for (int i = 0; i < 3; ++i) {
+                if (((cs[i] >> 24) & 0xff) != 0) break;
+                sum += ws[i];
+            }
+            return sum;
+        };
+        const UIStyle& thumbSt = e.children[0]->CurrentStyle();
+        float parentInset = transparentFrameInset(st);
+        float thumbInset = transparentFrameInset(thumbSt);
+        float lw = e.lineWidth;
+        UIElement* thumb = e.children[0];
+        float tx = thumb->screenRect.x;
+        float ty = thumb->screenRect.y;
+        float tw = thumb->screenRect.w > 0.f ? thumb->screenRect.w : thumb->sizeW;
+        float th = thumb->screenRect.h > 0.f ? thumb->screenRect.h : thumb->sizeH;
+
+        if (e.horizontal) {
+            // Binary: Y = elem.y + H*0.5 - LineWidth*0.5
+            float ly = y + h * 0.5f - lw * 0.5f;
+            float left = x + parentInset;
+            float right = x + w - parentInset;
+            float thumbL = tx + thumbInset;
+            float thumbR = tx + tw - thumbInset;
+            if (left < thumbL)
+                drawQuad(left, ly, thumbL - left, lw, lineCol);
+            if (thumbR < right)
+                drawQuad(thumbR, ly, right - thumbR, lw, lineCol);
+        } else {
+            float lx = x + w * 0.5f - lw * 0.5f;
+            float top = y + parentInset;
+            float bot = y + h - parentInset;
+            float thumbT = ty + thumbInset;
+            float thumbB = ty + th - thumbInset;
+            if (top < thumbT)
+                drawQuad(lx, top, lw, thumbT - top, lineCol);
+            if (thumbB < bot)
+                drawQuad(lx, thumbB, lw, bot - thumbB, lineCol);
+        }
+        return; // track path replaces base DrawBackground entirely
+    }
+
+    // ------------------------------------------------------------------
+    // UIElement::DrawBackground @ 0x103b60
+    // Early-out: bg alpha==0 AND all frame widths 0 → return.
     // ------------------------------------------------------------------
     {
-        float fx = x, fy = y, fw = w, fh = h;
         float widths[3] = { st.frame0Width, st.frame1Width, st.frame2Width };
         uint32_t colors[3] = { st.frame0Color, st.frame1Color, st.frame2Color };
-        bool anyFrameW = (widths[0] != 0.f || widths[1] != 0.f || widths[2] != 0.f);
-        if (((st.backgroundColor >> 24) & 0xff) != 0 || anyFrameW) {
+        const bool bgVisible = ((st.backgroundColor >> 24) & 0xff) != 0;
+        const bool anyFrameW = (widths[0] != 0.f || widths[1] != 0.f || widths[2] != 0.f);
+        if (bgVisible || anyFrameW) {
+            float fx = x, fy = y, fw = w, fh = h;
             for (int i = 0; i < 3; ++i) {
                 float bw = widths[i];
                 if (bw == 0.f) continue;
@@ -913,50 +982,8 @@ void UIDocument::DrawElement(const UIElement& e, float clipX, float clipY, float
                     }
                 }
             }
-            if (((st.backgroundColor >> 24) & 0xff) != 0 && fw > 0.f && fh > 0.f)
+            if (bgVisible && fw > 0.f && fh > 0.f)
                 drawQuad(fx, fy, fw, fh, st.backgroundColor);
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // UISliderElement::DrawBackground @ 0x105350 (~2465B)
-    // if children==0 OR LineWidth==0 → base only (already done)
-    // else draw track between parent insets and thumb insets
-    // ------------------------------------------------------------------
-    // UISliderElement::DrawBackground @ 0x105350
-    // Parent already drew frame/fill (trough). Track line uses LineWidth (+0x1e8).
-    // Track color = parent style background (pfVar11[6]); segments avoid thumb body.
-    // Thumb (child 0) is a normal UIElement button drawn later by DrawH.
-    if (e.type == UIElement::Type::Slider && e.lineWidth > 0.f && !e.children.empty()) {
-        UIElement* thumb = e.children[0];
-        float thumbW = thumb->screenRect.w > 0.f ? thumb->screenRect.w : thumb->sizeW;
-        float thumbH = thumb->screenRect.h > 0.f ? thumb->screenRect.h : thumb->sizeH;
-        float lw = e.lineWidth;
-        // Track uses fill/background of the slider style (binary pfVar11[6])
-        uint32_t lineCol = st.backgroundColor;
-        if (((lineCol >> 24) & 0xff) == 0)
-            lineCol = 0xFF808080; // visible fallback only if style has no fill
-        // Prefer frame color if bg fully transparent in some themes
-        if (((st.backgroundColor >> 24) & 0xff) == 0 && ((st.frame1Color >> 24) & 0xff) != 0)
-            lineCol = st.frame1Color;
-
-        if (e.horizontal) {
-            float ly = y + (h - lw) * 0.5f;
-            // Two segments: left of thumb, right of thumb
-            float t0 = thumb->screenRect.x;
-            float t1 = thumb->screenRect.x + thumbW;
-            if (t0 > x)
-                drawQuad(x, ly, t0 - x, lw, lineCol);
-            if (t1 < x + w)
-                drawQuad(t1, ly, (x + w) - t1, lw, lineCol);
-        } else {
-            float lx = x + (w - lw) * 0.5f;
-            float t0 = thumb->screenRect.y;
-            float t1 = thumb->screenRect.y + thumbH;
-            if (t0 > y)
-                drawQuad(lx, y, lw, t0 - y, lineCol);
-            if (t1 < y + h)
-                drawQuad(lx, t1, lw, (y + h) - t1, lineCol);
         }
     }
 
@@ -979,12 +1006,15 @@ void UIDocument::DrawElement(const UIElement& e, float clipX, float clipY, float
         glEnable(GL_TEXTURE_2D);
         glTexEnvf(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
         glColor4f(1, 1, 1, 1);
-        // GridData::GetBlockIcon @ 0x8e3a0 — MeshBuffer + PushQuads; UV from mat+0x0e/+0x14.
-        // Solid BMT: isometric top(YP)+left(ZP)+right(XP). Cross/torch etc. use special paths;
-        // for UI we approximate solids with 3-face icon matching the binary PushQuads layout.
-        auto drawTexQuad = [&](const GLfloat* verts, int tu, int tv) {
-            float u0, v0, u1, v1;
-            Texture::TileUV(tu, tv, u0, v0, u1, v1);
+        // GridData::GetBlockIcon @ 0x8e3a0 + RenderGridModelMtlArray.
+        // Solid branch (BMT==4 || BMT<2 || BMT==3 || BMT==7):
+        //   ONE PushQuads (param_11=1) — a single textured quad, not a 3-face mesh.
+        //   height = mat[+0x00]; if height != 0:
+        //     geometry Y components that were non-zero become (height << 3) in 0..128 space;
+        //     UV: V0 = (tv*0x11 - 0x70) - height, V1 = tv*0x11 - 0x70
+        //       → bottom `height/16` of the atlas tile (full tile span is 16 units).
+        // RenderGridModelMtlArray then places that mesh into the UI cell with MtlScale.
+        auto drawTexQuadUV = [&](const GLfloat* verts, float u0, float v0, float u1, float v1) {
             const GLfloat uvs[] = { u0,v0, u1,v0, u1,v1, u0,v1 };
             glEnableClientState(GL_VERTEX_ARRAY);
             glEnableClientState(GL_TEXTURE_COORD_ARRAY);
@@ -1007,16 +1037,11 @@ void UIDocument::DrawElement(const UIElement& e, float clipX, float clipY, float
             float y0 = y + (float)my * cellH + pad;
             float x1 = x + (float)(mx + 1) * cellW - pad;
             float y1 = y + (float)(my + 1) * cellH - pad;
+            x0 -= 1.f; y0 -= 1.f; x1 += 1.f; y1 += 1.f;
             float cw = x1 - x0, ch = y1 - y0;
             float cx = (x0 + x1) * 0.5f;
-            // GridData::GetBlockIcon @ 0x8e3a0 (binary):
-            //   movsx eax, byte [esi+0x0e] / [esi+0x14]
-            //   UV args to PushQuads: val*0x11 - 0x80 / -0x70
-            // BMT = [esi+0x01]. Solid branch: BMT==4 || BMT<2 || BMT==3 || BMT==7
-            //   → static mesh template (GOT ebx+0x9dc), cube faces in 0..128 space.
-            // RenderGridModelMtlArray scales by MtlScale*(1/128).
-            // UV tile indices come from +0x0e/+0x14 — NOT YP face table.
             int bmt = (int)mat->prop01();
+            // Binary solid-branch UV bases: mat[+0x0e]/[+0x14] (signed char)*0x11 ± 0x80/0x70
             int tu = (int)(signed char)mat->raw[0x0e];
             int tv = (int)(signed char)mat->raw[0x14];
             if (tu < 0) tu = 0;
@@ -1024,23 +1049,194 @@ void UIDocument::DrawElement(const UIElement& e, float clipX, float clipY, float
             float inset = cellW * 0.06f;
             float xx0 = x0 + inset, xx1 = x1 - inset;
             float yy0 = y0 + inset, yy1 = y1 - inset;
-            // BMT 2 torch: binary separate templates (ebx+0xcdc / +0xd3c)
+
+            int ht = (int)mat->height(); // after LoadMaterials BH gate
+            const bool solidBranch = (bmt == 4 || bmt < 2 || bmt == 3 || bmt == 7);
+
             if (bmt == 2) {
+                // GetBlockIcon torch: kTorchPos + kTorchUV (NOT full tile squeezed).
+                // pos (1/128): x 56..72, y 0..80  → thin shaft; UV tile px: u 7..9, v 6..16
+                // (flame strip of the torch atlas cell — same as world AddTorch side UV).
                 tu = (int)mat->uFace(0);
                 tv = (int)mat->vFace(0);
-                xx0 = cx - cellW * 0.12f;
-                xx1 = cx + cellW * 0.12f;
-                yy0 = y0 + ch * 0.10f;
-                yy1 = y1 - ch * 0.06f;
-            } else if (!(bmt == 4 || bmt < 2 || bmt == 3 || bmt == 7)) {
-                // BMT 5/6/8/9/10: binary FUN_00097090 builds UV from material;
-                // until those helpers are ported, face0 tiles.
-                tu = (int)mat->uFace(0);
-                tv = (int)mat->vFace(0);
+                float u0, v0, u1, v1;
+                Texture::TileUV(tu, tv, u0, v0, u1, v1);
+                const float tileDu = u1 - u0, tileDv = v1 - v0;
+                // Geometry in cell (yy0 top, yy1 bottom)
+                float cellL = xx1 - xx0, cellT = yy1 - yy0;
+                float sx0 = xx0 + cellL * (56.f / 128.f);
+                float sx1 = xx0 + cellL * (72.f / 128.f);
+                float sy0 = yy1 - cellT * (80.f / 128.f); // top of shaft
+                float sy1 = yy1 - cellT * (0.f / 128.f);  // bottom
+                // UV sub-rect of the material tile
+                float uu0 = u0 + tileDu * (7.f / 16.f);
+                float uu1 = u0 + tileDu * (9.f / 16.f);
+                float vv0 = v0 + tileDv * (6.f / 16.f);  // toward top of tile
+                float vv1 = v0 + tileDv * (16.f / 16.f); // bottom of tile
+                // Atlas V often increases downward; TileUV already gives v0/v1 order
+                // matching other icons (v0 near top of tile content).
+                const GLfloat verts[] = { sx0, sy0, sx1, sy0, sx1, sy1, sx0, sy1 };
+                drawTexQuadUV(verts, uu0, vv0, uu1, vv1);
+                continue;
             }
-            const GLfloat verts[] = { xx0, yy0, xx1, yy0, xx1, yy1, xx0, yy1 };
-            drawTexQuad(verts, tu, tv);
+
+            if (solidBranch) {
+                // Single-quad icon. height==0 uses unscaled template; height!=0 scales
+                // Y to (height<<3)/128 = height/16 and crops V to bottom height units
+                // of the 16-unit tile (GetBlockIcon iVar4 = iVar6 - height).
+                float u0, v0, u1, v1;
+                Texture::TileUV(tu, tv, u0, v0, u1, v1);
+                if (ht != 0) {
+                    float hFrac = (float)ht / 16.f;
+                    if (hFrac > 1.f) hFrac = 1.f;
+                    if (hFrac < 0.f) hFrac = 0.f;
+                    // Bottom-align in cell (mesh sits on floor of 0..128 box).
+                    float bodyH = (yy1 - yy0) * hFrac;
+                    yy0 = yy1 - bodyH;
+                    // UV: keep tile bottom (v1), raise v0 toward v1 by hFrac.
+                    v0 = v1 + (v0 - v1) * hFrac;
+                }
+                const GLfloat verts[] = { xx0, yy0, xx1, yy0, xx1, yy1, xx0, yy1 };
+                drawTexQuadUV(verts, u0, v0, u1, v1);
+                continue;
+            }
+
+            // Stairs (BMT6): side silhouette — lower full + upper half step (icon)
+            if (bmt == 6) {
+                tu = (int)mat->uFace(0);
+                tv = (int)mat->vFace(0);
+                float u0, v0, u1, v1;
+                Texture::TileUV(tu, tv, u0, v0, u1, v1);
+                float midY = (yy0 + yy1) * 0.5f;
+                float midX = (xx0 + xx1) * 0.5f;
+                {
+                    const GLfloat verts[] = { xx0, midY, xx1, midY, xx1, yy1, xx0, yy1 };
+                    float vv0 = v0 + (v1 - v0) * 0.5f;
+                    drawTexQuadUV(verts, u0, vv0, u1, v1);
+                }
+                {
+                    const GLfloat verts[] = { midX, yy0, xx1, yy0, xx1, midY, midX, midY };
+                    float uu0 = u0 + (u1 - u0) * 0.5f;
+                    float vv1 = v0 + (v1 - v0) * 0.5f;
+                    drawTexQuadUV(verts, uu0, v0, u1, vv1);
+                }
+                continue;
+            }
+
+            // Map 1/128 box → screen cell. Front view uses X (horizontal) and Y
+            // (vertical, 0 bottom). Matches GetBlockIcon GridBoxFace face=2.
+            auto mapBox = [&](int bx0, int by0, int bz0, int bx1, int by1, int bz1,
+                              float& sx0, float& sy0, float& sx1, float& sy1) {
+                (void)bz0; (void)bz1;
+                float cellL = xx1 - xx0, cellT = yy1 - yy0;
+                sx0 = xx0 + cellL * ((float)bx0 / 128.f);
+                sx1 = xx0 + cellL * ((float)bx1 / 128.f);
+                // GL UI y grows downward in some paths; here yy0 is top of cell,
+                // yy1 bottom — match existing torch/stairs (yy0 top, yy1 bottom).
+                sy0 = yy1 - cellT * ((float)by1 / 128.f); // top of box
+                sy1 = yy1 - cellT * ((float)by0 / 128.f); // bottom of box
+                if (sx0 > sx1) { float t = sx0; sx0 = sx1; sx1 = t; }
+                if (sy0 > sy1) { float t = sy0; sy0 = sy1; sy1 = t; }
+            };
+            auto drawBox128 = [&](int bx0, int by0, int bz0, int bx1, int by1, int bz1,
+                                  float u0, float v0, float u1, float v1) {
+                float sx0, sy0, sx1, sy1;
+                mapBox(bx0, by0, bz0, bx1, by1, bz1, sx0, sy0, sx1, sy1);
+                // Crop UV to box fraction of full tile
+                float uu0 = u0 + (u1 - u0) * ((float)bx0 / 128.f);
+                float uu1 = u0 + (u1 - u0) * ((float)bx1 / 128.f);
+                float vv0 = v1 + (v0 - v1) * ((float)by1 / 128.f); // top
+                float vv1 = v1 + (v0 - v1) * ((float)by0 / 128.f); // bottom
+                const GLfloat verts[] = { sx0, sy0, sx1, sy0, sx1, sy1, sx0, sy1 };
+                drawTexQuadUV(verts, uu0, vv0, uu1, vv1);
+            };
+
+            // Fence (BMT5): world post is 48..80 in 1/128 (= 6..10/16 = 4px of tile).
+            // BoxCropUV face ZP on that box samples u 6..10, v 0..16 of the material
+            // tile — not the full tile squeezed into a 2px strip (old GetBlockIcon
+            // used 0x38..0x48 = 2px).
+            if (bmt == 5) {
+                tu = (int)mat->uFace(0);
+                tv = (int)mat->vFace(0);
+                float u0, v0, u1, v1;
+                Texture::TileUV(tu, tv, u0, v0, u1, v1);
+                const float tileDu = u1 - u0, tileDv = v1 - v0;
+                float cellL = xx1 - xx0, cellT = yy1 - yy0;
+                // Geometry: 4/16 block wide, full height (match Mesh.cpp post[])
+                float sx0 = xx0 + cellL * (48.f / 128.f);
+                float sx1 = xx0 + cellL * (80.f / 128.f);
+                float sy0 = yy0;
+                float sy1 = yy1;
+                // UV crop = centre 4 texels of the 16×16 tile (BoxCropUV ZP)
+                float uu0 = u0 + tileDu * (6.f / 16.f);
+                float uu1 = u0 + tileDu * (10.f / 16.f);
+                float vv0 = v0;
+                float vv1 = v1;
+                const GLfloat verts[] = { sx0, sy0, sx1, sy0, sx1, sy1, sx0, sy1 };
+                drawTexQuadUV(verts, uu0, vv0, uu1, vv1);
+                continue;
+            }
+
+            // Lamp (BMT8): GetBlockIcon uses GridLampBox(attach=2,w,h) + face ZP
+            // LampBox128: lo/hi = 0x40 ± w*4; for attach 2: X/Y lo..hi, Z 0..h*8
+            // Front view (XY) → small centred square of size w.
+            if (bmt == 8) {
+                tu = (int)mat->uFace(0);
+                tv = (int)mat->vFace(0);
+                float u0, v0, u1, v1;
+                Texture::TileUV(tu, tv, u0, v0, u1, v1);
+                int w = (int)mat->sizeW();
+                int h = (int)mat->sizeH();
+                if (w <= 0) w = 6;
+                if (h <= 0) h = 6;
+                if (w > 16) w = 16;
+                if (h > 16) h = 16;
+                const int lo = 0x40 - w * 4, hi = 0x40 + w * 4;
+                drawBox128(lo, lo, 0, hi, hi, h * 8, u0, v0, u1, v1);
+                continue;
+            }
+
+            // Gate (BMT9): closed silhouette — posts + rails + centre (GetBlockIcon)
+            if (bmt == 9) {
+                tu = (int)mat->uFace(0);
+                tv = (int)mat->vFace(0);
+                float u0, v0, u1, v1;
+                Texture::TileUV(tu, tv, u0, v0, u1, v1);
+                drawBox128(0x70, 0, 0x38, 0x80, 0x80, 0x48, u0, v0, u1, v1);
+                drawBox128(0, 0, 0x38, 0x10, 0x80, 0x48, u0, v0, u1, v1);
+                drawBox128(0x30, 0x20, 0x38, 0x50, 0x70, 0x48, u0, v0, u1, v1);
+                drawBox128(0x10, 0x10, 0x38, 0x70, 0x20, 0x48, u0, v0, u1, v1);
+                drawBox128(0x10, 0x70, 0x38, 0x70, 0x80, 0x48, u0, v0, u1, v1);
+                continue;
+            }
+
+            // Trapdoor (BMT10): thin horizontal slab icon
+            if (bmt == 10) {
+                tu = (int)mat->uFace(0);
+                tv = (int)mat->vFace(0);
+                float u0, v0, u1, v1;
+                Texture::TileUV(tu, tv, u0, v0, u1, v1);
+                drawBox128(0, 0, 0, 0x80, 0x18, 0x80, u0, v0, u1, v1);
+                continue;
+            }
+
+            // Other BMT: face0 tile; still apply BH crop when height in 1..15.
+            tu = (int)mat->uFace(0);
+            tv = (int)mat->vFace(0);
+            {
+                float u0, v0, u1, v1;
+                Texture::TileUV(tu, tv, u0, v0, u1, v1);
+                if (ht > 0 && ht < 16) {
+                    float hFrac = (float)ht / 16.f;
+                    float bodyH = (yy1 - yy0) * hFrac;
+                    yy0 = yy1 - bodyH;
+                    v0 = v1 + (v0 - v1) * hFrac;
+                }
+                const GLfloat verts[] = { xx0, yy0, xx1, yy0, xx1, yy1, xx0, yy1 };
+                drawTexQuadUV(verts, u0, v0, u1, v1);
+            }
         }
+
         glBindTexture(GL_TEXTURE_2D, 0);
         glDisable(GL_TEXTURE_2D);
     }

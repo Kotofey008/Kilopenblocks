@@ -11,7 +11,7 @@ Entity::~Entity() {}
 
 void Entity::Init() {}
 void Entity::Update() {}
-void Entity::FixedUpdate() {}
+void Entity::FixedUpdate(float) {}
 void Entity::FixedPostUpdate() {}
 void Entity::Load(Stream&, int) {}
 void Entity::Save(Stream&) {}
@@ -22,11 +22,22 @@ Matrix4 Entity::GetTransform(int) {
 
 // ---------------------------------------------------------------------------
 // Collision solid test — shared by CheckGround / Move / StepSlideMove.
+// Binary entity paths test material[+0x06] Col before GetCellCollisionBoxArray.
+// FindFirstUsedCell (ray) does not — plants Col=0 remain breakable via array AABBs.
+static bool CellIsSolidForEntity(const GridData& grid, int idx) {
+    if (idx < 0 || idx >= (int)grid.cellTypes.size()) return false;
+    unsigned char t = grid.cellTypes[idx];
+    if (t == 0) return false;
+    const Material* m = grid.GetMaterial((int)t);
+    if (!m) return true;
+    return m->col();
+}
+
 // Water, air, decorative plants and leaves do not block or support.
 // ---------------------------------------------------------------------------
 bool Entity::IsCollisionSolid(unsigned char t) {
-    // Prefer material table when GridData is wired; this static path is fallback.
-    return t != BlockId::Air && t != BlockId::Water &&
+    // World liquid is type 0 + state (not material id 5). Type 0 never collides here.
+    return t != BlockId::Air &&
            t != BlockId::Flower1 && t != BlockId::Mushroom1 &&
            t != BlockId::Mushroom2 && t != BlockId::Leaves1 &&
            t != BlockId::Leaves2;
@@ -52,8 +63,7 @@ static bool AabbOverlap(float ax0, float ay0, float az0, float ax1, float ay1, f
 bool Entity::CheckGround() {
     if (!grid_) { onGround_ = false; return false; }
 
-    // Binary: 1mm downward AABB probe. Contact if any collision box intersects
-    // the probe volume under the feet footprint.
+    // position_ = feet (world). Probe 1mm under the feet footprint.
     const float kGroundEps = 0.001f;
     const float halfW = size_.x * 0.5f;
     const float halfD = size_.z * 0.5f;
@@ -72,13 +82,14 @@ bool Entity::CheckGround() {
     const int iy1 = (int)std::floor(py1 - 1e-9f);
 
     onGround_ = false;
-    GridData::CellAabb boxes[4];
+    GridData::CellAabb boxes[16];
     for (int by = iy0; by <= iy1 && !onGround_; ++by)
     for (int bx = ix0; bx <= ix1 && !onGround_; ++bx)
     for (int bz = iz0; bz <= iz1 && !onGround_; ++bz) {
         int idx = grid_->CoordToIndex(bx, by, bz);
         if (idx < 0) continue;
-        int n = grid_->GetCellCollisionBoxArray(idx, boxes, 4);
+        if (!CellIsSolidForEntity(*grid_, idx)) continue;
+        int n = grid_->GetCellCollisionBoxArray(idx, boxes, 16);
         for (int i = 0; i < n; ++i) {
             if (AabbOverlap(px0, py0, pz0, px1, py1, pz1,
                             boxes[i].mn.x, boxes[i].mn.y, boxes[i].mn.z,
@@ -93,6 +104,7 @@ bool Entity::CheckGround() {
 
 bool Entity::CollidesAt(const Vector& pos) const {
     if (!grid_) return false;
+    // position = feet; AABB grows upward by size_.y (body height).
     const float halfW = size_.x * 0.5f;
     const float halfD = size_.z * 0.5f;
     const float h = size_.y;
@@ -105,13 +117,14 @@ bool Entity::CollidesAt(const Vector& pos) const {
     const int y1 = (int)std::floor(py1 - 1e-6f);
     const int z0 = (int)std::floor(pz0);
     const int z1 = (int)std::floor(pz1 - 1e-6f);
-    GridData::CellAabb boxes[4];
+    GridData::CellAabb boxes[16];
     for (int bx = x0; bx <= x1; ++bx)
     for (int by = y0; by <= y1; ++by)
     for (int bz = z0; bz <= z1; ++bz) {
         int idx = grid_->CoordToIndex(bx, by, bz);
         if (idx < 0) continue;
-        int n = grid_->GetCellCollisionBoxArray(idx, boxes, 4);
+        if (!CellIsSolidForEntity(*grid_, idx)) continue;
+        int n = grid_->GetCellCollisionBoxArray(idx, boxes, 16);
         for (int i = 0; i < n; ++i) {
             if (AabbOverlap(px0, py0, pz0, px1, py1, pz1,
                             boxes[i].mn.x, boxes[i].mn.y, boxes[i].mn.z,
@@ -140,13 +153,14 @@ bool Entity::FindSupportY(const Vector& pos, float maxDrop, float& outY) const {
     bool found = false;
     const float px0 = pos.x - halfW, px1 = pos.x + halfW;
     const float pz0 = pos.z - halfD, pz1 = pos.z + halfD;
-    GridData::CellAabb boxes[4];
+    GridData::CellAabb boxes[16];
     for (int by = yLo; by <= yHi; ++by) {
         for (int bx = ix0; bx <= ix1; ++bx) {
             for (int bz = iz0; bz <= iz1; ++bz) {
                 int idx = grid_->CoordToIndex(bx, by, bz);
                 if (idx < 0) continue;
-                int n = grid_->GetCellCollisionBoxArray(idx, boxes, 4);
+                if (!CellIsSolidForEntity(*grid_, idx)) continue;
+                int n = grid_->GetCellCollisionBoxArray(idx, boxes, 16);
                 for (int i = 0; i < n; ++i) {
                     if (px1 <= boxes[i].mn.x || px0 >= boxes[i].mx.x) continue;
                     if (pz1 <= boxes[i].mn.z || pz0 >= boxes[i].mx.z) continue;
@@ -405,14 +419,28 @@ void EntityPlayer::Init() {
     Entity::Init();
     mode_ = Mode::Walk;
     horizSpeed_ = 0.f;
+    velocity_ = Vector(0, 0, 0);
+    flyVelForward_ = flyVelUp_ = flyVelStrafe_ = 0.f;
 }
 
 void EntityPlayer::ApplyPlayerSetConfig(const SceneEntityPlayerSetConfig& cfg) {
     for (int i = 0; i < 4; ++i)
         paramSets_[i] = cfg.paramSets[i];
     operationDistance_ = cfg.operationDistance;
-    eyeHeight_ = cfg.EyeHeightFromBBox();
-    // size_ = full AABB extents (width, height, depth)
+    // INTENTIONAL DEVIATION (like SAU=1 gravity): binary OperationTime from
+    // start.scene is 300 ms. Single-tap place/break felt sluggish vs Minecraft-
+    // style creative (~150–200 ms). Keep scene value for reference but apply
+    // a slightly shorter effective cooldown so tap and hold-repeat feel snappier.
+    // Hold-to-repeat itself matches binary (flags stay true while held).
+    operationTimeMs_ = cfg.operationTime;
+    if (operationTimeMs_ > 180)
+        operationTimeMs_ = 180; // was 300 in start.scene — deliberate trim
+    // Host physics uses feet-origin position_. Camera is raised by eye height.
+    // Scene LocalBBox is eye-relative in binary; map to feet-up AABB + eye offset:
+    //   body height = Max.y - Min.y, eye above feet = -Min.y (≈ 1.5).
+    bboxMinY_ = 0.f;
+    eyeHeight_ = -cfg.localBBoxMin.y; // 1.5 from scene (-(-1.5))
+    if (eyeHeight_ < 0.5f) eyeHeight_ = cfg.EyeHeightFromBBox();
     size_ = Vector(cfg.BodyWidth(), cfg.BodyHeight(), cfg.BodyWidth());
     flipX_ = cfg.flipXRotation;
     flipY_ = cfg.flipYRotation;
@@ -461,11 +489,7 @@ void EntityPlayer::UpdateMode() {
         mode_ = Mode::Ladder;
         return;
     }
-    // Binary UpdateMode @ 0x5b040: IsUnderwater(entity position) — feet origin
-    // (+0x18), not mid-body. Sampling eyeHeight*0.5 missed 1-block-deep water
-    // (surface below chest) → Walk in a ford. Sample just above feet so any
-    // water covering the lower body engages Swim; IsUnderwater still uses the
-    // free-surface height (thin level-7 puddles stay Walk).
+    // Sample just above feet so shallow water engages Swim.
     Vector sample = position_;
     sample.y += 0.2f;
     mode_ = grid_->IsUnderwater(sample) ? Mode::Swim : Mode::Walk;
@@ -561,11 +585,43 @@ void EntityPlayer::UpdateCamera() {
     // Legacy no-arg stub; real work is UpdateCameraTransform(Camera&).
 }
 
-void EntityPlayer::FixedUpdate() {
+
+// Binary helper @ 0x5ad70 — accelerate/decelerate one float axis toward ±MaximumSpeed.
+// pos/neg are exclusive direction flags; both or neither → decelerate to 0.
+// ParamSet: +0 MaximumSpeed, +4 Acceleration, +8 Deceleration.
+static void ApplyAxisVel(float& v, bool pos, bool neg,
+                         float maxSpeed, float accel, float decel, float dt) {
+    if (pos && !neg) {
+        v += accel * dt;
+        if (v > maxSpeed) v = maxSpeed;
+        if (v < 0.f) {
+            v += decel * dt;
+            if (v > 0.f) v = 0.f;
+        }
+        return;
+    }
+    // Not pure-positive: decelerate positive component first
+    if (v > 0.f) {
+        v -= decel * dt;
+        if (v < 0.f) v = 0.f;
+    }
+    if (neg && !pos) {
+        v -= accel * dt;
+        if (v < -maxSpeed) v = -maxSpeed;
+    } else if (v < 0.f) {
+        v += decel * dt;
+        if (v > 0.f) v = 0.f;
+    }
+}
+
+void EntityPlayer::FixedUpdate(float dt) {
     // 1) Resolve mode → selects ParamSets[mode] (binary UpdateMode then physics)
+    // dt is a fixed substep (binary SimplePlayer::Update uses 0.02). Never derive
+    // from display refresh rate or movement/jumps scale with Hz (90/144 faster, 30 slower).
     UpdateMode();
     const PlayerParamSet& ps = CurrentParamSet();
-    const float dt = 1.f / 60.f;
+    if (dt < 1e-6f) dt = 1.f / 50.f;
+    if (dt > 0.05f) dt = 0.05f;
 
     // 2) Vertical — from SimplePlayer::Update(ParamSet const&, float) @ 0xdc9b0
     //    ParamSet layout (scene / binary): +0 maxSpeed, +4 accel, +8 decel,
@@ -583,7 +639,45 @@ void EntityPlayer::FixedUpdate() {
     //    mode 2 Ladder: jump held → vy = Jump, else 0 (binary)
     //    mode 3 Fly: separate path (accel along look; kept as prior RE)
     if (mode_ == Mode::Fly) {
-        velocity_.y = moveForward_ * std::sin(pitch_ * 3.14159265f / 180.f) * ps.maximumSpeed;
+        // EntityPlayer::UpdateMovement mode==3 @ 0x5ca88 — recovered from raw bytes:
+        //   EPS flags (EntityPlayerSet::Update @ 0x5e4b0):
+        //     +0x25c = W/Up (forward), +0x25d = S/Down (back),
+        //     +0x25e = A/Left,         +0x25f = D/Right,
+        //     +0x260 = Space (jump)
+        //   Axes on player:
+        //     +0xa8 strafe:  pos=+0x25f (D), neg=+0x25e (A)   always
+        //     +0xb0 long:    pos=+0x25d (S), neg=+0x25c (W)   when !jump
+        //     +0xac vertical:pos=+0x25c (W), neg=+0x25d (S)   when  jump
+        //   When jump held: long axis only decelerates; W/S drive vertical
+        //   (jump+W = up, jump+S = down). Helper @ 0x5ad70.
+        // ParamSet = ParamSets[3] from start.scene.
+        const bool keyW = moveForward_ >  1e-4f;
+        const bool keyS = moveForward_ < -1e-4f;
+        const bool keyD = moveStrafe_  >  1e-4f; // right
+        const bool keyA = moveStrafe_  < -1e-4f; // left
+        const bool keyJump = jumpPressed_;
+
+        // +0xa8 strafe always: pos=D, neg=A
+        ApplyAxisVel(flyVelStrafe_, keyD, keyA,
+                     ps.maximumSpeed, ps.acceleration, ps.deceleration, dt);
+
+        if (!keyJump) {
+            // +0xb0 longitudinal: binary pos=S, neg=W → store as forward with
+            // opposite input so integration uses +forward * flyVelForward_
+            ApplyAxisVel(flyVelForward_, keyW, keyS,
+                         ps.maximumSpeed, ps.acceleration, ps.deceleration, dt);
+            // +0xac vertical: pure decelerate (pos=0, neg=0)
+            ApplyAxisVel(flyVelUp_, false, false,
+                         ps.maximumSpeed, ps.acceleration, ps.deceleration, dt);
+        } else {
+            // +0xac vertical: pos=W, neg=S  (jump + forward/back)
+            ApplyAxisVel(flyVelUp_, keyW, keyS,
+                         ps.maximumSpeed, ps.acceleration, ps.deceleration, dt);
+            // +0xb0 longitudinal: pure decelerate
+            ApplyAxisVel(flyVelForward_, false, false,
+                         ps.maximumSpeed, ps.acceleration, ps.deceleration, dt);
+        }
+        velocity_.y = flyVelUp_;
     } else if (mode_ == Mode::Ladder) {
         // SimplePlayer mode==2: bVar13 (jump/move-up) → vy = Jump, else 0
         velocity_.y = jumpPressed_ ? ps.jump : 0.f;
@@ -630,53 +724,123 @@ void EntityPlayer::FixedUpdate() {
         }
     }
 
-    // 3) Horizontal — MaximumSpeed + Acceleration / Deceleration
-    //    Confirmed in SimplePlayer::Update @ 0xdc9b0:
-    //      +0x1f0 multiplies GetRotationVectors *right*
-    //      +0x1f8 multiplies GetRotationVectors *forward*
-    //    MoveRight accelerates +0x1f0 (positive along right).
-    //    GetRotationVectors (0xb7190): at yaw=0, right=(-1,0,0), forward=(0,0,+1).
-    //    Therefore +strafe must follow right, not -right:
-    //      intent = forward * moveForward + right * moveStrafe
-    //      ix = (-sinY)*fwd + (-cosY)*strafe
-    //      iz = ( cosY)*fwd + (-sinY)*strafe
-    float yawRad = yaw_ * 3.14159265f / 180.f;
-    float sinY = std::sin(yawRad), cosY = std::cos(yawRad);
-    float ix = (-sinY) * moveForward_ + (-cosY) * moveStrafe_;
-    float iz = ( cosY) * moveForward_ + (-sinY) * moveStrafe_;
-    float ilen = std::sqrt(ix * ix + iz * iz);
-    float inputMag = ilen;
-    if (ilen > 1.f) { ix /= ilen; iz /= ilen; inputMag = 1.f; }
-    else if (ilen > 1e-6f) { ix /= ilen; iz /= ilen; }
+    // 3) Integrate position delta
+    Vector delta(0.f, 0.f, 0.f);
+    if (mode_ == Mode::Fly) {
+        // Binary LAB_0006c431 integration with axes from mode-3 block @ 0x5ca88:
+        //   +0xa8 = strafe (A/D), +0xb0 = longitudinal (W/S when !jump),
+        //   +0xac = vertical   (W/S when  jump) — pure world Y, NOT look-pitch.
+        // Horizontal basis uses yaw only (pitch forced 0): camera pitch must not
+        // tilt XZ motion or inject Y from forward. Matches player report + binary
+        // separation of +0xac from look direction.
+        Vector right, upIgnored, forward;
+        GetRotationVectors(right, upIgnored, forward, yaw_, /*pitch=*/0.f);
+        // zero Y on horizontal basis (numerical safety)
+        right.y = 0.f;
+        forward.y = 0.f;
+        float rlen = std::sqrt(right.x * right.x + right.z * right.z);
+        if (rlen > 1e-6f) { right.x /= rlen; right.z /= rlen; }
+        float flen = std::sqrt(forward.x * forward.x + forward.z * forward.z);
+        if (flen > 1e-6f) { forward.x /= flen; forward.z /= flen; }
 
-    if (inputMag > 1e-4f) {
-        horizSpeed_ += ps.acceleration * dt;
-        if (horizSpeed_ > ps.maximumSpeed)
-            horizSpeed_ = ps.maximumSpeed;
+        delta.x = (right.x * flyVelStrafe_ + forward.x * flyVelForward_) * dt;
+        delta.z = (right.z * flyVelStrafe_ + forward.z * flyVelForward_) * dt;
+        delta.y = flyVelUp_ * dt; // +0xac only — jump+W up, jump+S down
+
+        velocity_.x = right.x * flyVelStrafe_ + forward.x * flyVelForward_;
+        velocity_.y = flyVelUp_;
+        velocity_.z = right.z * flyVelStrafe_ + forward.z * flyVelForward_;
+        horizSpeed_ = 0.f;
     } else {
-        horizSpeed_ -= ps.deceleration * dt;
-        if (horizSpeed_ < 0.f) horizSpeed_ = 0.f;
-    }
+        // Clear fly axes when not flying (binary leaves them but mode gate ignores)
+        flyVelForward_ = flyVelStrafe_ = flyVelUp_ = 0.f;
 
-    Vector delta;
-    delta.x = ix * horizSpeed_ * dt;
-    delta.z = iz * horizSpeed_ * dt;
-    delta.y = velocity_.y * dt;
+        // Walk/swim/ladder horizontal — MaximumSpeed + Acceleration / Deceleration
+        // SimplePlayer::Update @ 0xdc9b0: +0x1f0 along right, +0x1f8 along forward.
+        float yawRad = yaw_ * 3.14159265f / 180.f;
+        float sinY = std::sin(yawRad), cosY = std::cos(yawRad);
+        float ix = (-sinY) * moveForward_ + (-cosY) * moveStrafe_;
+        float iz = ( cosY) * moveForward_ + (-sinY) * moveStrafe_;
+        float ilen = std::sqrt(ix * ix + iz * iz);
+        float inputMag = ilen;
+        if (ilen > 1.f) { ix /= ilen; iz /= ilen; inputMag = 1.f; }
+        else if (ilen > 1e-6f) { ix /= ilen; iz /= ilen; }
+
+        if (inputMag > 1e-4f) {
+            horizSpeed_ += ps.acceleration * dt;
+            if (horizSpeed_ > ps.maximumSpeed)
+                horizSpeed_ = ps.maximumSpeed;
+        } else {
+            horizSpeed_ -= ps.deceleration * dt;
+            if (horizSpeed_ < 0.f) horizSpeed_ = 0.f;
+        }
+
+        delta.x = ix * horizSpeed_ * dt;
+        delta.z = iz * horizSpeed_ * dt;
+        delta.y = velocity_.y * dt;
+    }
 
     // Entity::Move / StepSlideMove reads step from EntitySet +0x138/+0x13c;
     // ParamSet +0xc/+0x10 (binary defaults ≈0.501 / 0.0626). Push current set.
     SetStepSizes(ps.stepSize, ps.smallStepSize);
     Move(delta);
     jumpPressed_ = false;
+
+    // Advance action clock with this physics step (binary scene time; 0.02 → 20ms)
+    actionClockMs_ += (int)(dt * 1000.f + 0.5f);
+    if (actionClockMs_ < 0) actionClockMs_ = 0;
+
+    // EntityPlayer::FixedUpdate @ 0x5b1d0 — apply pending mode 1 (break/place) and 3 (activate)
+    if (pendingAction_ == 1 && grid_ && pendingCellIndex_ >= 0) {
+        int wx = 0, wy = 0, wz = 0;
+        // Decode linear index → world (same as GridData layout)
+        int sx = grid_->sizeX, sy = grid_->sizeY;
+        if (sx > 0 && sy > 0) {
+            int lx = pendingCellIndex_ % sx;
+            int ly = (pendingCellIndex_ / sx) % sy;
+            int lz = pendingCellIndex_ / (sx * sy);
+            wx = grid_->originX + lx;
+            wy = grid_->originY + ly;
+            wz = grid_->originZ + lz;
+            grid_->SetCell(wx, wy, wz, pendingType_, pendingState_);
+            grid_->ScheduleLiquidAfterPlace(wx, wy, wz, pendingState_);
+            if (pendingType_ == 0)
+                grid_->ScheduleSauCheck(wx, wy + 1, wz);
+            else
+                grid_->ScheduleSauCheck(wx, wy, wz);
+        }
+        pendingAction_ = 0;
+    } else if (pendingAction_ == 3 && grid_ && pendingCellIndex_ >= 0) {
+        {
+            Vector r, u, f;
+            GetRotationVectors(r, u, f, yaw_, /*pitch=*/0.f);
+            grid_->ActivateCell(pendingCellIndex_, &f);
+        }
+        pendingAction_ = 0;
+    }
 }
 
 void EntityPlayer::FixedPostUpdate() {
+    // EntityPlayer::FixedPostUpdate @ 0x5ae50 — apply pending mode 2 (SAU place)
+    if (pendingAction_ == 2 && grid_ && pendingCellIndex_ >= 0) {
+        int sx = grid_->sizeX, sy = grid_->sizeY;
+        if (sx > 0 && sy > 0) {
+            int lx = pendingCellIndex_ % sx;
+            int ly = (pendingCellIndex_ / sx) % sy;
+            int lz = pendingCellIndex_ / (sx * sy);
+            int wx = grid_->originX + lx;
+            int wy = grid_->originY + ly;
+            int wz = grid_->originZ + lz;
+            grid_->SetCell(wx, wy, wz, pendingType_, pendingState_);
+            grid_->ScheduleLiquidAfterPlace(wx, wy, wz, pendingState_);
+            grid_->ScheduleSauCheck(wx, wy, wz);
+        }
+        pendingAction_ = 0;
+    }
     CheckGround();
 }
 
 Matrix4 EntityPlayer::GetTransform(int) {
-    // Original returns full world TM; approximate with eye translation.
-    // Rotation is applied to the Camera via UpdateCameraTransform.
     Vector eye = position_;
     eye.y += eyeHeight_;
     return Matrix4::Translation(eye);
@@ -696,23 +860,93 @@ void EntityPlayer::GetBasis(Vector& outRight, Vector& outUp, Vector& outForward)
     GetRotationVectors(outRight, outUp, outForward, yaw_, pitch_);
 }
 
-void EntityPlayer::AddOrDeleteBlock(bool deleteMode, unsigned char placeType) {
+// EntityPlayer::TracePoint @ 0x5cdd0
+// Binary: GridDataTraceResult::Clear(this+0xf0) then ray from eye along look
+// for OperationDistance. Called every EntityPlayer::Update before AddOrDeleteBlock.
+void EntityPlayer::TracePoint() {
+    hitTrace_.Clear();
     if (!grid_) return;
     Vector eye = GetEyePosition();
     Vector dir = GetLookDirection();
-    const float reach = operationDistance_; // start.scene OperationDistance (default 8)
+    const float reach = operationDistance_;
     Vector to(eye.x + dir.x * reach, eye.y + dir.y * reach, eye.z + dir.z * reach);
-    GridDataTraceResult tr;
-    grid_->TracePoint(eye, to, tr, this);
-    if (!tr.hit) return;
-    if (deleteMode) {
-        grid_->BreakBlock(tr);
-    } else {
-        // IsPossibleToAdd (0x99530): rejects if target cell non-empty OR any
-        // registered entity AABB intersects the destination cell (vtable+0x80).
-        // Player AABB = position with size_ extents (feet origin, Y-up).
-        grid_->PlaceBlock(tr, placeType, &position_, &size_);
+    grid_->TracePoint(eye, to, hitTrace_, this);
+}
+
+// EntityPlayer::AddOrDeleteBlock @ 0x5cfb0
+// Does NOT call SetCell. Queues pendingAction_ for FixedUpdate / FixedPostUpdate.
+// Uses hitTrace_ from TracePoint (binary +0xf0 / +0x100). Cooldown +0x118.
+void EntityPlayer::AddOrDeleteBlock(bool deleteMode, unsigned char placeType, bool activateMode) {
+    if (!grid_) return;
+    // Binary: TracePoint already ran this frame (Update). Use hit at +0xf0/+0x100.
+    if (!hitTrace_.hit || hitTrace_.cellIndex < 0)
+        return;
+
+    // Activate (flag +0x264) — no cooldown gate in binary after place/break block
+    if (activateMode) {
+        pendingAction_ = 3;
+        pendingCellIndex_ = hitTrace_.cellIndex;
+        return;
     }
+
+    // Cooldown: binary skips place/break when frameTime < +0x118
+    if (actionClockMs_ < actionCooldownUntilMs_)
+        return;
+
+    if (deleteMode) {
+        // mode 1 break @ 0x5d238
+        pendingAction_ = 1;
+        pendingCellIndex_ = hitTrace_.cellIndex;
+        pendingType_ = 0;
+        grid_->ConfigureAirState(hitTrace_.cellIndex, pendingState_);
+        actionCooldownUntilMs_ = actionClockMs_ + operationTimeMs_;
+        return;
+    }
+
+    // Place path @ 0x5d050
+    if (placeType == 0)
+        return;
+    int addIdx = -1;
+    unsigned char outFace = 0;
+    unsigned char writeType = placeType;
+    if (!grid_->GetAddingPosition(hitTrace_, placeType, addIdx, outFace, &writeType))
+        return;
+    if (!grid_->IsPossibleToAdd(hitTrace_, placeType, 0, &position_, &size_))
+        return;
+
+    Vector look = GetLookDirection();
+    // ConfigureState fills pendingState_; SAU bool selects mode 1 vs 2
+    bool sau = grid_->ComputeSauPlaceFlag(writeType, addIdx);
+    pendingState_ = grid_->ConfigureState(hitTrace_, writeType, look);
+    // Binary: mode = (sauOut ? 2 : 1) via sbb/add encoding — SAU→2, else→1
+    // Disasm: cmp sau,1; sbb eax,eax; add eax,2 → sau==1 → 2, else → 1
+    pendingAction_ = sau ? 2 : 1;
+    // Wait — both still SetCell same cell; FixedPostUpdate handles mode 2, FixedUpdate mode 1.
+    // Re-read: sau==1 → eax=2; sau!=1 → eax=1. SAU uses FixedPostUpdate path (mode 2).
+    // Non-SAU uses FixedUpdate (mode 1). Keep as disasm.
+    pendingCellIndex_ = addIdx;
+    pendingType_ = writeType;
+    if (writeType == 5) {
+        pendingType_ = 0;
+        pendingState_ = (unsigned short)(0xE000 | 0x4000); // water source + schedule
+    } else {
+        // kiloblocks ConfigureState ends with SetLiquidState(place, state, dest…)
+        // Gameplay place uses THIS path (not GridData::PlaceBlock) — merge is mandatory
+        // or a lone liquid source is overwritten and only refilled from neighbours later.
+        grid_->MergeLiquidFromCell(writeType, pendingState_, addIdx);
+        // LavaBurns: place into lava → type 0, keep lava state (block never stays logged)
+        if (GridData::IsLavaFluidState(pendingState_) && GridData::LavaBurns(writeType)) {
+            pendingType_ = 0;
+            // keep liquid bits; clear non-liquid orient from solid
+            pendingState_ = (unsigned short)((pendingState_ & GridData::STATE_LIQUID_ANY)
+                                             | 0xC000 | GridData::STATE_BIT_4000);
+        }
+    }
+    // Binary always sets mode from sau: confirm again with ghidra:
+    // *(this+0x11c) = 2 - (uint)(local_2d == false);
+    // local_2d==false → 2-1=1; local_2d==true → 2-0=2
+    pendingAction_ = sau ? 2 : 1;
+    actionCooldownUntilMs_ = actionClockMs_ + operationTimeMs_;
 }
 
 // --- EntityPlayerSet ---

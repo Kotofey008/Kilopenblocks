@@ -13,12 +13,19 @@ public:
     bool LoadPNG(const std::string& path);
     bool LoadPNGFromMemory(const uint8_t* data, size_t size);
     bool LoadPNGAsset(const char* assetPath);
+    // ARGB packed uint32 rows top-first (DDS order) → internal RGBA
+    bool LoadFromARGB(int width, int height, const uint32_t* argbPixels);
+    bool LoadFromRGBA(int width, int height, const uint8_t* rgbaPixels);
+    // Re-upload ARGB32 pixels (Water/Lava TextureEffect frame)
+    bool UpdateFromARGB(int width, int height, const uint32_t* argbPixels);
     void Bind() const;
     void Unbind() const;
     // Android: EGL context lost → glId invalid. Keep pixels_, drop id, re-upload on Bind.
     void InvalidateGL();
     // Font atlases: RGB luminance → alpha, RGB forced to white (no tRNS in PNG).
     void ConvertGrayscaleToAlphaMask();
+    // Black/dark → transparent, keep RGB (sun/moon/clouds.png).
+    void ConvertKeyBlackToAlpha();
     bool EnsureUploaded() const;
     unsigned Width() const { return width_; }
     unsigned Height() const { return height_; }

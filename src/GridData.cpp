@@ -2,6 +2,8 @@
 #include <cstdint>
 #include <vector>
 #include "GridData.h"
+#include "LZ4.h"
+#include "StorageFile.h"
 #include <sstream>
 #include "Assets.h"
 #include <cmath>
@@ -16,24 +18,56 @@ GridData::GridData() {
 GridData::~GridData() {}
 
 void GridData::InitDimensionsFromWorldBounds() {
-    // Inclusive integer cells covering the float bounds
+    // Logical bounds from scene / UI — do NOT allocate the full volume in RAM.
+    // Resident window is always ≤ Far draw distance (192×128×192). Full world
+    // lives on disk via EXP1 streaming (AllocateResident + SetView).
     originX = (int)worldMin.x;
     originY = (int)worldMin.y;
     originZ = (int)worldMin.z;
-    sizeX = (int)worldMax.x - originX;
-    sizeY = (int)worldMax.y - originY;
-    sizeZ = (int)worldMax.z - originZ;
-    if (sizeX < 1) sizeX = 1;
-    if (sizeY < 1) sizeY = 1;
-    if (sizeZ < 1) sizeZ = 1;
-    size_t n = (size_t)sizeX * sizeY * sizeZ;
-    cellTypes.assign(n, 0);   // Air
+    biasX_ = 0;
+    biasZ_ = 0;
+    int fullX = (int)worldMax.x - originX;
+    int fullY = (int)worldMax.y - originY;
+    int fullZ = (int)worldMax.z - originZ;
+    if (fullX < 1) fullX = 1;
+    if (fullY < 1) fullY = 1;
+    if (fullZ < 1) fullZ = 1;
+
+    logicalMinX_ = originX;
+    logicalMinY_ = originY;
+    logicalMinZ_ = originZ;
+    logicalMaxX_ = originX + fullX;
+    logicalMaxY_ = originY + fullY;
+    logicalMaxZ_ = originZ + fullZ;
+
+    static const int kMaxResX = 192;
+    static const int kMaxResY = 256;
+    static const int kMaxResZ = 192;
+    sizeX = fullX > kMaxResX ? kMaxResX : fullX;
+    sizeY = fullY > kMaxResY ? kMaxResY : fullY;
+    sizeZ = fullZ > kMaxResZ ? kMaxResZ : fullZ;
+    // Align XZ to 16 (region grid)
+    sizeX = (sizeX + 15) & ~15;
+    sizeZ = (sizeZ + 15) & ~15;
+    if (sizeX < 16) sizeX = 16;
+    if (sizeY < 16) sizeY = 16;
+    if (sizeZ < 16) sizeZ = 16;
+
+    streamingWorld_ = (fullX > sizeX || fullZ > sizeZ);
+
+    size_t n = (size_t)sizeX * (size_t)sizeY * (size_t)sizeZ;
+    cellTypes.assign(n, 0);
     cellStates.assign(n, 0);
-    // Hierarchical 0x4000 maps (sizes cover worst-case shift of linear index)
     aux4000L0_.assign((n >> 4) + 1, 0);
     aux4000L1_.assign((n >> 8) + 1, 0);
     aux4000L2_.assign((n >> 12) + 1, 0);
     aux4000L3_.assign((n >> 16) + 1, 0);
+    InitRegions();
+}
+
+int GridData::LocalToPhysicalIndex(int lx, int ly, int lz) const {
+    // Linear resident layout (bias ring reverted — broke IndexToWorld / collision).
+    return lx + sizeX * (ly + sizeY * lz);
 }
 
 int GridData::CoordToIndex(int x, int y, int z) const {
@@ -43,6 +77,58 @@ int GridData::CoordToIndex(int x, int y, int z) const {
     if (lx < 0 || ly < 0 || lz < 0 || lx >= sizeX || ly >= sizeY || lz >= sizeZ)
         return -1;
     return lx + sizeX * (ly + sizeY * lz);
+}
+
+void GridData::EnsureColumnModifiedSize() {
+    const int rxCount = sizeX > 0 ? (sizeX + 15) / 16 : 0;
+    const int rzCount = sizeZ > 0 ? (sizeZ + 15) / 16 : 0;
+    const size_t n = (size_t)rxCount * (size_t)rzCount;
+    if (columnModified_.size() != n)
+        columnModified_.assign(n, 0);
+}
+
+void GridData::MarkColumnModified(int rx, int rz) {
+    EnsureColumnModifiedSize();
+    const int rxCount = (sizeX + 15) / 16;
+    if (rx < 0 || rz < 0 || rx >= rxCount) return;
+    const int rzCount = (sizeZ + 15) / 16;
+    if (rz >= rzCount) return;
+    columnModified_[(size_t)rz * (size_t)rxCount + (size_t)rx] = 1;
+}
+
+bool GridData::IsColumnModified(int rx, int rz) const {
+    const int rxCount = sizeX > 0 ? (sizeX + 15) / 16 : 0;
+    const int rzCount = sizeZ > 0 ? (sizeZ + 15) / 16 : 0;
+    if (rx < 0 || rz < 0 || rx >= rxCount || rz >= rzCount) return true;
+    if (columnModified_.size() != (size_t)rxCount * (size_t)rzCount) return true;
+    return columnModified_[(size_t)rz * (size_t)rxCount + (size_t)rx] != 0;
+}
+
+void GridData::ClearColumnModified(int rx, int rz) {
+    EnsureColumnModifiedSize();
+    const int rxCount = (sizeX + 15) / 16;
+    const int rzCount = (sizeZ + 15) / 16;
+    if (rx < 0 || rz < 0 || rx >= rxCount || rz >= rzCount) return;
+    columnModified_[(size_t)rz * (size_t)rxCount + (size_t)rx] = 0;
+}
+
+void GridData::ClearColumnCells(int rx, int rz) {
+    if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) return;
+    const int lx0 = rx * 16, lz0 = rz * 16;
+    for (int lz = 0; lz < 16; ++lz) {
+        for (int ly = 0; ly < sizeY; ++ly) {
+            for (int lx = 0; lx < 16; ++lx) {
+                int idx = LocalToPhysicalIndex(lx0 + lx, ly, lz0 + lz);
+                if (idx < 0 || (size_t)idx >= cellTypes.size()) continue;
+                // Hierarchy: clear 0x4000 bit tracking if was set
+                unsigned short old = cellStates[(size_t)idx];
+                cellTypes[(size_t)idx] = 0;
+                cellStates[(size_t)idx] = 0;
+                if (old & 0x4000)
+                    UpdateHierarchy4000(idx, false);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -102,32 +188,19 @@ void GridData::SetState(int cellIndex, unsigned short newState) {
     }
 
     cellStates[cellIndex] = newState;
-    if (((oldStored ^ newState) & (STATE_BIT_2000 | STATE_BIT_3C0 | STATE_BIT_4000)) != 0) {
-        meshesDirty_ = true;
-    }
+    // SetState never triggers mesh rebuild. Geometry dirty only via SetCell
+    // (which MarkRegionDirty). Raising meshesDirty_ here without region keys
+    // caused EnsureRegionMeshes full-world rebuild every frame.
 }
 
 // ---------------------------------------------------------------------------
 // SetCell (0x77d80, 5910 B / 122 BBs) — see
 //   pseudocode/recovered/0x77d80_SetCell_COMPLETE.md
 //
-// Signature CONFIRMED.
-//
-// CONFIRMED side effects implemented here:
-//   - types[index] = type
-//   - SetState(index, state)  → primary states + aux+0x230 merge
-//     (old&0x4000)|(new&0xBFFF) + hierarchical 0x4000 occupancy
-//   - region[rx,rz]+0x1f = 1  (MarkRegionDirty)
-//   - meshesDirty_ / MarkModifiedRegions
-//   - face-neighbour region dirty when type or 0x2000/0x3c0 change
-//
-// CONFIRMED but NOT implemented (gates PARTIAL — do not invent predicates):
-//   - 16 SetState call sites that OR 0xC000 onto face-neighbour states
-//   - Per-axis dirty byte arrays at +0x66d/+0x74d/+0x82d/+0x90d/...
-//   - this+0xf0 batch/generation flag that suppresses neighbour work
-//
-// The "24 loops" reported by afi are hierarchy propagation chains and
-// shared-exit CFG diamonds, not volume iteration. See COMPLETE.md §3.
+// Side-effect order (CONFIRMED §5):
+//   type write → dirty maps → region+0x1f → aux/hierarchy → neighbour region dirty
+//   → neighbour SetState |0xC000 gated by this+0xf0 + bounds
+// Region array is XZ-only (stride 0xa4); Y is inside the column, not a key.
 // ---------------------------------------------------------------------------
 void GridData::SetCell(int x, int y, int z, unsigned char type, unsigned short state) {
     int idx = CoordToIndex(x, y, z);
@@ -137,65 +210,258 @@ void GridData::SetCell(int x, int y, int z, unsigned char type, unsigned short s
     unsigned short oldState = cellStates[idx];
     bool typeChanged = (oldType != type);
 
-    // Type write (full path). State-only path leaves type unchanged (already equal).
     cellTypes[idx] = type;
-
-    // Always run SetState: binary state-only path still reaches the aux-merge
-    // at 0x77ecd when (old^new)&0x3fff==0, and re-enters the full path otherwise.
     SetState(idx, state);
     unsigned short newState = cellStates[idx];
 
     bool bit2000Changed = ((oldState ^ newState) & STATE_BIT_2000) != 0;
     bool bit3c0Changed  = ((oldState ^ newState) & STATE_BIT_3C0) != 0;
-    bool bit4000Changed = ((oldState ^ newState) & STATE_BIT_4000) != 0;
-    bool lowBitsChanged = ((oldState ^ newState) & 0x3fff) != 0;
-    bool stateRelevant = bit2000Changed || bit3c0Changed || bit4000Changed || lowBitsChanged;
+    bool levelChanged   = ((oldState ^ newState) & STATE_LEVEL_MASK) != 0;
+    // Geometry-bearing state: open/facing/upper/attach (low 4 bits + bit3),
+    // door/gate/trapdoor/stairs/lamp/torch orientation. Exclude hierarchy 0x4000/0x8000.
+    bool geomStateChanged = ((oldState ^ newState) & 0x3C0F) != 0;
+    // 0x4000 is hierarchy scheduling only — geometry uses type / fluid bits / level / orient.
+    bool meshRelevant = typeChanged || bit2000Changed || bit3c0Changed || levelChanged || geomStateChanged;
 
-    if (typeChanged || stateRelevant) {
-        // Region dirty (original: region entry +0x1f = 1). Region size 16.
+    if (meshRelevant) {
+        // region[rx,rz] + 0x1f = 1  (XZ column)
         MarkRegionDirty(x, y, z);
         meshesDirty_ = true;
-
-        // Approximate the original per-axis dirty bitmaps (+0x66d/+0x74d/+0x82d)
-        // and the neighbour-region marks that accompany type / 0x2000 / 0x3c0
-        // changes. We do NOT OR 0xC000 onto neighbour states: those SetState
-        // calls are gated by material-table and this+0xf0 tests that remain
-        // PARTIAL (see COMPLETE.md §2, §7).
-        if (typeChanged || bit2000Changed || bit3c0Changed) {
-            static const int offs[6][3] = {
-                {1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}
-            };
-            for (auto& o : offs) {
-                int nx = x + o[0], ny = y + o[1], nz = z + o[2];
-                if (CoordToIndex(nx, ny, nz) >= 0)
-                    MarkRegionDirty(nx, ny, nz);
-            }
+        // Track EXP1 column dirty so SetView can skip saves for untouched strips
+        if (streamingWorld_ && sizeX > 0) {
+            int lxc = x - originX;
+            int lzc = z - originZ;
+            if (lxc >= 0 && lzc >= 0 && lxc < sizeX && lzc < sizeZ)
+                MarkColumnModified(lxc >> 4, lzc >> 4);
         }
-        MarkModifiedRegions();
+
+        // Neighbour region dirty only on X/Z faces of the 16-column (binary XZ regions).
+        // Y is vertical inside the same column — no separate region key.
+        if (typeChanged || bit2000Changed || bit3c0Changed) {
+            int lx = x & 15, lz = z & 15;
+            if (lx == 0)  MarkRegionDirty(x - 1, y, z);
+            if (lx == 15) MarkRegionDirty(x + 1, y, z);
+            if (lz == 0)  MarkRegionDirty(x, y, z - 1);
+            if (lz == 15) MarkRegionDirty(x, y, z + 1);
+        }
+
+        // Light dirty once at edit. Torch radius 15; plain solid/sky only ±1 column.
+        // bit3c0Changed: lava appear/disappear must re-emit (world lava is type 0 + state).
+        if (typeChanged || bit2000Changed || bit3c0Changed) {
+            int emit = 0;
+            if (const Material* m = GetMaterial((int)type)) {
+                int L = (int)(int8_t)m->sizeL();
+                if (L > 0) emit = L;
+            }
+            if (oldType) {
+                if (const Material* m = GetMaterial((int)oldType)) {
+                    int L = (int)(int8_t)m->sizeL();
+                    if (L > 0) emit = L > emit ? L : emit;
+                }
+            }
+            // kiloblocks: lava state → block light 15
+            if (IsLavaFluidState(newState) || IsLavaFluidState(oldState))
+                emit = 15;
+            // Mesh remesh for lit columns happens when light nibbles change
+            // (LightMap::RunUpdate → MarkRegionDirty). Do not pre-dirty ±16
+            // region grid here — that + sync prop was the torch-toggle lag spike.
+            NoteLightDirty(x, y, z, emit > 0 ? 15 : 2);
+        }
+    }
+
+    // Neighbour SetState | 0xC000 — gated by this+0xf0 (batchFlag_).
+    // Binary full-path / state-only reentry when (old^new)&0x3fff != 0 (not 0x4000 alone).
+    // Material predicates PARTIAL — bounds only (Y- requires y>originY).
+    // SetState does NOT mark region dirty — mesh dirty is region+0x1f only.
+    bool lowBitsChanged = ((oldState ^ newState) & 0x3fff) != 0;
+    if (batchFlag_ == 0 && (typeChanged || lowBitsChanged)) {
+        auto orNeighbour = [&](int nx, int ny, int nz) {
+            int nidx = CoordToIndex(nx, ny, nz);
+            if (nidx < 0) return;
+            unsigned short ns = cellStates[nidx];
+            unsigned short merged = (unsigned short)(ns | 0xC000);
+            if (merged != ns)
+                SetState(nidx, merged);
+        };
+        orNeighbour(x - 1, y, z);
+        orNeighbour(x + 1, y, z);
+        if (y > originY)
+            orNeighbour(x, y - 1, z);
+        orNeighbour(x, y + 1, z);
+        orNeighbour(x, y, z - 1);
+        orNeighbour(x, y, z + 1);
     }
 }
 
-void GridData::MarkRegionDirty(int x, int y, int z) {
-    // Region size 16. Origin must match EnsureRegionMeshes / full-build alignment:
-    //   origin = coord & ~15  (two's-complement, works for negatives)
-    // The earlier (v<0 ? v+15 : v)>>4 formula maps e.g. -1 → region 0 while
-    // full-build places cells -16..-1 at origin -16 — mesh key mismatch →
-    // second-chunk edits never replaced the stored RegionMesh (physics ok, view stale).
-    int ox = x & ~15;
-    int oy = y & ~15;
-    int oz = z & ~15;
-    // Store as region indices (origin/16) for compactness; rebuild multiplies back.
-    RegionKey k{ox >> 4, oy >> 4, oz >> 4};
-    for (const auto& d : dirtyRegions_)
-        if (d == k) return;
-    dirtyRegions_.push_back(k);
+// ---------------------------------------------------------------------------
+// Region array (binary +0x80, stride 0xa4) — XZ index only
+// ---------------------------------------------------------------------------
+void GridData::InitRegions() {
+    // Cover world XZ with 16-aligned region cells.
+    int minX = originX & ~15;
+    int minZ = originZ & ~15;
+    int maxX = (originX + sizeX + 15) & ~15;
+    int maxZ = (originZ + sizeZ + 15) & ~15;
+    regionOriginRx_ = minX >> 4;
+    regionOriginRz_ = minZ >> 4;
+    regionCountX_ = (maxX - minX) >> 4;
+    regionCountZ_ = (maxZ - minZ) >> 4;
+    if (regionCountX_ < 1) regionCountX_ = 1;
+    if (regionCountZ_ < 1) regionCountZ_ = 1;
+    regions_.assign((size_t)regionCountX_ * (size_t)regionCountZ_, Region{});
+    for (int rz = 0; rz < regionCountZ_; ++rz) {
+        for (int rx = 0; rx < regionCountX_; ++rx) {
+            Region& r = regions_[(size_t)rz * (size_t)regionCountX_ + (size_t)rx];
+            int wx = (regionOriginRx_ + rx) * 16;
+            int wz = (regionOriginRz_ + rz) * 16;
+            r.Init(wx, 0, wz);
+            r.active() = 1;
+            r.dirty() = 0;
+        }
+    }
+    dirtyRegionIndices_.clear();
+    dirtyRegions_.clear();
+    waterDeadline_ = 0;
+    waterLongDeadline_ = 0;
+    waterClockMs_ = 0;
 }
 
-bool GridData::IsRegionDirty(int rx, int ry, int rz) const {
-    RegionKey k{rx, ry, rz};
-    for (const auto& d : dirtyRegions_)
-        if (d == k) return true;
-    return false;
+GridData::Region* GridData::GetRegionByIndex(int rx, int rz) {
+    int ix = rx - regionOriginRx_;
+    int iz = rz - regionOriginRz_;
+    if (ix < 0 || iz < 0 || ix >= regionCountX_ || iz >= regionCountZ_)
+        return nullptr;
+    return &regions_[(size_t)iz * (size_t)regionCountX_ + (size_t)ix];
+}
+
+GridData::Region* GridData::GetRegionByWorld(int worldX, int worldZ) {
+    int ox = worldX & ~15;
+    int oz = worldZ & ~15;
+    return GetRegionByIndex(ox >> 4, oz >> 4);
+}
+
+const GridData::Region* GridData::GetRegionByWorld(int worldX, int worldZ) const {
+    int ox = worldX & ~15;
+    int oz = worldZ & ~15;
+    int ix = (ox >> 4) - regionOriginRx_;
+    int iz = (oz >> 4) - regionOriginRz_;
+    if (ix < 0 || iz < 0 || ix >= regionCountX_ || iz >= regionCountZ_)
+        return nullptr;
+    return &regions_[(size_t)iz * (size_t)regionCountX_ + (size_t)ix];
+}
+
+void GridData::MarkRegionDirty(int x, int /*y*/, int z) {
+    // Binary: region[rx,rz] + 0x1f = 1. Origin = coord & ~15 (two's-complement).
+    int ox = x & ~15;
+    int oz = z & ~15;
+    int ix = (ox >> 4) - regionOriginRx_;
+    int iz = (oz >> 4) - regionOriginRz_;
+    if (ix < 0 || iz < 0 || ix >= regionCountX_ || iz >= regionCountZ_)
+        return;
+    int flat = iz * regionCountX_ + ix;
+    Region& r = regions_[(size_t)flat];
+    if (r.dirty() != 0) return; // already on sparse list
+    r.dirty() = 1;
+    r.active() = 1;
+    dirtyRegionIndices_.push_back(flat);
+}
+
+bool GridData::IsRegionDirtyWorld(int worldX, int worldZ) const {
+    const Region* r = GetRegionByWorld(worldX, worldZ);
+    return r && r->dirty() != 0;
+}
+
+int GridData::CollectDirtyRegions(int* outOx, int* outOz, int maxOut) const {
+    if (!outOx || !outOz || maxOut <= 0) return 0;
+    int n = 0;
+    for (size_t i = 0; i < dirtyRegionIndices_.size() && n < maxOut; ++i) {
+        int flat = dirtyRegionIndices_[i];
+        if (flat < 0 || (size_t)flat >= regions_.size()) continue;
+        const Region& r = regions_[(size_t)flat];
+        if (r.dirty() == 0) continue;
+        outOx[n] = r.x & ~15;
+        outOz[n] = r.z & ~15;
+        ++n;
+    }
+    return n;
+}
+
+void GridData::NoteLightDirty(int x, int y, int z, int radius) {
+    const int R = radius > 0 ? radius : 2;
+    int x0 = x - R, y0 = y - R, z0 = z - R;
+    int x1 = x + R + 1, y1 = y + R + 1, z1 = z + R + 1;
+    if (!lightDirty_) {
+        lightDirty_ = true;
+        lightDirtyMinX_ = x0; lightDirtyMinY_ = y0; lightDirtyMinZ_ = z0;
+        lightDirtyMaxX_ = x1; lightDirtyMaxY_ = y1; lightDirtyMaxZ_ = z1;
+    } else {
+        if (x0 < lightDirtyMinX_) lightDirtyMinX_ = x0;
+        if (y0 < lightDirtyMinY_) lightDirtyMinY_ = y0;
+        if (z0 < lightDirtyMinZ_) lightDirtyMinZ_ = z0;
+        if (x1 > lightDirtyMaxX_) lightDirtyMaxX_ = x1;
+        if (y1 > lightDirtyMaxY_) lightDirtyMaxY_ = y1;
+        if (z1 > lightDirtyMaxZ_) lightDirtyMaxZ_ = z1;
+    }
+}
+
+bool GridData::ConsumeLightDirty() {
+    bool d = lightDirty_;
+    lightDirty_ = false;
+    return d;
+}
+
+bool GridData::GetLightDirtyAABB(int& minX, int& minY, int& minZ,
+                                 int& maxX, int& maxY, int& maxZ) const {
+    // Valid after ConsumeLightDirty only if we snapshot first — caller should
+    // read AABB before Consume, or we keep last AABB. Keep last bounds always.
+    minX = lightDirtyMinX_; minY = lightDirtyMinY_; minZ = lightDirtyMinZ_;
+    maxX = lightDirtyMaxX_; maxY = lightDirtyMaxY_; maxZ = lightDirtyMaxZ_;
+    return maxX > minX && maxY > minY && maxZ > minZ;
+}
+
+void GridData::ClearRegionDirtyAt(int worldOx, int worldOz) {
+    int ox = worldOx & ~15;
+    int oz = worldOz & ~15;
+    int ix = (ox >> 4) - regionOriginRx_;
+    int iz = (oz >> 4) - regionOriginRz_;
+    if (ix < 0 || iz < 0 || ix >= regionCountX_ || iz >= regionCountZ_)
+        return;
+    int flat = iz * regionCountX_ + ix;
+    regions_[(size_t)flat].dirty() = 0;
+    // Compact sparse list (swap-erase matching flats)
+    for (size_t i = 0; i < dirtyRegionIndices_.size(); ) {
+        if (dirtyRegionIndices_[i] == flat) {
+            dirtyRegionIndices_[i] = dirtyRegionIndices_.back();
+            dirtyRegionIndices_.pop_back();
+        } else {
+            ++i;
+        }
+    }
+}
+
+void GridData::ClearAllRegionDirty() {
+    for (int flat : dirtyRegionIndices_) {
+        if (flat >= 0 && (size_t)flat < regions_.size())
+            regions_[(size_t)flat].dirty() = 0;
+    }
+    dirtyRegionIndices_.clear();
+    dirtyRegions_.clear();
+}
+
+void GridData::SyncHierarchyFromStates() {
+    // After bulk PutCell / FillCells the primary states may carry 0x4000 while
+    // hierarchy maps are zero. Rebuild counts from cellStates so UpdateWater
+    // sees gen-time liquid sources (0xE000 / 0xC3C0).
+    if (cellStates.empty()) return;
+    std::fill(aux4000L0_.begin(), aux4000L0_.end(), 0);
+    std::fill(aux4000L1_.begin(), aux4000L1_.end(), 0);
+    std::fill(aux4000L2_.begin(), aux4000L2_.end(), 0);
+    std::fill(aux4000L3_.begin(), aux4000L3_.end(), 0);
+    const size_t n = cellStates.size();
+    for (size_t i = 0; i < n; ++i) {
+        if (cellStates[i] & STATE_BIT_4000)
+            UpdateHierarchy4000((int)i, true);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -271,8 +537,9 @@ bool GridData::IsUnderwater(const Vector& pos) const {
     int bz = (int)std::floor(pos.z);
     int idx = CoordToIndex(bx, by, bz);
     if (idx < 0) return false;
-    bool fluid = (idx < (int)cellStates.size() && (cellStates[idx] & 0x3fc0) != 0) ||
-                 (cellTypes[idx] == 5);
+    // Binary: fluid = (state & 0x3fc0) != 0. World liquid is type 0 + state;
+    // material id 5 is not a world liquid carrier (blocks.txt S-Index hidden).
+    bool fluid = (idx < (int)cellStates.size() && (cellStates[idx] & 0x3fc0) != 0);
     if (!fluid) return false;
 
     // Surface height matches GetWaterBlockHeight units (0..16): source 14/16,
@@ -280,11 +547,11 @@ bool GridData::IsUnderwater(const Vector& pos) const {
     unsigned short st = (idx < (int)cellStates.size()) ? cellStates[idx] : 0;
     float hFrac = 1.f;
     int above = CoordToIndex(bx, by + 1, bz);
-    bool waterAbove = above >= 0 &&
-        ((above < (int)cellTypes.size() && cellTypes[above] == 5) ||
-         (above < (int)cellStates.size() && (cellStates[above] & 0x3fc0) != 0));
+    bool waterAbove = above >= 0 && above < (int)cellStates.size() &&
+                      (cellStates[above] & 0x3fc0) != 0;
     if (!waterAbove) {
         int level = (int)((st & 0x1c00) >> 10);
+        if ((st & 0xE000) == 0xE000) level = 0;
         int units = (level == 0) ? 0xe : (0xf - 2 * level);
         if (units < 1) units = 1;
         if (units > 16) units = 16;
@@ -292,6 +559,24 @@ bool GridData::IsUnderwater(const Vector& pos) const {
     }
     float surfaceY = (float)by + hFrac;
     return pos.y < surfaceY;
+}
+
+bool GridData::IsLiquidCell(int x, int y, int z) const {
+    int idx = CoordToIndex(x, y, z);
+    if (idx < 0 || idx >= (int)cellStates.size()) return false;
+    return HasLiquidState(cellStates[idx]);
+}
+
+bool GridData::IsWaterFluidCell(int x, int y, int z) const {
+    int idx = CoordToIndex(x, y, z);
+    if (idx < 0 || idx >= (int)cellStates.size()) return false;
+    return IsWaterFluidState(cellStates[idx]);
+}
+
+bool GridData::IsLavaFluidCell(int x, int y, int z) const {
+    int idx = CoordToIndex(x, y, z);
+    if (idx < 0 || idx >= (int)cellStates.size()) return false;
+    return IsLavaFluidState(cellStates[idx]);
 }
 
 // OnLadder @ 0x7b090 — class-3 ladder cells overlapping body AABB.
@@ -328,15 +613,57 @@ static void IndexToWorld(const GridData& g, int cellIndex, int& x, int& y, int& 
 }
 
 void GridData::GetCellSelectionBox(int cellIndex, Vector& outMin, Vector& outMax) {
-    CellAabb boxes[4];
-    int n = GetCellCollisionBoxArray(cellIndex, boxes, 4);
-    if (n <= 0) {
-        int x = 0, y = 0, z = 0;
-        IndexToWorld(*this, cellIndex, x, y, z);
-        outMin = Vector((float)x, (float)y, (float)z);
-        outMax = Vector((float)x + 1.f, (float)y + 1.f, (float)z + 1.f);
+    // Binary GridData::GetCellSelectionBox @ ghidra (local cell units then + world).
+    // BMT 1 / 4 (cross / cane):
+    //   f15=1/16, f16=1, f18=8 (cell center in 1/16 units)
+    //   minXZ = (8 - W) / 16, maxXZ = (W + 8) / 16, minY=0, maxY = H/16
+    //   W=+0x18, H=+0x19 (LoadMaterials). Hitbox from cell bottom, centered XZ.
+    int x = 0, y = 0, z = 0;
+    IndexToWorld(*this, cellIndex, x, y, z);
+    float ox = (float)x, oy = (float)y, oz = (float)z;
+    outMin = Vector(ox, oy, oz);
+    outMax = Vector(ox + 1.f, oy + 1.f, oz + 1.f);
+    if (cellIndex < 0 || cellIndex >= (int)cellTypes.size())
+        return;
+    unsigned char t = cellTypes[cellIndex];
+    if (t == 0) return;
+    const Material* m = GetMaterial((int)t);
+    if (!m) return;
+    uint8_t cls = m->prop01();
+    unsigned short st = (cellIndex < (int)cellStates.size()) ? cellStates[cellIndex] : 0;
+
+    if (cls == 1 || cls == 4) {
+        // Binary @ 0x8f080 (objdump):
+        //   f16=0.5, f18=8.0, f15=0.0625 (1/16)
+        //   minXZ = (8 - W*0.5) * (1/16)
+        //   maxXZ = (W*0.5 + 8) * (1/16)
+        //   maxY  = H * (1/16); minY = 0
+        const float kHalf = 0.5f;
+        const float kCenter = 8.f;
+        const float kInv16 = 0.0625f;
+        float w = (float)m->sizeW();
+        float h = (float)m->sizeH();
+        float minXZ = (kCenter - w * kHalf) * kInv16;
+        float maxXZ = (w * kHalf + kCenter) * kInv16;
+        float maxY = h * kInv16;
+        outMin = Vector(ox + minXZ, oy, oz + minXZ);
+        outMax = Vector(ox + maxXZ, oy + maxY, oz + maxXZ);
         return;
     }
+    if (cls == 0) {
+        int ht = (int)m->height();
+        if (ht <= 0 || ht > 16) ht = 16;
+        float hh = (float)ht * (1.f / 16.f);
+        float y0 = oy, y1 = oy + hh;
+        if (st & 4) { y1 = oy + 1.f; y0 = y1 - hh; }
+        outMin = Vector(ox, y0, oz);
+        outMax = Vector(ox + 1.f, y1, oz + 1.f);
+        return;
+    }
+    // Other classes: union of collision AABBs (stairs/fence/door/…)
+    CellAabb boxes[16];
+    int n = GetCellCollisionBoxArray(cellIndex, boxes, 16);
+    if (n <= 0) return;
     outMin = boxes[0].mn;
     outMax = boxes[0].mx;
     for (int i = 1; i < n; ++i) {
@@ -359,7 +686,9 @@ bool GridData::CellHasCollision(int cellIndex) const {
                t != 12 && t != 13 && t != 14 && t != 17 && t != 18;
     }
     uint8_t cls = m->prop01();
-    if (cls == 1 || cls == 2 || cls == 4) return false;
+    // Binary: material[+0x06] Col gates solid physics. Col==0 → not solid
+    // (plants still have GetCellCollisionBoxArray AABBs for ray/break).
+    if (cls == 2) return false;
     if (!m->col()) return false;
     return true;
 }
@@ -380,9 +709,6 @@ int GridData::GetCellCollisionBoxArray(int cellIndex, CellAabb* out, int maxOut)
         return 1;
     }
     uint8_t cls = m->prop01();
-    if (cls == 1 || cls == 2 || cls == 4) return 0;
-    if (!m->col()) return 0;
-
     unsigned short st = (cellIndex < (int)cellStates.size()) ? cellStates[cellIndex] : 0;
     int n = 0;
     auto push = [&](float x0, float y0, float z0, float x1, float y1, float z1) {
@@ -391,6 +717,91 @@ int GridData::GetCellCollisionBoxArray(int cellIndex, CellAabb* out, int maxOut)
         out[n].mx = Vector(x1, y1, z1);
         ++n;
     };
+
+    // Col==0 classes that still need ray/break AABBs (plants, torch, ladder).
+    if (cls == 1 || cls == 4) {
+        const float kHalf = 0.5f;
+        const float kCenter = 8.f;
+        const float kInv16 = 0.0625f;
+        float w = (float)m->sizeW();
+        float h = (float)m->sizeH();
+        float minXZ = (kCenter - w * kHalf) * kInv16;
+        float maxXZ = (w * kHalf + kCenter) * kInv16;
+        float maxY = h * kInv16;
+        out[0].mn = Vector(ox + minXZ, oy, oz + minXZ);
+        out[0].mx = Vector(ox + maxXZ, oy + maxY, oz + maxXZ);
+        return 1;
+    }
+    // BMT 2 torch — state&7 = binary face (ConfigureState)
+    if (cls == 2) {
+        int face = st & 7;
+        if (face == 0 || face == 2 || face == 3 || face == 5) {
+            const float hw = 1.f / 16.f, inset = 3.f / 16.f;
+            float y0 = oy + 3.f / 16.f, y1 = oy + 13.f / 16.f;
+            if (face == 0)
+                push(ox + inset - hw, y0, oz + 7.f / 16.f,
+                     ox + inset + hw, y1, oz + 9.f / 16.f);
+            else if (face == 3)
+                push(ox + 1.f - inset - hw, y0, oz + 7.f / 16.f,
+                     ox + 1.f - inset + hw, y1, oz + 9.f / 16.f);
+            else if (face == 2)
+                push(ox + 7.f / 16.f, y0, oz + inset - hw,
+                     ox + 9.f / 16.f, y1, oz + inset + hw);
+            else
+                push(ox + 7.f / 16.f, y0, oz + 1.f - inset - hw,
+                     ox + 9.f / 16.f, y1, oz + 1.f - inset + hw);
+        } else if (face == 4) {
+            push(ox + 7.f / 16.f, oy + 6.f / 16.f, oz + 7.f / 16.f,
+                 ox + 9.f / 16.f, oy + 1.f, oz + 9.f / 16.f);
+        } else {
+            push(ox + 7.f / 16.f, oy, oz + 7.f / 16.f,
+                 ox + 9.f / 16.f, oy + 10.f / 16.f, oz + 9.f / 16.f);
+        }
+        return n;
+    }
+    // BMT 3 ladder — thin plane; Col often 0
+    if (cls == 3) {
+        int face = st & 7;
+        float th = 3.f / 16.f;
+        if (face == 0)
+            push(ox, oy, oz, ox + th, oy + 1.f, oz + 1.f);
+        else if (face == 3)
+            push(ox + 1.f - th, oy, oz, ox + 1.f, oy + 1.f, oz + 1.f);
+        else if (face == 2)
+            push(ox, oy, oz, ox + 1.f, oy + 1.f, oz + th);
+        else if (face == 5)
+            push(ox, oy, oz + 1.f - th, ox + 1.f, oy + 1.f, oz + 1.f);
+        else
+            push(ox, oy, oz, ox + th, oy + 1.f, oz + 1.f);
+        return n;
+    }
+
+    // BMT 8 lamp — Col often 0; still need ray/break/activate AABB
+    if (cls == 8) {
+        // Match mesh LampBox128: attach 0 at low-x, 3 at high-x, 2 low-z, 5 high-z
+        int attach = st & 7;
+        int w = (int)m->sizeW(); if (w <= 0) w = 4;
+        int h = (int)m->sizeH(); if (h <= 0) h = 2;
+        if (w > 16) w = 16;
+        if (h > 16) h = 16;
+        int lo = 64 - w * 4, hi = 64 + w * 4; // 1/128 units
+        int b0=lo, b1=lo, b2=lo, b3=hi, b4=hi, b5=hi;
+        switch (attach) {
+            case 0: b0=0; b1=lo; b2=lo; b3=h*8; b4=hi; b5=hi; break;
+            case 1: b1=0; b0=lo; b2=lo; b3=hi; b5=hi; b4=h*8; break;
+            case 2: b2=0; b0=lo; b1=lo; b3=hi; b4=hi; b5=h*8; break;
+            case 3: b3=128; b0=128-h*8; b1=lo; b2=lo; b4=hi; b5=hi; break;
+            case 4: b4=128; b1=128-h*8; b0=lo; b2=lo; b3=hi; b5=hi; break;
+            case 5: b5=128; b2=128-h*8; b0=lo; b1=lo; b3=hi; b4=hi; break;
+            default: break;
+        }
+        const float s = 1.f / 128.f;
+        push(ox + b0*s, oy + b1*s, oz + b2*s,
+             ox + b3*s, oy + b4*s, oz + b5*s);
+        return n;
+    }
+
+    if (!m->col()) return 0;
 
     if (cls == 0) {
         int ht = (int)m->height();
@@ -401,82 +812,312 @@ int GridData::GetCellCollisionBoxArray(int cellIndex, CellAabb* out, int maxOut)
         push(ox, y0, oz, ox + 1.f, y1, oz + 1.f);
         return n;
     }
-    if (cls == 3) {
-        int facing = st & 7;
-        float th = 3.f / 16.f;
-        if (facing == 0) push(ox, oy, oz, ox+1, oy+1, oz+th);
-        else if (facing == 2) push(ox, oy, oz, ox+th, oy+1, oz+1);
-        else if (facing == 3) push(ox+1-th, oy, oz, ox+1, oy+1, oz+1);
-        else push(ox, oy, oz+1-th, ox+1, oy+1, oz+1);
-        return n;
-    }
     if (cls == 5) {
+        // Post: mesh units 48..80 → 6/16..10/16 (binary 0x8ffc0)
         push(ox + 6.f/16.f, oy, oz + 6.f/16.f, ox + 10.f/16.f, oy + 1.f, oz + 10.f/16.f);
+        // Arms toward connectable neighbours (BMT5/9 or full solid BMT0 MBI0 Col BH 0/16)
+        auto can = [&](int nx, int ny, int nz) -> bool {
+            int ni = CoordToIndex(nx, ny, nz);
+            if (ni < 0) return false;
+            const Material* nm = GetMaterial((int)cellTypes[ni]);
+            if (!nm) return false;
+            uint8_t bmt = nm->prop01();
+            if (bmt == 5 || bmt == 9) return true;
+            if (bmt != 0 || nm->prop02() != 0 || !nm->col()) return false;
+            uint8_t bh = nm->height();
+            return bh == 0 || bh == 0x10;
+        };
+        int wx = (int)ox, wy = (int)oy, wz = (int)oz;
+        // Lower + upper rail collision slabs toward each connected side
+        auto arm = [&](float x0, float y0, float z0, float x1, float y1, float z1) {
+            push(x0, y0, z0, x1, y1, z1);
+        };
+        const float p0 = 6.f/16.f, p1 = 10.f/16.f;
+        if (can(wx + 1, wy, wz)) {
+            arm(ox + p1, oy + 6.f/16.f, oz + p0, ox + 1.f, oy + 9.f/16.f, oz + p1);
+            arm(ox + p1, oy + 12.f/16.f, oz + p0, ox + 1.f, oy + 15.f/16.f, oz + p1);
+        }
+        if (can(wx - 1, wy, wz)) {
+            arm(ox, oy + 6.f/16.f, oz + p0, ox + p0, oy + 9.f/16.f, oz + p1);
+            arm(ox, oy + 12.f/16.f, oz + p0, ox + p0, oy + 15.f/16.f, oz + p1);
+        }
+        if (can(wx, wy, wz + 1)) {
+            arm(ox + p0, oy + 6.f/16.f, oz + p1, ox + p1, oy + 9.f/16.f, oz + 1.f);
+            arm(ox + p0, oy + 12.f/16.f, oz + p1, ox + p1, oy + 15.f/16.f, oz + 1.f);
+        }
+        if (can(wx, wy, wz - 1)) {
+            arm(ox + p0, oy + 6.f/16.f, oz, ox + p1, oy + 9.f/16.f, oz + p0);
+            arm(ox + p0, oy + 12.f/16.f, oz, ox + p1, oy + 15.f/16.f, oz + p0);
+        }
         return n;
     }
     if (cls == 6) {
-        int facing = st & 3;
+        // EXPS: decode (st+2)&3 → internal high side 0=+Z 1=−X 2=−Z 3=+X
+        int facing = (st + 2) & 3;
         bool up = (st & 4) != 0;
         float yLow0 = up ? oy + 0.5f : oy;
         float yLow1 = yLow0 + 0.5f;
         float yHigh0 = up ? oy : oy + 0.5f;
         float yHigh1 = yHigh0 + 0.5f;
         push(ox, yLow0, oz, ox + 1.f, yLow1, oz + 1.f);
-        float hx0=ox, hx1=ox+1, hz0=oz, hz1=oz+1;
-        if (facing == 0) hz0 = oz + 0.5f;
-        else if (facing == 1) hz1 = oz + 0.5f;
-        else if (facing == 2) hx0 = ox + 0.5f;
-        else hx1 = ox + 0.5f;
+        float hx0=ox, hx1=ox+1.f, hz0=oz, hz1=oz+1.f;
+        if (facing == 0)      { hz0 = oz + 0.5f; hz1 = oz + 1.f; }
+        else if (facing == 1) { hx0 = ox; hx1 = ox + 0.5f; }
+        else if (facing == 2) { hz0 = oz; hz1 = oz + 0.5f; }
+        else                  { hx0 = ox + 0.5f; hx1 = ox + 1.f; }
         push(hx0, yHigh0, hz0, hx1, yHigh1, hz1);
         return n;
     }
     if (cls == 7) {
-        int facing = st & 3;
-        if (st & 4) facing = (facing + 1) & 3;
+        static const int kDoorFaceBin[16] = {2,3,5,0,2,3,5,0,3,5,0,2,0,2,3,5};
+        int panelBin = kDoorFaceBin[st & 0xf];
         float th = 3.f / 16.f;
-        if (facing == 0) push(ox, oy, oz, ox+1, oy+1, oz+th);
-        else if (facing == 1) push(ox, oy, oz+1-th, ox+1, oy+1, oz+1);
-        else if (facing == 2) push(ox, oy, oz, ox+th, oy+1, oz+1);
-        else push(ox+1-th, oy, oz, ox+1, oy+1, oz+1);
-        return n;
-    }
-    if (cls == 8) {
-        push(ox+4.f/16.f, oy+4.f/16.f, oz+4.f/16.f, ox+12.f/16.f, oy+12.f/16.f, oz+12.f/16.f);
+        if (panelBin == 0) push(ox+1.f-th, oy, oz, ox+1, oy+1, oz+1);
+        else if (panelBin == 3) push(ox, oy, oz, ox+th, oy+1, oz+1);
+        else if (panelBin == 2) push(ox, oy, oz+1.f-th, ox+1, oy+1, oz+1);
+        else if (panelBin == 5) push(ox, oy, oz, ox+1, oy+1, oz+th);
+        else push(ox, oy, oz, ox+1, oy+1, oz+th);
         return n;
     }
     if (cls == 9) {
-        push(ox + 6.f/16.f, oy, oz + 6.f/16.f, ox + 10.f/16.f, oy + 1.f, oz + 10.f/16.f);
-        int facing = st & 3;
-        if (facing <= 1)
-            push(ox, oy + 5.f/16.f, oz + 6.f/16.f, ox+1, oy + 12.f/16.f, oz + 10.f/16.f);
-        else
-            push(ox + 6.f/16.f, oy + 5.f/16.f, oz, ox + 10.f/16.f, oy + 12.f/16.f, oz+1);
+        // Gate collision ≈ mesh boxes (1/16 from 1/128 kiloblocks AddGateFace)
+        auto p128 = [&](int a) { return (float)a / 128.f; };
+        if (!(st & 1)) {
+            // posts ±X
+            push(ox + p128(0x70), oy, oz + p128(0x38), ox + p128(0x80), oy + 1.f, oz + p128(0x48));
+            push(ox + p128(0), oy, oz + p128(0x38), ox + p128(0x10), oy + 1.f, oz + p128(0x48));
+            if (st & 2) {
+                const bool side = (st & 4) != 0;
+                const int a0 = side ? 0x68 : 8, a1 = side ? 0x78 : 0x18;
+                push(ox, oy + p128(0x10), oz + p128(a0), ox + p128(0x10), oy + 1.f, oz + p128(a1));
+                push(ox + p128(0x70), oy + p128(0x10), oz + p128(a0), ox + 1.f, oy + 1.f, oz + p128(a1));
+            } else {
+                // centre bar + rails (not a solid slab)
+                push(ox + p128(0x30), oy + p128(0x20), oz + p128(0x38),
+                     ox + p128(0x50), oy + p128(0x70), oz + p128(0x48));
+                push(ox + p128(0x10), oy + p128(0x10), oz + p128(0x38),
+                     ox + p128(0x70), oy + p128(0x20), oz + p128(0x48));
+                push(ox + p128(0x10), oy + p128(0x70), oz + p128(0x38),
+                     ox + p128(0x70), oy + p128(0x80), oz + p128(0x48));
+            }
+        } else {
+            push(ox + p128(0x38), oy, oz + p128(0x70), ox + p128(0x48), oy + 1.f, oz + 1.f);
+            push(ox + p128(0x38), oy, oz, ox + p128(0x48), oy + 1.f, oz + p128(0x10));
+            if (st & 2) {
+                const bool side = (st & 4) != 0;
+                const int a0 = side ? 0x68 : 8, a1 = side ? 0x78 : 0x18;
+                push(ox + p128(a0), oy + p128(0x10), oz + p128(0x70),
+                     ox + p128(a1), oy + 1.f, oz + 1.f);
+                push(ox + p128(a0), oy + p128(0x10), oz,
+                     ox + p128(a1), oy + 1.f, oz + p128(0x10));
+            } else {
+                push(ox + p128(0x38), oy + p128(0x20), oz + p128(0x30),
+                     ox + p128(0x48), oy + p128(0x70), oz + p128(0x50));
+                push(ox + p128(0x38), oy + p128(0x10), oz + p128(0x10),
+                     ox + p128(0x48), oy + p128(0x20), oz + p128(0x70));
+                push(ox + p128(0x38), oy + p128(0x70), oz + p128(0x10),
+                     ox + p128(0x48), oy + p128(0x80), oz + p128(0x70));
+            }
+        }
         return n;
     }
     if (cls == 10) {
-        int facing = st & 3;
-        bool open = (st & 4) != 0;
+        int facing = (st + 2) & 3;
+        bool open = (st & 8) != 0;
+        bool top = (st & 4) != 0;
         float th = 3.f / 16.f;
         if (!open) {
-            float y0 = (st & 8) ? oy + 13.f/16.f : oy;
+            float y0 = top ? (oy + 1.f - th) : oy;
             push(ox, y0, oz, ox+1, y0 + th, oz+1);
-        } else if (facing == 0) push(ox, oy, oz, ox+1, oy+1, oz+th);
-        else if (facing == 1) push(ox, oy, oz+1-th, ox+1, oy+1, oz+1);
-        else if (facing == 2) push(ox, oy, oz, ox+th, oy+1, oz+1);
-        else push(ox+1-th, oy, oz, ox+1, oy+1, oz+1);
+        } else if (facing == 0) push(ox, oy, oz+1.f-th, ox+1, oy+1, oz+1);
+        else if (facing == 1) push(ox, oy, oz, ox+th, oy+1, oz+1);
+        else if (facing == 2) push(ox, oy, oz, ox+1, oy+1, oz+th);
+        else push(ox+1.f-th, oy, oz, ox+1, oy+1, oz+1);
         return n;
     }
     push(ox, oy, oz, ox+1, oy+1, oz+1);
     return n;
 }
 
-void GridData::ActivateCell(int, const Vector&) {}
+// ActivateCell @ 0xa1a60
+// Gate: type in [0x11, 0x11+0x41]; jumptable type-0x11.
+// Type-swap pairs (state |= 0xC000):
+//   17↔18 torch, 34↔35, 39↔40 furnace, 44↔45
+// Open-bit toggle (state bit 0x08, |= 0xC000) for door/trapdoor/gate paths
+// (types 63,67,75,78… and BMT 7 vertical pair walk).
+bool GridData::ActivateCell(int cellIndex, const Vector* viewDir) {
+    if (cellIndex < 0 || cellIndex >= (int)cellTypes.size())
+        return false;
+    unsigned char type = cellTypes[cellIndex];
+    if (!IsActiveCellType(type))
+        return false;
+
+    unsigned short st = (cellIndex < (int)cellStates.size()) ? cellStates[cellIndex] : 0;
+    int wx = 0, wy = 0, wz = 0;
+    IndexToWorld(*this, cellIndex, wx, wy, wz);
+
+    auto swapType = [&](unsigned char toType) {
+        unsigned short ns = (unsigned short)(st | 0xC000);
+        SetCell(wx, wy, wz, toType, ns);
+        return true;
+    };
+    switch (type) {
+        case 17: return swapType(18); // Torch → Active Torch
+        case 18: return swapType(17);
+        case 34: return swapType(35);
+        case 35: return swapType(34);
+        case 39: return swapType(40); // Furnace ↔ Active Furnace
+        case 40: return swapType(39);
+        case 44: return swapType(45);
+        case 45: return swapType(44);
+        // BMT=8 Small Lamp ↔ Active Small Lamp (blocks.txt 68 / 69)
+        case 68: return swapType(69);
+        case 69: return swapType(68);
+        // Binary/kiloblocks ActivateCell: sponge-like liquid sources
+        // type 70 → water source (state 0xE000), type 81 → lava source (0xC3C0).
+        // If flow can leave downward → pure source; else air then flowing + FindFlow.
+        case 70:
+        case 81: {
+            // kiloblocks ActivateCell 70/81: melts in place to type0+liquid.
+            // can fall down → pure source; else FindFlow nibble | liquid.
+            // NEVER writes the cell below — only this cell becomes liquid.
+            const unsigned short liquid = (type == 70)
+                ? (unsigned short)WATER_SOURCE_STATE   // 0xE000
+                : (unsigned short)LAVA_SOURCE_STATE;   // 0xC3C0
+            int down = IsFlowAllowed(cellIndex, FlowYN);
+            int below = CoordToIndex(wx, wy - 1, wz);
+            bool canFall = (down != 0) &&
+                (wy <= originY || below < 0 ||
+                 (IsFlowAllowed(below, FlowYP) & down) != 0);
+            unsigned short ns;
+            if (canFall) {
+                ns = liquid;
+            } else {
+                // interim clear then flowing (kiloblocks double SetCell)
+                SetCell(wx, wy, wz, 0, 0xC000);
+                ns = (unsigned short)(FindFlow(wx, wy, wz, cellIndex, 7) | liquid);
+            }
+            SetCell(wx, wy, wz, 0, (unsigned short)(ns | STATE_BIT_4000));
+            if (type == 70)
+                SpreadWater(wx, wy, wz, 0);
+            else
+                SpreadLava(wx, wy, wz, 0);
+            return true;
+        }
+        default: break;
+    }
+
+    const Material* mat = GetMaterial((int)type);
+    const uint8_t bmt = mat ? mat->prop01() : 0;
+
+    // Gate BMT9: bit0 = axis, bit1 = open, bit2 = open side (kiloblocks ActivateCell)
+    if (bmt == 9) {
+        // bit1 toggle open; when opening, bit2 = side away from player (kiloblocks)
+        uint16_t tbit = (uint16_t)((st & 2) ? (st & ~2) : (st | 2));
+        uint16_t ns = (uint16_t)(tbit & ~4);
+        if (tbit & 2) {
+            // kiloblocks: v = (axis bit0)? viewDir.x : viewDir.z; if v>=0 set bit2
+            float vx = 0.f, vz = 0.f;
+            if (viewDir) { vx = viewDir->x; vz = viewDir->z; }
+            const float v = (st & 1) ? vx : vz;
+            if (v >= 0.f) ns = (uint16_t)(tbit | 4);
+            else ns = tbit;
+        }
+        ns = (uint16_t)(ns | 0xC000);
+        SetCell(wx, wy, wz, type, ns);
+        // Stacked gates Y±1
+        for (int dy : {+1, -1}) {
+            for (int yy = wy + dy; ; yy += dy) {
+                int nidx = CoordToIndex(wx, yy, wz);
+                if (nidx < 0 || nidx >= (int)cellTypes.size()) break;
+                unsigned char nt = cellTypes[nidx];
+                const Material* nm = GetMaterial((int)nt);
+                if (!nm || nm->prop01() != 9) break;
+                unsigned short os = cellStates[nidx];
+                uint16_t ot = (uint16_t)((os & 2) ? (os & ~2) : (os | 2));
+                uint16_t on = (uint16_t)(ot & ~4);
+                if (ot & 2) on = (uint16_t)(ot | (ns & 4));
+                if (((on ^ ns) & 7) != 0) break;
+                SetCell(wx, yy, wz, nt, (uint16_t)(on | 0xC000));
+            }
+        }
+        return true;
+    }
+
+    // Door BMT7 / trapdoor BMT10: toggle open bit 0x08 (doorToggle)
+    if (bmt == 7 || bmt == 10) {
+        unsigned short newSt = (unsigned short)((st & 0x08) ? (st & ~0x08) : (st | 0x08));
+        newSt = (unsigned short)(newSt | 0xC000);
+        SetCell(wx, wy, wz, type, newSt);
+        if (bmt == 7) {
+            // Vertical door pair: matching panel face before toggle
+            static const int kDoorFaceBin[16] = {2,3,5,0,2,3,5,0,3,5,0,2,0,2,3,5};
+            const int f0 = kDoorFaceBin[st & 0xf];
+            const int f1 = kDoorFaceBin[newSt & 0xf];
+            auto tryPair = [&](int dy) {
+                for (int yy = wy + dy; ; yy += dy) {
+                    int nidx = CoordToIndex(wx, yy, wz);
+                    if (nidx < 0 || nidx >= (int)cellTypes.size()) break;
+                    unsigned char nt = cellTypes[nidx];
+                    const Material* nm = GetMaterial((int)nt);
+                    if (!nm || nm->prop01() != 7) break;
+                    unsigned short os = cellStates[nidx];
+                    if (kDoorFaceBin[os & 0xf] != f0) break;
+                    unsigned short nn = (unsigned short)((os & 0x08) ? (os & ~0x08) : (os | 0x08));
+                    if (kDoorFaceBin[nn & 0xf] != f1) break;
+                    SetCell(wx, yy, wz, nt, (unsigned short)(nn | 0xC000));
+                }
+            };
+            tryPair(+1);
+            tryPair(-1);
+        }
+        return true;
+    }
+
+    // Generic open-bit for any other active type still using bit8
+    unsigned short newSt = (unsigned short)((st & 0x08) ? (st & ~0x08) : (st | 0x08));
+    newSt = (unsigned short)(newSt | 0xC000);
+    SetCell(wx, wy, wz, type, newSt);
+    return true;
+}
+
+bool GridData::IsActiveCellType(unsigned char blockType) const {
+    // Binary IsActiveCell @ 0xa1a20: b = type-0x11; if (b > 0x41) return 0;
+    // else jump table → only 18 entries land on `mov eax,1; ret` (0xa1a58).
+    static const unsigned char kActive[] = {
+        17, 18, 34, 35, 39, 40, 44, 45,
+        67, 68, 69, 70, 71, 78, 79, 80, 81, 82
+    };
+    for (unsigned char t : kActive)
+        if (t == blockType) return true;
+    // BMT 7/8/9/10 also activate via material class (doors / small lamps / gates)
+    const Material* m = GetMaterial((int)blockType);
+    if (m) {
+        uint8_t bmt = m->prop01();
+        if (bmt == 7 || bmt == 8 || bmt == 9 || bmt == 10) return true;
+    }
+    return false;
+}
 
 GridData::LeavesQuality GridData::GetLeavesQuality() const {
     return leavesQuality_; // +0xec
 }
 void GridData::SetLeavesQuality(LeavesQuality q) {
+    // Binary GridData::SetLeavesQuality @ 0x…:
+    //   if (+0xec != q) { +0xec = q; for every region slot: *(region+0x1a)=1; }
+    // Our Region dirty flag is +0x1f; mark every XZ column + sparse dirty list
+    // so EnsureRegionMeshes rebuilds without waiting for SetCell.
+    if (leavesQuality_ == q) return;
     leavesQuality_ = q;
+    for (size_t i = 0; i < regions_.size(); ++i) {
+        Region& r = regions_[i];
+        if (r.dirty() == 0) {
+            r.dirty() = 1;
+            r.active() = 1;
+            dirtyRegionIndices_.push_back((int)i);
+        }
+    }
+    meshesDirty_ = true;
 }
 
 // GridData::Resize @ 0x81fb0 — align bounds to 16, expand/rebind storage
@@ -521,9 +1162,16 @@ bool GridData::Resize(int minX, int minY, int minZ, int maxX, int maxY, int maxZ
     sizeX = (int)(worldMax.x - worldMin.x);
     sizeY = (int)(worldMax.y - worldMin.y);
     sizeZ = (int)(worldMax.z - worldMin.z);
+    // Cap resident size — Resize is for the active window, not the full logical world
+    static const int kMaxResX = 192, kMaxResY = 256, kMaxResZ = 192;
+    if (sizeX > kMaxResX) sizeX = kMaxResX;
+    if (sizeY > kMaxResY) sizeY = kMaxResY;
+    if (sizeZ > kMaxResZ) sizeZ = kMaxResZ;
     if (sizeX < 16) sizeX = 16;
     if (sizeY < 16) sizeY = 16;
     if (sizeZ < 16) sizeZ = 16;
+    sizeX = (sizeX + 15) & ~15;
+    sizeZ = (sizeZ + 15) & ~15;
 
     size_t n = (size_t)sizeX * (size_t)sizeY * (size_t)sizeZ;
     cellTypes.assign(n, 0);
@@ -556,6 +1204,12 @@ bool GridData::Resize(int minX, int minY, int minZ, int maxX, int maxY, int maxZ
             }
         }
     }
+    aux4000L0_.assign((n >> 4) + 1, 0);
+    aux4000L1_.assign((n >> 8) + 1, 0);
+    aux4000L2_.assign((n >> 12) + 1, 0);
+    aux4000L3_.assign((n >> 16) + 1, 0);
+    InitRegions();
+    SyncHierarchyFromStates();
     meshesDirty_ = true;
     return true;
 }
@@ -588,43 +1242,57 @@ void GridData::Restore(const Vector& /*playerPos*/) {
 
 // GridData::InvalidateLighting @ 0x798f0 — zero light map (+0x7c count +0x88) and hierarchy
 void GridData::InvalidateLighting() {
-    // Binary: for i in [0, count): light[i]=0; then clear 4 hierarchy bands at +0x280 / +0x2a8
-    // Host model has no separate light[] yet; mark meshes dirty so mesher rebuilds vertex colors.
+    // Binary InvalidateLighting: zero light[] + hierarchy, UpdateSunRays, UpdateLightMap.
+    // Host: mark every region dirty so EnsureRegionMeshes rebuilds vertex colors from LUT.
+    for (size_t i = 0; i < regions_.size(); ++i) {
+        Region& r = regions_[i];
+        if (r.dirty() == 0) {
+            r.dirty() = 1;
+            r.active() = 1;
+            dirtyRegionIndices_.push_back((int)i);
+        }
+    }
     meshesDirty_ = true;
 }
 
 
 void GridData::Region::Init(int rx, int ry, int rz) {
+    // Binary Region::Init @ 0x9af10: +8/+c/+10 = args; +0/+4 = 0x7fffffff
     x = rx; y = ry; z = rz;
     unknown0 = unknown1 = 0x7fffffff;
+    flag18() = 0;
+    flag19() = 0;
+    active() = 0;
+    dirty() = 0;
 }
-void GridData::Region::Free() {}
+void GridData::Region::Free() {
+    // Binary Region::Free @ 0x9af40: clears +0x18 and releases mesh resources
+    flag18() = 0;
+    flag19() = 0;
+    dirty() = 0;
+    active() = 0;
+}
 
 
 
 unsigned int GridData::EncodeWorldPos(int x, int z) {
-    // Exact recovery from 0xa2300:
-    // if negative: add 15 before sar 4 (arithmetic floor-divide by 16)
-    auto region = [](int v) -> int {
-        int t = v;
-        if (t < 0) t = v + 15;
-        return (t >> 4) + 0x8000;
-    };
-    unsigned int hx = (unsigned int)region(x) << 16;
-    unsigned int hz = (unsigned int)region(z);
-    return hx | hz;
+    // Ghidra @ 0xb2300: param_1=x, param_2=z
+    // return ((z>>4)+0x8000)<<16 | (x>>4)+0x8000  — Z high, X low
+    if (z < 0) z += 15;
+    if (x < 0) x += 15;
+    return (unsigned int)(((z >> 4) + 0x8000) << 16) | (unsigned int)((x >> 4) + 0x8000);
 }
 
 void GridData::DecodeWorldPos(int& x, int& z, unsigned int key) {
-    int rx = (int)((key >> 16) & 0xFFFF) - 0x8000;
-    int rz = (int)(key & 0xFFFF) - 0x8000;
-    x = rx * 16;
-    z = rz * 16;
+    x = (int)((key & 0xffff) - 0x8000) * 16;
+    z = (int)((key >> 16) - 0x8000) * 16;
 }
 
 void GridData::MarkModifiedRegions() {
-    // Original @ 0x7aad0 — walks dirty cells and flags regions
-    meshesDirty_ = true;
+    // Original @ 0x7aad0 — walks dirty cells and flags region entries.
+    // Stub must NOT raise meshesDirty_ alone: that triggered full-world
+    // EnsureRegionMeshes when dirtyRegions_ was empty (constant hitch).
+    // SetCell already MarkRegionDirty + meshesDirty_ for real edits.
 }
 
 void GridData::Invalidate() {
@@ -636,65 +1304,97 @@ void GridData::Invalidate() {
 
 
 // ---------------------------------------------------------------------------
-// FindFirstUsedCell (0x79dd0, 2541 B) — recovered structure
-//
-// Verified from disassembly:
-//   1. Build world AABB from integer bounds (esi+0x10/14/18/1c/48)
-//   2. BoxLineSegIntersect (0xb3520) → entry/exit params (t0,t1) as doubles
-//   3. If miss → return cellIndex = -1
-//   4. Compute entry point = from + t0 * (to-from); floor to cell coords
-//   5. Clamp cell coords to [0, dim-1]
-//   6. DDA step loop:
-//        - Map cell → region (>>4), check region flag at +0x1e
-//        - If region active: linear index, if types[idx] != 0 → HIT
-//        - Step along axis with smallest tMax (classic 3D DDA)
-//   7. Return cellIndex + t
-//
-// Current implementation follows this structure with a simple slab AABB clip
-// in place of the full 2269 B BoxLineSegIntersect, and DDA matching the
-// observed step/clamp/type-check pattern. Region +0x1e flag approximated
-// as "always active" until region array is fully mapped.
 // ---------------------------------------------------------------------------
+// BoxLineSegIntersect @ 0xb3520 — AABB vs segment; writes entry t, exit t, face.
+//
+// Binary face codes written to param_7 (confirmed via pdg + GetAddingPosition
+// jumptable @ 0x99320 → offsets x±1 / y±1 / z±1):
+//   0 = XP (+X face)   3 = XN (−X face)
+//   1 = YP (+Y face)   4 = YN (−Y face)
+//   2 = ZP (+Z face)   5 = ZN (−Z face)
+//
+// Face is the face of the box that the segment *enters* through (tEnter plane).
+// When going +axis, entry is at box min → negative-side face (XN=3, YN=4, ZN=5).
+// When going −axis, entry is at box max → positive-side face (XP=0, YP=1, ZP=2).
+// ---------------------------------------------------------------------------
+static bool BoxLineSegIntersect(const Vector& bmin, const Vector& bmax,
+                                const Vector& from, const Vector& to,
+                                float& outTEnter, float& outTExit, int& outFace) {
+    const float dx = to.x - from.x;
+    const float dy = to.y - from.y;
+    const float dz = to.z - from.z;
+    const float eps = 1e-8f;
+
+    float tEnter = 0.f;
+    float tExit = 1.f;
+    int face = -1;
+
+    auto axis = [&](float p, float d, float mn, float mx, int faceMin, int faceMax) -> bool {
+        if (std::fabs(d) < eps) {
+            return p >= mn && p <= mx;
+        }
+        float inv = 1.f / d;
+        float tA = (mn - p) * inv;
+        float tB = (mx - p) * inv;
+        int fA = faceMin;
+        int fB = faceMax;
+        if (tA > tB) {
+            float tmp = tA; tA = tB; tB = tmp;
+            int tf = fA; fA = fB; fB = tf;
+        }
+        if (tA > tEnter) {
+            tEnter = tA;
+            face = fA;
+        }
+        if (tB < tExit)
+            tExit = tB;
+        return tEnter <= tExit;
+    };
+
+    // X: min plane → face 3 (XN), max plane → face 0 (XP)
+    // Y: min plane → face 4 (YN), max plane → face 1 (YP)
+    // Z: min plane → face 5 (ZN), max plane → face 2 (ZP)
+    if (!axis(from.x, dx, bmin.x, bmax.x, 3, 0)) return false;
+    if (!axis(from.y, dy, bmin.y, bmax.y, 4, 1)) return false;
+    if (!axis(from.z, dz, bmin.z, bmax.z, 5, 2)) return false;
+    if (tExit < 0.f || tEnter > 1.f) return false;
+    if (tEnter < 0.f) tEnter = 0.f;
+    if (face < 0) face = 0;
+
+    outTEnter = tEnter;
+    outTExit = tExit;
+    outFace = face;
+    return true;
+}
+
 static bool ClipRayAABB(const Vector& from, const Vector& to,
                         const Vector& bmin, const Vector& bmax,
                         float& t0, float& t1) {
-    // Slab method (core of BoxLineSegIntersect for axis-aligned box)
-    float dx = to.x - from.x, dy = to.y - from.y, dz = to.z - from.z;
-    t0 = 0.f; t1 = 1.f;
-    auto slab = [&](float p, float d, float minv, float maxv) -> bool {
-        if (std::fabs(d) < 1e-8f) {
-            return p >= minv && p <= maxv;
-        }
-        float inv = 1.f / d;
-        float ta = (minv - p) * inv, tb = (maxv - p) * inv;
-        if (ta > tb) { float tmp = ta; ta = tb; tb = tmp; }
-        if (ta > t0) t0 = ta;
-        if (tb < t1) t1 = tb;
-        return t0 <= t1;
-    };
-    return slab(from.x, dx, bmin.x, bmax.x)
-        && slab(from.y, dy, bmin.y, bmax.y)
-        && slab(from.z, dz, bmin.z, bmax.z)
-        && t1 >= 0.f && t0 <= 1.f;
+    int face = -1;
+    return BoxLineSegIntersect(bmin, bmax, from, to, t0, t1, face);
 }
 
-// Returns true on hit; writes *outT (0..1 along segment) and *outCellIndex
+// FindFirstUsedCell @ 0x79dd0 (2541 B)
+// Binary path on non-air cell:
+//   GetCellCollisionBoxArray → for each AABB BoxLineSegIntersect → keep nearest
+//   then GetCellSelectionBox + BoxLineSegIntersect again for final face/t
+// Face comes from BoxLineSegIntersect, NOT from DDA step axis.
 bool GridData::FindFirstUsedCell(const Vector& from, const Vector& to,
-                                 float& outT, int& outCellIndex) {
+                                 float& outT, int& outCellIndex, int& outFace) {
     outT = 0.f;
     outCellIndex = -1;
+    outFace = -1;
     if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) return false;
 
-    Vector bmin((float)originX, (float)originY, (float)originZ);
-    Vector bmax((float)(originX + sizeX), (float)(originY + sizeY), (float)(originZ + sizeZ));
+    Vector wbmin((float)originX, (float)originY, (float)originZ);
+    Vector wbmax((float)(originX + sizeX), (float)(originY + sizeY), (float)(originZ + sizeZ));
 
     float t0, t1;
-    if (!ClipRayAABB(from, to, bmin, bmax, t0, t1)) return false;
+    if (!ClipRayAABB(from, to, wbmin, wbmax, t0, t1)) return false;
     if (t0 < 0.f) t0 = 0.f;
     if (t1 > 1.f) t1 = 1.f;
 
     float dx = to.x - from.x, dy = to.y - from.y, dz = to.z - from.z;
-    // Entry point
     float ex = from.x + dx * t0;
     float ey = from.y + dy * t0;
     float ez = from.z + dz * t0;
@@ -702,7 +1402,6 @@ bool GridData::FindFirstUsedCell(const Vector& from, const Vector& to,
     int x = (int)std::floor(ex);
     int y = (int)std::floor(ey);
     int z = (int)std::floor(ez);
-    // Clamp to bounds (observed: cmovl dim-1)
     if (x < originX) x = originX;
     if (y < originY) y = originY;
     if (z < originZ) z = originZ;
@@ -717,17 +1416,8 @@ bool GridData::FindFirstUsedCell(const Vector& from, const Vector& to,
     auto frac = [](float v) { return v - std::floor(v); };
     float tMaxX = 1e30f, tMaxY = 1e30f, tMaxZ = 1e30f;
     float tDeltaX = 1e30f, tDeltaY = 1e30f, tDeltaZ = 1e30f;
-    // t along full segment; start at t0
     float t = t0;
     if (stepX != 0) {
-        float inv = 1.f / std::fabs(dx);
-        tDeltaX = inv; // one cell in param space (segment length normalized later)
-        // distance in segment-param to next X plane from entry
-        float next = (stepX > 0) ? (std::floor(ex) + 1.f - ex) : (ex - std::floor(ex));
-        if (stepX < 0 && frac(ex) == 0.f) next = 1.f;
-        tMaxX = t0 + next * inv * (dx != 0 ? std::fabs(dx)/std::fabs(dx) : 0); // simplify
-        // Use absolute param: t increases by (cell_size / |dir|) along segment
-        // dir is (to-from) so |dir_comp| is |dx|; param step = 1/|dx| for 1 cell
         tMaxX = t0 + ((stepX > 0) ? (1.f - frac(ex)) : (frac(ex) > 0 ? frac(ex) : 1.f)) / std::fabs(dx);
         tDeltaX = 1.f / std::fabs(dx);
     }
@@ -740,52 +1430,62 @@ bool GridData::FindFirstUsedCell(const Vector& from, const Vector& to,
         tDeltaZ = 1.f / std::fabs(dz);
     }
 
-    // Binary FindFirstUsedCell @ 0x79dd0: non-air cells call
-    // GetCellCollisionBoxArray; water (and other non-solid) return 0 boxes →
-    // DDA continues. Effect: ray passes through water to the first solid.
-    auto isTraceSolid = [&](int cidx) -> bool {
-        if (cidx < 0 || cidx >= (int)cellTypes.size()) return false;
-        unsigned char t = cellTypes[cidx];
-        if (t == 0) return false;   // air
-        if (t == 5) return false;   // Water — pass through (no collision boxes)
-        // Decorative non-cube (still selectable in some cases; skip for liquid path)
-        if (t == 12 || t == 13 || t == 14) return false; // flowers / mushrooms
-        if (t == 17 || t == 18) return false; // torch
-        return true; // solids, leaves, glass — hittable
-    };
-
-    int face = -1;
+    // Binary: GetCellCollisionBoxArray returns 0 for non-solid → DDA continues.
     for (int i = 0; i < 512 && t <= t1; ++i) {
         int cidx = CoordToIndex(x, y, z);
-        if (cidx >= 0 && isTraceSolid(cidx)) {
-            outT = t;
-            outCellIndex = cidx;
-            return true;
+        if (cidx >= 0 && cidx < (int)cellTypes.size()) {
+            CellAabb boxes[16];
+            int n = GetCellCollisionBoxArray(cidx, boxes, 16);
+            if (n > 0) {
+                float bestT = 1.f;
+                int bestFace = -1;
+                bool any = false;
+                for (int bi = 0; bi < n; ++bi) {
+                    float te = 0.f, tx = 1.f;
+                    int fc = -1;
+                    if (BoxLineSegIntersect(boxes[bi].mn, boxes[bi].mx, from, to, te, tx, fc)) {
+                        if (te < bestT) {
+                            bestT = te;
+                            bestFace = fc;
+                            any = true;
+                        }
+                    }
+                }
+                if (any) {
+                    // Binary: refine with GetCellSelectionBox + BoxLineSegIntersect
+                    Vector smin, smax;
+                    GetCellSelectionBox(cidx, smin, smax);
+                    float te = 0.f, tx = 1.f;
+                    int fc = -1;
+                    if (BoxLineSegIntersect(smin, smax, from, to, te, tx, fc)) {
+                        bestT = te;
+                        bestFace = fc;
+                    }
+                    outT = bestT;
+                    outCellIndex = cidx;
+                    outFace = bestFace;
+                    return true;
+                }
+            }
         }
-        // Step
+        // DDA step (region flag +0x1e approximated as always active)
         if (tMaxX < tMaxY) {
             if (tMaxX < tMaxZ) {
                 t = tMaxX; tMaxX += tDeltaX; x += stepX;
-                face = (stepX > 0) ? 1 : 0;
             } else {
                 t = tMaxZ; tMaxZ += tDeltaZ; z += stepZ;
-                face = (stepZ > 0) ? 5 : 4;
             }
         } else {
             if (tMaxY < tMaxZ) {
                 t = tMaxY; tMaxY += tDeltaY; y += stepY;
-                face = (stepY > 0) ? 3 : 2;
             } else {
                 t = tMaxZ; tMaxZ += tDeltaZ; z += stepZ;
-                face = (stepZ > 0) ? 5 : 4;
             }
         }
-        // Bounds exit
         if (x < originX || y < originY || z < originZ ||
             x >= originX + sizeX || y >= originY + sizeY || z >= originZ + sizeZ)
             break;
     }
-    (void)face;
     return false;
 }
 
@@ -811,9 +1511,13 @@ void GridData::TracePoint(const Vector& from, const Vector& to,
     // Entity-tracer list ownership/registration not yet recovered — empty.
 
     // Path 2: FindFirstUsedCell + IsHidden
+    // Binary TracePoint @ 0x7c050:
+    //   face = local_20[0] from FindFirstUsedCell (BoxLineSegIntersect), written
+    //   to result+0x14. Must NOT re-derive face from look-vector dominant axis.
     float t = 0.f;
     int cellIndex = -1;
-    if (!FindFirstUsedCell(from, to, t, cellIndex)) return;
+    int face = -1;
+    if (!FindFirstUsedCell(from, to, t, cellIndex, face)) return;
     if (cellIndex < 0) return;
 
     // Decode cell coords from index
@@ -829,8 +1533,6 @@ void GridData::TracePoint(const Vector& from, const Vector& to,
         return;
     }
 
-    // Reconstruct face by short backward step from hit (approximate; full face
-    // comes from DDA step axis in FindFirstUsedCell — stored via re-trace below)
     float dx = to.x - from.x, dy = to.y - from.y, dz = to.z - from.z;
     result.hit = true;
     result.cellIndex = cellIndex;
@@ -838,50 +1540,224 @@ void GridData::TracePoint(const Vector& from, const Vector& to,
     result.distance = t;
     result.blockType = cellTypes[cellIndex];
     result.hitPos = Vector(from.x + dx * t, from.y + dy * t, from.z + dz * t);
-
-    // Face: determine from which side we entered by checking neighbor along -dir
-    int face = -1;
-    float ax = std::fabs(dx), ay = std::fabs(dy), az = std::fabs(dz);
-    if (ax >= ay && ax >= az) face = (dx > 0) ? 1 : 0;
-    else if (ay >= ax && ay >= az) face = (dy > 0) ? 3 : 2;
-    else face = (dz > 0) ? 5 : 4;
+    // Binary: *(result+0x14) = face from FindFirstUsedCell / BoxLineSegIntersect
+    // Enum: 0=XP 1=YP 2=ZP 3=XN 4=YN 5=ZN
+    if (face < 0) {
+        // BoxLineSegIntersect default when entry t clamped to 0 (ray origin inside)
+        face = 1; // binary FindFirstUsedCell sets local_20[0]=1 when == -1
+    }
     result.face = face;
 }
 
-// GetAddingPosition (0x99240, 743 B)
-bool GridData::GetAddingPosition(const GridDataTraceResult& tr, unsigned char /*blockType*/,
-                                 int& outCellIndex, unsigned char& outFace) {
-    if (!tr.hit) return false;
-    if (tr.blockType == 0x4c) return false; // binary reject
+// FullHeightBlockVariant @ 0x98f20
+// BMT==0 && height!=0x10: scan materials for height==0x10 with matching UV faces
+// (memcmp Uxp..Uzn and Vxp..Vzn). Returns that full type id when found.
+bool GridData::FullHeightBlockVariant(unsigned char partialType, unsigned char* outFullType) const {
+    if (materials.empty() || partialType >= materials.size()) return false;
+    const Material& src = materials[partialType];
+    if (src.prop01() != 0) return false;
+    if (src.height() == 0x10) return false;
+    for (int i = 1; i < (int)materials.size(); ++i) {
+        const Material& cand = materials[i];
+        if (cand.height() != 0x10) continue;
+        // Binary: memcmp mat+0x0c.. (6 U) and mat+0x12.. (6 V)
+        if (std::memcmp(&cand.raw[0x0c], &src.raw[0x0c], 6) != 0) continue;
+        if (std::memcmp(&cand.raw[0x12], &src.raw[0x12], 6) != 0) continue;
+        if (outFullType) *outFullType = (unsigned char)i;
+        return true;
+    }
+    if (outFullType) *outFullType = partialType;
+    return false;
+}
 
+
+// SAU (+0x05) — binary ConfigureState @ 0x997f0 ONLY consumer of mat[+0x05]:
+//   *sauOut = mat[+0x05];
+//   if (SAU && type∈{0x18,0x19}):  // Sand / Gravel
+//     if (localY < 1 || types[cell - sizeX] != 0) *sauOut = false;
+// EntityPlayer maps sauOut→place mode 2 vs 1; BOTH modes only SetCell at the
+// same index (FixedUpdate / FixedPostUpdate). No FallingSand entity, no SAU
+// tick, no multi-cell settle in this .so (xrefs of mat[+0x05] exhausted).
+
+bool GridData::ComputeSauPlaceFlag(unsigned char blockType, int cellIndex) const {
+    // Binary ConfigureState @ 0x997f0:
+    //   *param_6 = mat[+0x05];
+    //   if (SAU && (type-0x18) < 2) {  // Sand/Gravel only
+    //     y = index → local Y; if (y < 1 || types[index - sizeX] != 0) *param_6 = false;
+    //   }
+    if (materials.empty() || blockType >= materials.size()) return false;
+    if (!materials[blockType].sau()) return false;
+    if (blockType != 0x18 && blockType != 0x19) return true;
+    if (cellIndex < 0 || cellIndex >= (int)cellTypes.size()) return false;
+    int y = (cellIndex / sizeX) % sizeY;
+    if (y < 1) return false; // *param_6 = false
+    int below = cellIndex - sizeX;
+    if (below < 0 || below >= (int)cellTypes.size()) return false;
+    if (cellTypes[below] != 0) return false; // *param_6 = false when support present
+    return true; // unsupported → SAU flag stays
+}
+
+// =============================================================================
+// SELF-MADE EXTENSION — visible SAU fall (NOT in binary .so)
+// -----------------------------------------------------------------------------
+// Binary only sets place mode from SAU flag; both modes SetCell in-place.
+// This extension keeps the same support test (type below == 0 / y>=1) but moves
+// the block ONE cell down per TickSau period so motion is stepwise, not an
+// instant multi-cell teleport.
+// DO NOT strip in binary-cleanup passes unless the user explicitly asks.
+// =============================================================================
+
+void GridData::ScheduleSauCheck(int worldX, int worldY, int worldZ) {
+    int idx = CoordToIndex(worldX, worldY, worldZ);
+    if (idx < 0 || idx >= (int)cellTypes.size()) return;
+    unsigned char t = cellTypes[idx];
+    if (t == 0) return;
+    const Material* mat = GetMaterial((int)t);
+    if (!mat || !mat->sau()) return;
+    if (!ComputeSauPlaceFlag(t, idx)) return;
+    for (int q : sauPending_)
+        if (q == idx) return;
+    sauPending_.push_back(idx);
+}
+
+void GridData::TickSau(int dtMs, int periodMs, int maxSteps) {
+    if (periodMs < 16) periodMs = 16;
+    sauClockMs_ += dtMs;
+    if (sauClockMs_ < sauDeadlineMs_) return;
+    sauDeadlineMs_ = sauClockMs_ + periodMs;
+    if (sauPending_.empty() || maxSteps <= 0) return;
+
+    // Snapshot queue so ScheduleSauCheck during processing only affects next wave
+    std::vector<int> cur = std::move(sauPending_);
+    sauPending_.clear();
+    int steps = 0;
+    for (int idx : cur) {
+        if (steps >= maxSteps) {
+            // defer remainder
+            bool dup = false;
+            for (int q : sauPending_) if (q == idx) { dup = true; break; }
+            if (!dup) sauPending_.push_back(idx);
+            continue;
+        }
+        if (idx < 0 || idx >= (int)cellTypes.size()) continue;
+        unsigned char t = cellTypes[idx];
+        if (t == 0) continue;
+        const Material* mat = GetMaterial((int)t);
+        if (!mat || !mat->sau()) continue;
+        if (!ComputeSauPlaceFlag(t, idx)) continue;
+
+        int lx = idx % sizeX;
+        int ly = (idx / sizeX) % sizeY;
+        int lz = idx / (sizeX * sizeY);
+        int wx = originX + lx, wy = originY + ly, wz = originZ + lz;
+
+        int below = CoordToIndex(wx, wy - 1, wz);
+        if (below < 0) continue; // bottom of world — remain (no void-delete in binary)
+        if (cellTypes[below] != 0) continue;
+
+        unsigned short st = cellStates[idx];
+        SetCell(wx, wy, wz, 0, 0);
+        SetCell(wx, wy - 1, wz, t, st);
+        ++steps;
+
+        // New cell may still be unsupported → schedule next step
+        ScheduleSauCheck(wx, wy - 1, wz);
+        // Column above may have lost support
+        ScheduleSauCheck(wx, wy + 1, wz);
+    }
+}
+
+
+
+// GetAddingPosition @ 0x99240
+// Binary face jumptable (disasm 0x99320 / targets 0x994d0..0x993f8):
+//   face 0 → x+1   face 1 → y+1   face 2 → z+1
+//   face 3 → x−1   face 4 → y−1   face 5 → z−1
+// Slab merge: place BMT0 onto existing BMT0 height<=0xf when
+//   face==1 (YP) and existing is bottom slab (!(state&4)), or
+//   face==4 (YN) and existing is top slab (state&4),
+//   and FullHeightBlockVariant matches → same cell, full type.
+bool GridData::GetAddingPosition(const GridDataTraceResult& tr, unsigned char blockType,
+                                 int& outCellIndex, unsigned char& outFace,
+                                 unsigned char* outType) {
+    if (!tr.hit) return false;
+    if (tr.blockType == 0x4c) return false;
+
+    outFace = (unsigned char)tr.face;
+    if (outType) *outType = blockType;
+
+    int hitIdx = CoordToIndex(tr.cellX, tr.cellY, tr.cellZ);
+    outCellIndex = hitIdx;
+
+    // --- slab merge path (binary GetAddingPosition @ 0x992d2..) ---
+    if (hitIdx >= 0 && hitIdx < (int)cellTypes.size() &&
+        !materials.empty() && blockType < materials.size()) {
+        unsigned char existType = cellTypes[hitIdx];
+        const Material* placeMat = GetMaterial((int)blockType);
+        const Material* existMat = GetMaterial((int)existType);
+        // Binary: place BMT==0 && exist BMT==0 && exist height <= 0xf
+        if (placeMat && existMat &&
+            placeMat->prop01() == 0 && existMat->prop01() == 0 &&
+            existMat->height() <= 0x0f) {
+            unsigned short est = (hitIdx < (int)cellStates.size()) ? cellStates[hitIdx] : 0;
+            bool mergeFace = false;
+            if (tr.face == 1) {
+                // YP: top of bottom slab
+                if ((est & 4) == 0) mergeFace = true;
+            } else if (tr.face == 4) {
+                // YN: bottom of top slab
+                if ((est & 4) != 0) mergeFace = true;
+            }
+            if (mergeFace) {
+                unsigned char fullPlace = 0, fullExist = 0;
+                if (FullHeightBlockVariant(blockType, &fullPlace) &&
+                    FullHeightBlockVariant(existType, &fullExist) &&
+                    fullPlace == fullExist) {
+                    if (outType) *outType = fullPlace;
+                    outCellIndex = hitIdx;
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Binary face → neighbour (jumptable verified via rizin @ 0x99320)
     int x = tr.cellX, y = tr.cellY, z = tr.cellZ;
     switch (tr.face) {
-        case 0: x++; break;
-        case 1: x--; break;
-        case 2: y++; break;
-        case 3: y--; break;
-        case 4: z++; break;
-        case 5: z--; break;
+        case 0: x++; break; // XP
+        case 1: y++; break; // YP
+        case 2: z++; break; // ZP
+        case 3: x--; break; // XN
+        case 4: y--; break; // YN
+        case 5: z--; break; // ZN
         default: break;
     }
     outCellIndex = CoordToIndex(x, y, z);
-    outFace = (unsigned char)tr.face;
     return outCellIndex >= 0;
 }
 
 bool GridData::IsPossibleToAdd(const GridDataTraceResult& tr, unsigned char blockType, int /*flags*/,
                                const Vector* playerPos, const Vector* playerSize) {
-    int idx = -1; unsigned char face = 0;
-    if (!GetAddingPosition(tr, blockType, idx, face)) return false;
+    int idx = -1; unsigned char face = 0; unsigned char placeType = blockType;
+    if (!GetAddingPosition(tr, blockType, idx, face, &placeType)) return false;
     if (idx < 0 || idx >= (int)cellTypes.size()) return false;
-    // Destination must be empty OR replaceable liquid (water). Binary allows
-    // placing into water cells so streams can be blocked / seabed filled.
+
+    // Binary IsPossibleToAdd @ 0x99530: BMT==3 (ladder) rejects face YP(1) / YN(4).
+    if (!materials.empty() && blockType < materials.size() &&
+        materials[blockType].prop01() == 3) {
+        if (tr.face == 1 || tr.face == 4)
+            return false;
+    }
+
+    // Destination empty / liquid, OR same-cell slab merge (placeType is full variant).
     {
         unsigned char dt = cellTypes[idx];
-        bool empty = (dt == 0);
-        bool water = (dt == 5) ||
-                     (idx < (int)cellStates.size() && (cellStates[idx] & 0x3fc0) != 0);
-        if (!empty && !water) return false;
+        unsigned short st = (idx < (int)cellStates.size()) ? cellStates[idx] : 0;
+        // Waterlogged solids (type≠0 + liquid bits) are replaceable like pure liquid
+        bool liquid = HasLiquidState(st);
+        bool empty = (dt == 0 && !liquid);
+        bool slabMerge = (placeType != blockType);
+        if (!empty && !liquid && !slabMerge) return false;
     }
 
     // Entity list walk @ 0x99630: virtual Intersects(cellX,cellY,cellZ) on each entity.
@@ -933,56 +1809,311 @@ int GridData::CellToMtlSelIndex(unsigned char cellType) const {
 //   state 0/1/2/3 based on |look.x| vs |look.z| and signs; bit 0x04 for variants.
 // Special material property bytes at +0x01,+0x05,+0x08 drive liquid/slab paths.
 // GetDirectionMarker, SetLiquidState, FullHeightBlockVariant called for specials.
+// SetLiquidState @ 0x99720 — merge liquid bits into outState when target
+// material has FTW (+0x1c) != 0 and source state carries 0x3FC0.
+// Called from ConfigureState / ConfigureAirState. World cells stay type 0;
+// this only builds the state word (type write is caller's job → 0 for liquids).
+static void SetLiquidStateMerge(GridData& g, unsigned char dstType, unsigned short& outState,
+                                unsigned char srcType, unsigned short srcState) {
+    // kiloblocks SetLiquidState: flowFlags (FTW) gates waterlog into destination mat
+    if (g.materials.empty() || dstType >= g.materials.size()) return;
+    const Material& mat = g.materials[dstType];
+    if (mat.flowFlags() == 0) return;
+    if ((srcState & 0x3fc0) == 0) return;
+    int level = (int)((srcState & 0x1c00) >> 10);
+    int matLvl = (int)mat.raw[0x04]; // waterLevel companion
+    if ((unsigned)matLvl < (unsigned)level) {
+        int a = GridData::MinWaterHeight(mat.raw[0x01], mat.raw[0x03], outState);
+        int b = 0;
+        if (srcType < g.materials.size())
+            b = GridData::MinWaterHeight(g.materials[srcType].raw[0x01],
+                                         g.materials[srcType].raw[0x03], srcState);
+        if (b < a) return;
+    }
+    outState = (unsigned short)(outState | (srcState & 0x3fc0));
+}
+
+// kiloblocks GridDataWater LavaBurns — types destroyed by lava (leave pure liquid)
+bool GridData::LavaBurns(unsigned char type) {
+    switch (type) {
+    case 10: case 13: case 14: case 20: case 26: case 27: case 29: case 37:
+    case 76: case 77: case 85: case 119: case 120: case 121:
+        return true;
+    default:
+        return false;
+    }
+}
+
+void GridData::MergeLiquidFromCell(unsigned char placeType, unsigned short& outState,
+                                   int cellIndex) const {
+    if (cellIndex < 0 || cellIndex >= (int)cellTypes.size()) return;
+    unsigned char srcType = cellTypes[cellIndex];
+    unsigned short srcState = (cellIndex < (int)cellStates.size()) ? cellStates[cellIndex] : 0;
+    SetLiquidStateMerge(*const_cast<GridData*>(this), placeType, outState, srcType, srcState);
+    // Force: fluid dest + place FTW → keep liquid (lone source must not vanish)
+    if (HasLiquidState(srcState) && !materials.empty() && placeType < materials.size()
+        && materials[placeType].flowFlags() != 0 && !HasLiquidState(outState)) {
+        outState = (unsigned short)(outState | (srcState & STATE_LIQUID_ANY));
+    }
+}
+
+void GridData::ScheduleLiquidAfterPlace(int wx, int wy, int wz, unsigned short state) {
+    if (!HasLiquidState(state)) return;
+    int lvl = LiquidLevel(state);
+    if (IsWaterFluidState(state))
+        SpreadWater(wx, wy, wz, lvl);
+    else if (IsLavaFluidState(state))
+        SpreadLava(wx, wy, wz, lvl);
+    int idx = CoordToIndex(wx, wy, wz);
+    if (idx >= 0 && idx < (int)cellStates.size())
+        SetState(idx, (unsigned short)(cellStates[idx] | STATE_BIT_4000));
+}
+
+// Binary facing from look: argmin of {look.x, look.z, -look.x, -look.z}
+// → local_12 in {1, 2, 3, 0} respectively (ConfigureState @ 0x997f0 else-branch).
+static unsigned short BinaryLookFacingXZ(float lx, float lz) {
+    unsigned short face = 1;
+    float best = lx;
+    if (lz < best) { best = lz; face = 2; }
+    if (-lx < best) { best = -lx; face = 3; }
+    if (-lz < best) { face = 0; }
+    return face;
+}
+
+// GetDirectionMarker @ 0x99060 — binary face enum 0=XP 1=YP 2=ZP 3=XN 4=YN 5=ZN.
+// Returns marker codes consumed by ConfigureState (1/4 for slab bit, 0/2/3/5 stairs).
+static int BinaryGetDirectionMarker(const GridDataTraceResult& tr,
+                                    const Material& mat, const Vector& lookDir) {
+    uint8_t bmt = mat.prop01();
+    // Binary: if BMT==0 && height>0xf → -1; elif BMT not in {0,6,10,7} → -1
+    if (bmt == 0) {
+        if (mat.height() > 0x0f) return -1;
+        // pdg: hitY < cellY+eps → (face!=4)*3+1 ; else (face==1)*3+1
+        float cellY = (float)tr.cellY;
+        if (tr.hitPos.y < cellY + 0.5f)
+            return (tr.face != 4) ? 4 : 1; // YN(4)→1 else 4
+        return (tr.face == 1) ? 4 : 1;     // YP(1)→4 else 1
+    }
+    if (bmt == 6 || bmt == 10) {
+        // Same Y half / face tests as BMT0
+        float cellY = (float)tr.cellY;
+        if (tr.hitPos.y < cellY + 0.5f)
+            return (tr.face != 4) ? 4 : 1;
+        return (tr.face == 1) ? 4 : 1;
+    }
+    if (bmt == 7) {
+        // Stairs: binary uses look vs hit cell corner + face equality on 0/2/3/5.
+        // Full look/hit branch recovered in pdg; equality path uses result face.
+        (void)lookDir;
+        return tr.face;
+    }
+    return -1;
+}
+
 unsigned short GridData::ConfigureState(const GridDataTraceResult& tr,
                                         unsigned char blockType,
                                         const Vector& lookDir) {
-    // Liquid source: type 5 (Water). Binary SetLiquidState @ 0x99720 sets
-    // fluid bit 0x2000 and level 0 (source) in bits 10-12. Without this,
-    // placed water has state 0 and is invisible to the fluid simulation.
-    if (blockType == 5 /* Water */) {
-        (void)tr; (void)lookDir;
-        return (unsigned short)(0x2000 | (0 << 10)); // ST_FLUID | level 0
+    // Binary ConfigureState @ 0x997f0 (ghidra). UVR = mat[+0x08].
+    // Branch:
+    //   if (UVR==0 && BMT∉{6,7,10}) → face/trapdoor path; slab bit4 if marker==1
+    //   else → look-based facing 0..3 (UVR≠0 or stairs/door-ish BMT 6/7/10)
+    unsigned short state = 0;
+    if (materials.empty() || blockType >= materials.size())
+        return state;
+    const Material& mat = materials[blockType];
+    const uint8_t bmt = mat.prop01();
+    const uint8_t uvr = mat.uvr();
+    const int marker = BinaryGetDirectionMarker(tr, mat, lookDir);
+    const int face = tr.face; // 0..5 project enum
+
+    // --- Initial face bits for BMT 8 / 2 / 3 (torch / ladder / similar) ---
+    if (bmt == 8 || bmt == 2) {
+        if (face >= 0 && face < 6)
+            state = (unsigned short)(state | (unsigned)face);
+        else
+            state = (unsigned short)(state | 1);
+    } else if (bmt == 3) {
+        if (face >= 0 && face <= 5)
+            state = (unsigned short)(state | (unsigned)face);
+        else
+            state = (unsigned short)(state | 1);
     }
 
-    // Default solid orientation 0-3 from dominant horizontal look axis
-    unsigned short state = 0;
-    float lx = lookDir.x, lz = lookDir.z;
-    float ax = std::fabs(lx), az = std::fabs(lz);
-    if (ax >= az) {
-        state = (lx >= 0.f) ? 0 : 1;
+    const bool useLookFacing =
+        (uvr != 0) || (bmt == 6) || (bmt == 7) || (bmt == 10);
+
+    if (!useLookFacing) {
+        // UVR==0 and not BMT 6/7/10
+        if (bmt == 9) {
+            // Gate: ONLY bit0 = axis (0 posts on ±X / 1 posts on ±Z).
+            // Never write bit1/bit2 here — those are open state (ActivateCell).
+            // kiloblocks ConfigureState gate branch:
+            float lx = lookDir.x, lz = lookDir.z;
+            float mn = (lz < lx) ? lz : lx;
+            unsigned short axis = (lz >= lx) ? 1 : 0;
+            if (-lx < mn) { axis = 1; mn = -lx; }
+            if (-lz < mn) axis = 0;
+            state = axis; // bit0 only
+        }
+        // Slab / partial BMT0: marker==1 → state |= 4
+        if (marker == 1 && bmt == 0 && mat.height() <= 0x0f && mat.height() != 0 &&
+            FullHeightBlockVariant(blockType, nullptr)) {
+            state = (unsigned short)(state | 4);
+        }
     } else {
-        state = (lz >= 0.f) ? 2 : 3;
+        // UVR≠0 OR BMT∈{6,7,10}: encode horizontal facing from player look
+        float lx = lookDir.x, lz = lookDir.z;
+        // BinaryLookFacingXZ matches EXPS file encoding for raw state.
+        // Mesh for stairs/trapdoor decodes with (st+2)&3; UVR table uses st&3 as in
+        // binary — but player look→visual is 180° off for those paths, so write
+        // (look+2)&3 for BMT6/10 and UVR≠0 so placement matches what the player sees
+        // in correct EXPS worlds (world files stay as-is).
+        state = BinaryLookFacingXZ(lx, lz);
+        if (bmt == 6 || bmt == 10 || (bmt == 0 && uvr != 0))
+            state = (unsigned short)((state + 2) & 3);
+        // Equality of marker to the chosen cardinal (decompile bVar7)
+        bool markerMatch = false;
+        // marker from BinaryGetDirectionMarker for door is tr.face in PROJECT
+        // enum (0=+X 1=-X 2=+Y 3=-Y 4=+Z 5=-Z). Binary expect faces:
+        // state0→ZN(5), state1→ZP(2), state2→XN(3), state3→XP(0) in binary.
+        // Convert project hit face → binary for compare.
+        static const int kOurToBin[6] = {0, 3, 1, 4, 2, 5};
+        int markerBin = (marker >= 0 && marker < 6) ? kOurToBin[marker] : marker;
+        // Also accept project-space expect derived from look state:
+        // state 0→our -Z(5), 1→our -X(1), 2→our +Z(4), 3→our +X(0)
+        int expectOur = 5;
+        if (state == 1) expectOur = 1;
+        else if (state == 2) expectOur = 4;
+        else if (state == 3) expectOur = 0;
+        markerMatch = (marker == expectOur);
+
+        if (bmt == 7) {
+            // Hinge / left-right: bit4 when cursor on the "preferred" side of face
+            if (markerMatch)
+                state = (unsigned short)(state | 4);
+            // Additionally: if hit is on Y faces, use hit XZ vs cell center as L/R
+            if (marker == 2 || marker == 3) {
+                float hx = tr.hitPos.x - (float)tr.cellX - 0.5f;
+                float hz = tr.hitPos.z - (float)tr.cellZ - 0.5f;
+                // Sideways offset along face tangent selects hinge (bit4)
+                unsigned short facing = (unsigned short)(state & 3);
+                float side = (facing == 0 || facing == 2) ? hx : hz;
+                if (side > 0.f) state = (unsigned short)(state | 4);
+                else state = (unsigned short)(state & ~4);
+            }
+        } else if (bmt == 10) {
+            if (marker == 1)
+                state = (unsigned short)(state | 4);
+        } else if (bmt == 6) {
+            // stairs: marker path continues to bit4 when marker==1 after face encode
+            if (marker == 1)
+                state = (unsigned short)(state | 4);
+        }
+        // UVR-only BMT0 (furnace/log): state lower bits = facing; no forced bit4 here
+        if (bmt == 0 && marker == 1 && mat.height() <= 0x0f && mat.height() != 0 &&
+            FullHeightBlockVariant(blockType, nullptr)) {
+            state = (unsigned short)(state | 4);
+        }
     }
-    (void)tr;
     return state;
 }
 
 bool GridData::PlaceBlock(const GridDataTraceResult& tr, unsigned char blockType,
-                          const Vector* playerPos, const Vector* playerSize) {
+                          const Vector* playerPos, const Vector* playerSize,
+                          const Vector* playerLook) {
     if (!IsPossibleToAdd(tr, blockType, 0, playerPos, playerSize)) return false;
-    int idx = -1; unsigned char face = 0;
-    GetAddingPosition(tr, blockType, idx, face);
+    int idx = -1; unsigned char face = 0; unsigned char placeType = blockType;
+    GetAddingPosition(tr, blockType, idx, face, &placeType);
     int lx = idx % sizeX;
     int ly = (idx / sizeX) % sizeY;
     int lz = idx / (sizeX * sizeY);
-    // lookDir unknown here — use face as proxy for orientation
+    // Binary ConfigureState uses EntityPlayer look vector, not hit-face normal.
+    // Face enum: 0=XP 1=YP 2=ZP 3=XN 4=YN 5=ZN (fallback only when look absent).
     Vector look(0, 0, 1);
-    if (face == 0 || face == 1) look = Vector(face == 0 ? 1.f : -1.f, 0, 0);
-    else if (face == 4 || face == 5) look = Vector(0, 0, face == 4 ? 1.f : -1.f);
-    unsigned short state = ConfigureState(tr, blockType, look);
-    SetCell(originX + lx, originY + ly, originZ + lz, blockType, state);
+    if (playerLook) {
+        look = *playerLook;
+    } else {
+        if (face == 0) look = Vector(1.f, 0, 0);
+        else if (face == 3) look = Vector(-1.f, 0, 0);
+        else if (face == 2) look = Vector(0, 0, 1.f);
+        else if (face == 5) look = Vector(0, 0, -1.f);
+        else if (face == 1) look = Vector(0, 1.f, 0);
+        else if (face == 4) look = Vector(0, -1.f, 0);
+    }
+
+    // Slab merge → full type (no upper bit; full height block).
+    bool slabMerge = (placeType != blockType);
+    unsigned short state = 0;
+    if (slabMerge) {
+        state = 0;
+    } else {
+        state = ConfigureState(tr, placeType, look);
+    }
+
+    // World liquid is type 0 + state bits. Material row for water in blocks.txt is
+    // index 5 (S-Index 99, not in palette — palette S-Index 5 is Dirt type 7).
+    // kiloblocks EntityPlayer: if (operationType == 5) { type=0; state=0xc3c0; }
+    // 1.3.3 source encoding: WATER_SOURCE_STATE 0xE000 + schedule 0x4000.
+    // Also accept material shape of water row: Col=0, MBI=3, L as int8 -2.
+    unsigned char writeType = placeType;
+    bool placeAsWater = (placeType == 5);
+    if (!placeAsWater && !materials.empty() && placeType < materials.size()) {
+        const Material& pm = materials[placeType];
+        if (pm.col() == 0 && pm.raw[2] == 3 && (int8_t)pm.raw[0x1a] == -2)
+            placeAsWater = true;
+    }
+    if (placeAsWater) {
+        writeType = 0;
+        state = (unsigned short)(WATER_SOURCE_STATE | STATE_BIT_4000);
+    } else {
+        // SetLiquidState merge from destination cell (binary end of ConfigureState)
+        if (idx >= 0)
+            MergeLiquidFromCell(placeType, state, idx);
+        // LavaBurns on place into lava: solid never persists, only pure lava remains
+        if (IsLavaFluidState(state) && LavaBurns(writeType)) {
+            writeType = 0;
+            state = (unsigned short)((state & STATE_LIQUID_ANY) | 0xC000 | STATE_BIT_4000);
+        }
+    }
+    int wx = originX + lx, wy = originY + ly, wz = originZ + lz;
+    SetCell(wx, wy, wz, writeType, state);
+    if (placeAsWater || HasLiquidState(state))
+        ScheduleLiquidAfterPlace(wx, wy, wz, state);
+    // Binary: place at target cell. SELF-MADE: schedule stepwise SAU fall if unsupported.
+    ScheduleSauCheck(wx, wy, wz);
     return true;
+}
+
+// ConfigureAirState @ 0x99af0
+void GridData::ConfigureAirState(int cellIndex, unsigned short& outState) {
+    outState = 0;
+    if (cellIndex < 0 || cellIndex >= (int)cellTypes.size()) {
+        outState = 0xC000;
+        return;
+    }
+    unsigned char srcType = cellTypes[cellIndex];
+    unsigned short srcState = (cellIndex < (int)cellStates.size()) ? cellStates[cellIndex] : 0;
+    // SetLiquidState(dstType=0, …) may OR fluid bits if air row FTW allows
+    SetLiquidStateMerge(*this, 0, outState, srcType, srcState);
+    outState = (unsigned short)(outState | 0xC000);
 }
 
 bool GridData::BreakBlock(const GridDataTraceResult& tr) {
     if (!tr.hit) return false;
-    // Water is not breakable (FindFirstUsedCell already skips water; hard guard).
-    if (tr.blockType == 5) return false;
     int idx = CoordToIndex(tr.cellX, tr.cellY, tr.cellZ);
-    if (idx >= 0 && idx < (int)cellTypes.size() && cellTypes[idx] == 5)
+    // Pure liquid (type 0 + fluid state): not breakable as a block — ray already
+    // skips it; guard if hit somehow lands here.
+    // Pure liquid (type 0 + fluid): not breakable. Waterlogged solids break and
+    // ConfigureAirState keeps residual liquid in the air cell.
+    if (idx >= 0 && idx < (int)cellStates.size() && HasLiquidState(cellStates[idx]) &&
+        idx < (int)cellTypes.size() && cellTypes[idx] == 0)
         return false;
-    // ConfigureAirState (0x99af0) → air + state 0
-    SetCell(tr.cellX, tr.cellY, tr.cellZ, 0, 0);
+    // Binary: ConfigureAirState → type 0 + state (liquid bits | 0xC000)
+    unsigned short airSt = 0;
+    ConfigureAirState(idx, airSt);
+    SetCell(tr.cellX, tr.cellY, tr.cellZ, 0, airSt);
+    // SELF-MADE: block above may be SAU and lose support
+    ScheduleSauCheck(tr.cellX, tr.cellY + 1, tr.cellZ);
     return true;
 }
 
@@ -1120,8 +2251,16 @@ bool GridData::LoadMaterials(const char* path) {
         m.raw[0x18] = (uint8_t)w;
         m.raw[0x19] = (uint8_t)h;
         m.raw[0x1a] = (uint8_t)(l & 0xff);
-        m.raw[0x1b] = (uint8_t)(ftl & 0xff);  // flow perm base
-        m.raw[0x1c] = (uint8_t)(ftw & 0xff);
+        m.raw[0x1b] = (uint8_t)(ftl & 0xff);  // FTL — FlowXP / default
+        m.raw[0x1c] = (uint8_t)(ftw & 0xff);  // FTW — FlowXN
+        // Expand into Y/Z slots so IsFlowAllowed(FlowYN/YP/ZP) sees non-zero
+        // (blocks.txt only has two columns; +0x20 is S-Index — leave untouched)
+        {
+            uint8_t f = m.raw[0x1b] ? m.raw[0x1b] : m.raw[0x1c];
+            m.raw[0x1d] = f; // FlowYP
+            m.raw[0x1e] = f; // FlowYN  — vertical fall
+            m.raw[0x1f] = f; // FlowZP
+        }
 
         // S-Index → +0x20; out of range → 0xffff
         if (sIndex < 0 || sIndex >= (int)materials.size()) {
@@ -1184,66 +2323,123 @@ const Material* GridData::GetMaterial(int type) const {
 //   solid cubes → block (0)
 // Full material+0x1b table load remains open.
 // ---------------------------------------------------------------------------
-// IsFlowAllowedXP @ 0x851a0 (pdg) — canonical; other dirs share structure.
-// perm = materials[type].raw[0x1b + FlowType]
-// Returns 0 or 0x0f (and rare intermediate values for specials).
-// CONFIRMED from rz-ghidra pdg 2026-11-01.
+// ---------------------------------------------------------------------------
+// IsFlowAllowed — kiloblocks GridDataFlow SideFlow (water uses FTW/flowFlags).
+// Returns open mask (0xff full / partial nibble) or 0. Callers use bitwise &.
+// ---------------------------------------------------------------------------
+namespace {
+// Face coverage: 0 = closed, 0xff = open (kiloblocks tables)
+const uint8_t kRoofZN[4] = {0, 255, 255, 255};
+const uint8_t kRoofXN[4] = {255, 255, 255, 0};
+const uint8_t kRoofZP[4] = {255, 255, 0, 255};
+const uint8_t kRoofXP[4] = {255, 0, 255, 255};
+const uint8_t kDoorZN[16] = {255, 255, 0, 255, 255, 255, 0, 255,
+                             255, 0, 255, 255, 255, 255, 255, 0};
+const uint8_t kDoorXN[16] = {255, 0, 255, 255, 255, 0, 255, 255,
+                             0, 255, 255, 255, 255, 255, 0, 255};
+const uint8_t kDoorZP[16] = {0, 255, 255, 255, 0, 255, 255, 255,
+                             255, 255, 255, 0, 255, 0, 255, 255};
+const uint8_t kDoorXP[16] = {255, 255, 255, 0, 255, 255, 255, 0,
+                             255, 255, 0, 255, 0, 255, 255, 255};
+const uint8_t kStairsZN[8] = {0, 192, 195, 3, 0, 48, 60, 12};
+const uint8_t kStairsXN[8] = {3, 195, 192, 0, 12, 60, 48, 0};
+const uint8_t kStairsZP[8] = {195, 192, 0, 3, 60, 48, 0, 12};
+const uint8_t kStairsXP[8] = {3, 0, 192, 195, 12, 0, 48, 60};
+const uint8_t kSlope149020[16] = {0, 225, 255, 135, 0, 120, 255, 30,
+                                  0, 0, 255, 255, 0, 0, 0, 0};
+const uint8_t kSlope149030[16] = {0, 0, 0, 0, 255, 255, 255, 255,
+                                  135, 30, 120, 225, 0, 0, 0, 0};
+const uint8_t kSlope149040[16] = {135, 255, 225, 0, 30, 255, 120, 0,
+                                  0, 255, 255, 0, 0, 0, 0, 0};
+const uint8_t kSlope149050[16] = {255, 225, 0, 135, 255, 120, 0, 30,
+                                  255, 255, 0, 0, 0, 0, 0, 0};
+const uint8_t kSlope149060[16] = {255, 255, 255, 255, 0, 0, 0, 0,
+                                  135, 30, 120, 225, 0, 0, 0, 0};
+const uint8_t kSlope149070[16] = {135, 0, 225, 255, 30, 0, 120, 255,
+                                  255, 0, 0, 255, 0, 0, 0, 0};
+
+inline uint8_t SideFlowHoriz(const Material& m, uint16_t st, int rotOpen,
+                             const uint8_t* stairs, const uint8_t* door,
+                             const uint8_t* roof, const uint8_t* slope) {
+    const uint8_t f = m.flowFlags(); // FTW — water for all axes
+    if (f & 1) {
+        if (!(f & 8)) return 0xff;
+        switch (m.prop01()) { // BMT / meshType
+        case 0: // block / slab
+            if (m.height() <= 7) return 0xff;
+            return (st & 4) ? (uint8_t)0x3c : (uint8_t)0xc3;
+        case 6: return stairs[st & 7];
+        case 7: return door[st & 0xf];
+        case 10:
+            if (!(st & 8)) return 0xff;
+            return roof[st & 3];
+        case 12: return slope[st & 0xf];
+        default: return 0xff;
+        }
+    }
+    if (f & 2) return 0xff;
+    if (!(f & 4)) return 0;
+    return ((st & 3) == rotOpen) ? (uint8_t)0xff : (uint8_t)0;
+}
+
+inline uint8_t SideFlowYP(const Material& m, uint16_t st) {
+    const uint8_t f = m.flowFlags();
+    if (!(f & 1)) return (f & 2) ? 0xff : 0;
+    if (!(f & 8)) return 0xff;
+    switch (m.prop01()) {
+    case 0:
+    case 6: return (st & 4) ? (uint8_t)0 : (uint8_t)0xff;
+    case 10:
+        if (st & 8) return 0xff;
+        return (st & 4) ? (uint8_t)0 : (uint8_t)0xff;
+    case 12: return kSlope149060[st & 0xf];
+    default: return 0xff;
+    }
+}
+
+inline uint8_t SideFlowYN(const Material& m, uint16_t st) {
+    const uint8_t f = m.flowFlags();
+    if (!(f & 1)) return (f & 2) ? 0xff : 0;
+    if (!(f & 8)) return 0xff;
+    switch (m.prop01()) {
+    case 0:
+    case 6: return (st & 4) ? (uint8_t)0xff : (uint8_t)0;
+    case 10:
+        if (st & 8) return 0xff;
+        return (st & 4) ? (uint8_t)0xff : (uint8_t)0;
+    case 12: return kSlope149030[st & 0xf];
+    default: return 0xff;
+    }
+}
+} // namespace
+
 int GridData::IsFlowAllowed(int cellIndex, FlowType flow) const {
     if (cellIndex < 0 || cellIndex >= (int)cellTypes.size()) return 0;
     unsigned char t = cellTypes[cellIndex];
+    unsigned short st = (cellIndex < (int)cellStates.size()) ? cellStates[cellIndex] : 0;
     if (!materials.empty() && t < materials.size()) {
         const Material& mat = materials[t];
-        uint8_t perm = mat.flowPerm((int)flow);
-        uint32_t result = 0x0f;
-        if ((perm & 1) == 0) {
-            // not bit0: check bit1 / bit2 + state
-            if ((perm & 2) == 0) {
-                result = 0;
-                if ((perm & 4) != 0) {
-                    if (cellIndex < (int)cellStates.size() &&
-                        (cellStates[cellIndex] & 3) == 3) {
-                        result = 0x0f;
-                    }
-                }
-            } else {
-                result = 0; // bit1 set → blocked (matches Y-axis inverted path)
-            }
-        } else if ((perm & 8) != 0) {
-            // special prop01 paths (pdg):
-            uint8_t p01 = mat.prop01();
-            unsigned short st = (cellIndex < (int)cellStates.size())
-                                    ? cellStates[cellIndex] : 0;
-            if (p01 == 0) {
-                // if raw[0] > 7 → complex: (-(state&4==0) & ~7) + 0xc
-                if (mat.raw[0] > 7) {
-                    result = ((st & 4) == 0) ? (0xfffffff7u + 0xc) : 0xc;
-                    // simplifies to 4 or 0xc depending on bit; keep 0x0f/0 heuristic
-                    result = ((st & 4) == 0) ? 0x04 : 0x0c;
-                }
-            } else if (p01 == 6) {
-                // table lookup (state & 7) — table address unknown; allow full
-                result = 0x0f;
-            } else if (p01 == 7) {
-                // table lookup (state & 0xf)
-                result = 0x0f;
-            } else if (p01 == 10) {
-                if ((st & 8) != 0) {
-                    // table (state & 3)
-                    result = 0x0f;
-                } else {
-                    result = 0;
-                }
-            } else {
-                result = 0;
-            }
+        switch (flow) {
+        case FlowXP:
+            return (int)SideFlowHoriz(mat, st, 3, kStairsXP, kDoorXP, kRoofXP, kSlope149070);
+        case FlowXN:
+            return (int)SideFlowHoriz(mat, st, 1, kStairsXN, kDoorXN, kRoofXN, kSlope149040);
+        case FlowZP:
+            return (int)SideFlowHoriz(mat, st, 0, kStairsZP, kDoorZP, kRoofZP, kSlope149050);
+        case FlowZN:
+            return (int)SideFlowHoriz(mat, st, 2, kStairsZN, kDoorZN, kRoofZN, kSlope149020);
+        case FlowYP:
+            return (int)SideFlowYP(mat, st);
+        case FlowYN:
+            return (int)SideFlowYN(mat, st);
+        default:
+            return 0;
         }
-        // else (bit0 set, bit3 clear) → 0x0f (already set)
-        return (int)result;
     }
-    // Fallback when material table not loaded
-    if (t == 0 || t == 5 || t == 11) return 0x0f;
-    if (t == 10 || t == 20 || t == 17 || t == 18) return 0x0f;
-    if (t == 12 || t == 13 || t == 14) return 0x0f;
+    // No materials: air / leaves / glass / plants pass
+    if (t == 0 || t == 11) return 0xff;
+    if (t == 10 || t == 20 || t == 17 || t == 18) return 0xff;
+    if (t == 12 || t == 13 || t == 14) return 0xff;
     return 0;
 }
 
@@ -1300,284 +2496,1875 @@ int GridData::MaxWaterHeight(unsigned char matProp01, unsigned char matProp03, u
 //   Horizontal: destination level = srcLevel+1 (if < 8); only into air or
 //   higher-level fluid. Level 7 does not spread horizontally.
 // ---------------------------------------------------------------------------
-void GridData::UpdateWater(int maxSteps) {
-    if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) return;
-    if (maxSteps <= 0) maxSteps = 32;
 
-    static constexpr unsigned char WATER = 5;
-    static constexpr unsigned short ST_LEVEL_MASK = 0x1c00;
-    static constexpr int             ST_LEVEL_SHIFT = 10;
-    static constexpr unsigned short ST_FLUID       = 0x2000;
-    static constexpr unsigned short ST_FLUID_MASK  = 0x3fc0; // empty-fluid test
+// ---------------------------------------------------------------------------
+// Liquid pipeline recovered from Ghidra:
+//   UpdateWaterState @ 0xa1040 → UpdateOneWaterState → queue → Spread*/SetCell
+//   SpreadWater @ 0x9f560 / SpreadLava — mark receive gates only (0x4000) + we
+//   also enqueue SetCell for empty/higher so liquid advances in the same tick
+//   (binary relies on dirty hierarchy revisiting cells; we flush equivalently).
+// ---------------------------------------------------------------------------
 
-    auto getLevel = [&](int idx) -> int {
-        if (idx < 0 || idx >= (int)cellStates.size()) return 7;
-        return (int)((cellStates[idx] & ST_LEVEL_MASK) >> ST_LEVEL_SHIFT);
-    };
-    auto makeWaterState = [](int level) -> unsigned short {
-        if (level < 0) level = 0;
-        if (level > 7) level = 7;
-        return (unsigned short)(ST_FLUID | ((level & 7) << ST_LEVEL_SHIFT));
-    };
-    // material[+0x1c] receive gate (SpreadWater)
-    auto canReceiveFluid = [&](int idx) -> bool {
-        if (idx < 0 || idx >= (int)cellTypes.size()) return false;
-        unsigned char t = cellTypes[idx];
-        if (!materials.empty() && t < materials.size()) {
-            // +0x1c is flowPerm(FlowXN=1) in our layout; binary uses it as
-            // "accepts fluid" flag. Transparent/air/water materials get 0x0f.
-            return materials[t].raw[0x1c] != 0;
-        }
-        // Fallback without table: air / water / glass / leaves
-        return t == 0 || t == WATER || t == 11 || t == 10 || t == 20;
-    };
 
-    struct Cell { int x, y, z; };
-    std::vector<Cell> active;
-    active.reserve(256);
+// ---------------------------------------------------------------------------
+// Liquid pipeline (Ghidra UpdateWaterState / UpdateOneWaterState / Spread*).
+// Fix 2026-11-20: previous version exhausted maxSteps on Spread* so SetCell
+// never flushed → no visible flow; full-volume scan + every source enqueued
+// Spread every frame → multi-second hitches.
+// ---------------------------------------------------------------------------
 
-    // Collect fluid cells (type water, or state has fluid bit)
-    for (int z = 0; z < sizeZ; ++z)
-    for (int y = 0; y < sizeY; ++y)
-    for (int x = 0; x < sizeX; ++x) {
-        int i = x + sizeX * (y + sizeY * z);
-        if (cellTypes[i] == WATER) {
-            active.push_back({originX + x, originY + y, originZ + z});
-        } else if (i < (int)cellStates.size() &&
-                   (cellStates[i] & ST_FLUID) != 0) {
-            active.push_back({originX + x, originY + y, originZ + z});
-        }
-    }
-
-    int steps = 0;
-    bool any = false;
-
-    auto tryPlace = [&](int nx, int ny, int nz, int newLevel, FlowType inflow) -> bool {
-        if (steps >= maxSteps) return false;
-        int ni = CoordToIndex(nx, ny, nz);
-        if (ni < 0) return false;
-        if (!canReceiveFluid(ni)) return false;
-
-        unsigned char nt = cellTypes[ni];
-        unsigned short ns = (ni < (int)cellStates.size()) ? cellStates[ni] : 0;
-        int nLevel = (int)((ns & ST_LEVEL_MASK) >> ST_LEVEL_SHIFT);
-
-        // Empty (no fluid bits) or existing fluid with strictly higher level
-        bool empty = (ns & ST_FLUID_MASK) == 0 && nt == 0;
-        bool replaceHigher = (ns & ST_FLUID) != 0 && nt == WATER && newLevel < nLevel;
-        if (!empty && !replaceHigher) return false;
-
-        // IsFlowAllowed on destination for the inflow direction
-        if (IsFlowAllowed(ni, inflow) == 0) return false;
-
-        // Write via SetCell so region dirty / mesh side-effects fire
-        SetCell(nx, ny, nz, WATER, makeWaterState(newLevel));
-        any = true;
-        ++steps;
-        return true;
-    };
-
-    auto isSolidSupport = [&](int idx) -> bool {
-        // Solid = not air, not water (any level). False-source stands on this.
-        if (idx < 0) return false;
-        unsigned char t = cellTypes[idx];
-        if (t == 0) return false;
-        if (t == WATER) return false;
-        if (idx < (int)cellStates.size() && (cellStates[idx] & ST_FLUID_MASK) != 0)
-            return false;
-        // Non-colliding plants / glass still count as "something under" for source
-        // formation; false-source only needs non-air non-water.
-        return true;
-    };
-    auto isWaterIdx = [&](int idx) -> bool {
-        if (idx < 0) return false;
-        if (cellTypes[idx] == WATER) return true;
-        return idx < (int)cellStates.size() && (cellStates[idx] & ST_FLUID) != 0;
-    };
-
-    for (size_t si = 0; si < active.size() && steps < maxSteps; ++si) {
-        int x = active[si].x, y = active[si].y, z = active[si].z;
-        int selfIdx = CoordToIndex(x, y, z);
-        if (selfIdx < 0) continue;
-        if (cellTypes[selfIdx] != WATER) continue;
-
-        int level = getLevel(selfIdx);
-        int below = CoordToIndex(x, y - 1, z);
-        int above = CoordToIndex(x, y + 1, z);
-        bool waterBelow = isWaterIdx(below);
-        bool solidBelow = isSolidSupport(below);
-        bool waterAbove = isWaterIdx(above);
-        bool trueSource = (level == 0);
-        // False source: vertical column on solid, fed from water above.
-        // level!=0 so it can dry when the feed stops. Horizontal streams that
-        // only sit on solid must NOT be false sources (else level-1 on solid
-        // re-spreads as source → infinite same-level floods).
-        bool falseSource = !trueSource && solidBelow && waterAbove;
-
-        // --- Vertical fall (preferred)
-        // Into air: place with same level. If the cell BELOW the destination is
-        // solid, store max(level,1) so the new cell is a false source, not level 0.
-        // Into higher-level water: replace with our level.
-        if (below >= 0) {
-            unsigned char bt = cellTypes[below];
-            unsigned short bs = (below < (int)cellStates.size()) ? cellStates[below] : 0;
-            bool belowEmpty = (bt == 0 && (bs & ST_FLUID_MASK) == 0);
-            bool belowHigher = (bt == WATER && (bs & ST_FLUID) &&
-                                level < (int)((bs & ST_LEVEL_MASK) >> ST_LEVEL_SHIFT));
-            if (belowEmpty || belowHigher) {
-                if (IsFlowAllowed(below, FlowYN) != 0 || IsFlowAllowed(selfIdx, FlowYN) != 0) {
-                    int placeLvl = level;
-                    if (belowEmpty) {
-                        // If landing directly on solid (world floor of this cell is solid
-                        // — i.e. the empty cell we're filling has solid under it), avoid
-                        // level 0 so it becomes a false source.
-                        int below2 = CoordToIndex(x, y - 2, z);
-                        if (isSolidSupport(below2) && placeLvl == 0)
-                            placeLvl = 1;
-                    }
-                    if (tryPlace(x, y - 1, z, placeLvl, FlowYN))
-                        continue; // prefer fall this tick
-                }
-            }
-        }
-
-        // --- Horizontal spread
-        // Water of ANY level below → no new horizontal streams (level 0 included).
-        // False source (solid below, level!=0): ignore own level → outLevel=1.
-        // Otherwise outLevel = level+1, stop at 7.
-        if (waterBelow)
-            continue;
-
-        int spreadFrom = trueSource || falseSource ? 0 : level;
-        if (spreadFrom >= 7) continue;
-        const int newLevel = spreadFrom + 1;
-        struct Dir { int dx, dz; FlowType ft; };
-        static const Dir dirs[4] = {
-            { 1, 0, FlowXP}, {-1, 0, FlowXN},
-            { 0, 1, FlowZP}, { 0,-1, FlowZN}
-        };
-        for (const auto& d : dirs) {
-            if (steps >= maxSteps) break;
-            tryPlace(x + d.dx, y, z + d.dz, newLevel, d.ft);
-        }
-        (void)waterAbove;
-    }
-
-    // --- New source formation (UpdateOneWaterState)
-    // ≥2 horizontal level-0 neighbours AND support below is either a full solid
-    // block or water with level==0. Air / flowing water below → no new source.
-    if (steps < maxSteps) {
-        for (size_t si = 0; si < active.size() && steps < maxSteps; ++si) {
-            int x = active[si].x, y = active[si].y, z = active[si].z;
-            int selfIdx = CoordToIndex(x, y, z);
-            if (selfIdx < 0 || cellTypes[selfIdx] != WATER) continue;
-            if (getLevel(selfIdx) == 0) continue;
-            int below = CoordToIndex(x, y - 1, z);
-            bool supportOk = isSolidSupport(below) ||
-                             (isWaterIdx(below) && getLevel(below) == 0);
-            if (!supportOk) continue;
-            int sourceNeigh = 0;
-            static const int offs[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};
-            for (auto& o : offs) {
-                int ni = CoordToIndex(x + o[0], y, z + o[1]);
-                if (ni < 0 || cellTypes[ni] != WATER) continue;
-                if (getLevel(ni) == 0) ++sourceNeigh;
-            }
-            if (sourceNeigh >= 2) {
-                SetCell(x, y, z, WATER, makeWaterState(0));
-                any = true;
-                ++steps;
-            }
-        }
-    }
-
-    // Evaporation / dry-out of unsupported flowing water (level > 0):
-    // if a flowing cell has no adjacent water with level <= ownLevel-1 (or source),
-    // and nothing above feeding it, raise level toward 7 then clear.
-    // Budget-limited; runs after spread so newly placed cells are stable one tick.
-    if (steps < maxSteps) {
-        for (size_t si = 0; si < active.size() && steps < maxSteps; ++si) {
-            int x = active[si].x, y = active[si].y, z = active[si].z;
-            int selfIdx = CoordToIndex(x, y, z);
-            if (selfIdx < 0 || cellTypes[selfIdx] != WATER) continue;
-            int level = getLevel(selfIdx);
-            if (level == 0) continue; // source — never evaporate
-
-            bool supported = false;
-            // Supported by water above (any level)
-            int above = CoordToIndex(x, y + 1, z);
-            if (above >= 0 && cellTypes[above] == WATER) supported = true;
-            // Supported by neighbour with strictly lower level (more full)
-            if (!supported) {
-                static const int offs[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};
-                for (auto& o : offs) {
-                    int ni = CoordToIndex(x + o[0], y, z + o[1]);
-                    if (ni < 0 || cellTypes[ni] != WATER) continue;
-                    if (getLevel(ni) < level) { supported = true; break; }
-                }
-            }
-            if (supported) continue;
-
-            // Dry one step
-            if (level >= 7) {
-                SetCell(x, y, z, 0, 0); // fully dry → air
-            } else {
-                SetCell(x, y, z, WATER, makeWaterState(level + 1));
-            }
-            any = true;
-            ++steps;
-        }
-    }
-
-    if (any) MarkModifiedRegions();
+void GridData::QueueLiquidCmd(int x, int y, int z, unsigned char type, unsigned short state) {
+    LiquidCmd c;
+    c.x = x; c.y = y; c.z = z;
+    c.type = type;
+    c.state = state;
+    liquidQueue_.push_back(c);
 }
 
-// Save one 16×full-height×16 column strip keyed by EncodeWorldPos
-// Original SaveChunk @ 0xa25d0 — writes region key + cell payload
+void GridData::FlushLiquidQueue(int& stepsLeft) {
+    // PRIORITY: apply all SetCell first, then Spread*. Otherwise budget dies on
+    // Spread and liquid never materializes (observed: no flow + lag).
+    std::vector<LiquidCmd> spreads;
+    spreads.reserve(liquidQueue_.size());
+    size_t i = 0;
+    while (i < liquidQueue_.size() && stepsLeft > 0) {
+        LiquidCmd c = liquidQueue_[i++];
+        if (c.type == 0xFE || c.type == 0xFF) {
+            spreads.push_back(c);
+            continue;
+        }
+        int idx = CoordToIndex(c.x, c.y, c.z);
+        if (idx >= 0) {
+            // Always apply — liquid level / fluid bits / clear must not be skipped.
+            // (Previous 0x3fff mask ignored 0xC000 and could drop updates.)
+            SetCell(c.x, c.y, c.z, c.type, c.state);
+            --stepsLeft;
+        }
+    }
+    // leftover unprocessed stay; clear processed+spreads handling
+    liquidQueue_.clear();
+    for (size_t s = 0; s < spreads.size() && stepsLeft > 0; ++s) {
+        const LiquidCmd& c = spreads[s];
+        if (c.type == 0xFE)
+            SpreadWater(c.x, c.y, c.z, (int)c.state);
+        else
+            SpreadLava(c.x, c.y, c.z, (int)c.state);
+        --stepsLeft;
+    }
+    // SetCells enqueued by Spread* — apply immediately within remaining budget
+    if (!liquidQueue_.empty() && stepsLeft > 0) {
+        std::vector<LiquidCmd> nested = std::move(liquidQueue_);
+        liquidQueue_.clear();
+        for (size_t n = 0; n < nested.size() && stepsLeft > 0; ++n) {
+            const LiquidCmd& c = nested[n];
+            if (c.type == 0xFE || c.type == 0xFF) {
+                liquidQueue_.push_back(c); // defer further spreads to next tick
+                continue;
+            }
+            int idx = CoordToIndex(c.x, c.y, c.z);
+            if (idx < 0) continue;
+            unsigned char ot = cellTypes[idx];
+            unsigned short os = cellStates[idx];
+            if (ot != c.type || ((os ^ c.state) & 0x3fff) != 0) {
+                SetCell(c.x, c.y, c.z, c.type, c.state);
+                --stepsLeft;
+            }
+        }
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Liquid pipeline — faithful to binary UpdateWaterState / SpreadWater /
+// GetWaterBlockHeight / GetWaterFlowDirection / FindFlow (Ghidra + kiloblocks).
+// World liquid = type 0 + state bits. Type 5 is NOT a world liquid carrier.
+// ---------------------------------------------------------------------------
+
+bool GridData::WaterThresholdTest(int fromIdx, int toIdx, int levelHint) const {
+    // kiloblocks: if (level <= mt.waterLevel) return true;
+    // else MinWaterHeight(to) <= MinWaterHeight(from)
+    if (fromIdx < 0 || toIdx < 0) return true;
+    if (fromIdx >= (int)cellTypes.size() || toIdx >= (int)cellTypes.size()) return true;
+    if (materials.empty()) return true;
+    unsigned char tTo = cellTypes[toIdx];
+    unsigned char tFrom = cellTypes[fromIdx];
+    if (tTo >= materials.size() || tFrom >= materials.size()) return true;
+    const Material& mTo = materials[tTo];
+    const Material& mFrom = materials[tFrom];
+    int waterLevel = (int)mTo.raw[4];
+    if (levelHint <= waterLevel) return true;
+    unsigned short stTo = cellStates[toIdx];
+    unsigned short stFrom = cellStates[fromIdx];
+    int hTo = MinWaterHeight(mTo.raw[1], mTo.raw[3], stTo);
+    int hFrom = MinWaterHeight(mFrom.raw[1], mFrom.raw[3], stFrom);
+    return hTo <= hFrom;
+}
+
+unsigned short GridData::FindFlow(int x, int y, int z, int cellIdx, int maxDepth) {
+    // kiloblocks FindFlow — BFS; fall test = floor of current cell (YN/YP on cur-sy)
+    if (maxDepth <= 0 || y <= originY) return 0;
+    if (maxDepth > 7) maxDepth = 7;
+    const int base = 7 - maxDepth;
+    const int w = maxDepth * 2 + 1;
+    const int area = w * w;
+    std::vector<int> queue((size_t)area);
+    std::vector<uint8_t> qx((size_t)area), qz((size_t)area);
+    std::vector<signed char> dist((size_t)area, -1);
+    std::vector<uint8_t> dir((size_t)area, 0);
+
+    int index = cellIdx;
+    if (index < 0) index = CoordToIndex(x, y, z);
+    if (index < 0) return 0;
+
+    int cx = maxDepth, cz = maxDepth;
+    queue[0] = index;
+    qx[0] = qz[0] = (uint8_t)maxDepth;
+    dist[maxDepth * w + maxDepth] = 0;
+    dir[maxDepth * w + maxDepth] = 0;
+    int count = 1, head = 0, best = maxDepth;
+    unsigned result = 0;
+    int cur = index;
+
+    auto atXP = [&](int wx, int wz) { return wx >= originX + sizeX - 1; };
+    auto atXN = [&](int wx, int wz) { (void)wz; return wx <= originX; };
+    auto atZP = [&](int wx, int wz) { (void)wx; return wz >= originZ + sizeZ - 1; };
+    auto atZN = [&](int wx, int wz) { (void)wx; return wz <= originZ; };
+
+    for (;;) {
+        const int cell = cz * w + cx;
+        const int d = dist[cell];
+        int below = CoordToIndex(x + (cx - maxDepth), y - 1, z + (cz - maxDepth));
+        bool canFall = false;
+        if (below >= 0) {
+            // kiloblocks: IsFlowAllowedYN(cur) & IsFlowAllowedYP(cur - sx_)
+            canFall = (IsFlowAllowed(cur, FlowYN) & IsFlowAllowed(below, FlowYP)) != 0;
+        } else if (y + (/*relative*/0) <= originY) {
+            canFall = false;
+        }
+        if (d < best) {
+            if (d > 0 && canFall) {
+                result = (unsigned)dir[cell] << 6;
+                best = d;
+            } else if (!canFall) {
+                int wx = x + (cx - maxDepth);
+                int wz = z + (cz - maxDepth);
+                auto tryVisit = [&](int ncell, int n, int nx, int nz, uint8_t bit) {
+                    if (n < 0 || n >= (int)cellStates.size()) return;
+                    if (dist[ncell] >= 0) return;
+                    unsigned short s2 = cellStates[n];
+                    if ((s2 & STATE_LIQUID_ANY) != 0 && (s2 & STATE_LEVEL_MASK) == 0) return;
+                    FlowType outF = FlowXP, inF = FlowXN;
+                    int ndx = nx - cx, ndz = nz - cz;
+                    if (ndx > 0) { outF = FlowXP; inF = FlowXN; }
+                    else if (ndx < 0) { outF = FlowXN; inF = FlowXP; }
+                    else if (ndz > 0) { outF = FlowZP; inF = FlowZN; }
+                    else { outF = FlowZN; inF = FlowZP; }
+                    if ((IsFlowAllowed(cur, outF) & IsFlowAllowed(n, inF)) == 0) return;
+                    if (!WaterThresholdTest(cur, n, d + base)) return;
+                    // only enqueue if empty or non-source liquid (same gate as outer if)
+                    if ((s2 & STATE_LIQUID_ANY) != 0 && (s2 & STATE_LEVEL_MASK) == 0) return;
+                    dist[ncell] = (signed char)(d + 1);
+                    dir[ncell] = (uint8_t)(bit | dir[cell]);
+                    queue[count] = n;
+                    qx[count] = (uint8_t)nx;
+                    qz[count] = (uint8_t)nz;
+                    ++count;
+                };
+                if (!atXP(wx, wz) && dist[cell + 1] < 0) {
+                    int n = CoordToIndex(wx + 1, y, wz);
+                    unsigned short s2 = n >= 0 ? cellStates[n] : 0xffff;
+                    if (n >= 0 && ((s2 & STATE_LIQUID_ANY) == 0 || (s2 & STATE_LEVEL_MASK) != 0))
+                        tryVisit(cell + 1, n, cx + 1, cz, (uint8_t)(maxDepth <= cx ? 1 : 0));
+                }
+                if (!atZP(wx, wz) && dist[cell + w] < 0) {
+                    int n = CoordToIndex(wx, y, wz + 1);
+                    unsigned short s2 = n >= 0 ? cellStates[n] : 0xffff;
+                    if (n >= 0 && ((s2 & STATE_LIQUID_ANY) == 0 || (s2 & STATE_LEVEL_MASK) != 0))
+                        tryVisit(cell + w, n, cx, cz + 1, (uint8_t)((maxDepth <= cz) ? 2 : 0));
+                }
+                if (!atXN(wx, wz) && cell >= 1 && dist[cell - 1] < 0) {
+                    int n = CoordToIndex(wx - 1, y, wz);
+                    unsigned short s2 = n >= 0 ? cellStates[n] : 0xffff;
+                    if (n >= 0 && ((s2 & STATE_LIQUID_ANY) == 0 || (s2 & STATE_LEVEL_MASK) != 0))
+                        tryVisit(cell - 1, n, cx - 1, cz, (uint8_t)((cx <= maxDepth) ? 4 : 0));
+                }
+                if (!atZN(wx, wz) && cell >= w && dist[cell - w] < 0) {
+                    int n = CoordToIndex(wx, y, wz - 1);
+                    unsigned short s2 = n >= 0 ? cellStates[n] : 0xffff;
+                    if (n >= 0 && ((s2 & STATE_LIQUID_ANY) == 0 || (s2 & STATE_LEVEL_MASK) != 0))
+                        tryVisit(cell - w, n, cx, cz - 1, (uint8_t)((cz <= maxDepth) ? 8 : 0));
+                }
+            }
+            if (count <= head + 1) return (unsigned short)result;
+        } else {
+            if (d == best && canFall)
+                result |= (unsigned)dir[cell] << 6;
+            if (count <= head + 1) return (unsigned short)result;
+        }
+        ++head;
+        if (head >= count) return (unsigned short)result;
+        cx = qx[head];
+        cur = queue[head];
+        cz = qz[head];
+    }
+}
+
+int GridData::GetWaterBlockHeight(int x, int y, int z, int dx, int dz) const {
+    // kiloblocks GetWaterBlockHeight: center = (x,y,z); dx,dz select corner neighbours.
+    // Return flag + h*8 in 0..0x80 (0x80 = full cell covered from above).
+    const int index = CoordToIndex(x, y, z);
+    if (index < 0 || index >= (int)cellStates.size()) return 0;
+    const unsigned short st = cellStates[index];
+    bool lava = false;
+    if ((st & STATE_BIT_2000) == 0) {
+        if ((st & STATE_BIT_3C0) == 0) return 0;
+        lava = true;
+    }
+
+    // covered by same liquid above
+    {
+        int above = CoordToIndex(x, y + 1, z);
+        if (above >= 0) {
+            unsigned short ast = cellStates[above];
+            bool same = lava
+                ? ((ast & STATE_BIT_3C0) != 0 && (ast & STATE_BIT_2000) == 0)
+                : ((ast & STATE_BIT_2000) != 0);
+            if (same && (IsFlowAllowed(index, FlowYP) & IsFlowAllowed(above, FlowYN)) != 0)
+                return 0x80;
+        }
+    }
+
+    int sum = 14;
+    unsigned floorH = 14;
+    const int level = LiquidLevel(st);
+    if (level != 0) {
+        floorH = 0;
+        sum = 15 - level * 2;
+    }
+    int flag = 0;
+    unsigned own = 0;
+    if (!materials.empty() && index < (int)cellTypes.size()) {
+        unsigned char ty = cellTypes[index];
+        if (ty < materials.size())
+            own = (unsigned)MinWaterHeight(materials[ty].raw[1], materials[ty].raw[3], st);
+    }
+    if (floorH < own) {
+        flag = 2;
+        floorH = own;
+    }
+
+    auto isSameLiq = [&](unsigned short s) -> bool {
+        if (lava) return (s & STATE_BIT_3C0) != 0 && (s & STATE_BIT_2000) == 0;
+        return (s & STATE_BIT_2000) != 0;
+    };
+    auto minHAt = [&](int c, unsigned short s) -> unsigned {
+        if (materials.empty() || c < 0 || c >= (int)cellTypes.size()) return 0;
+        unsigned char ty = cellTypes[c];
+        if (ty >= materials.size()) return 0;
+        return (unsigned)MinWaterHeight(materials[ty].raw[1], materials[ty].raw[3], s);
+    };
+    auto visit = [&](int c) -> bool {
+        if (c < 0 || c >= (int)cellStates.size()) return false;
+        unsigned short s = cellStates[c];
+        if (!isSameLiq(s)) return minHAt(c, s) == 0;
+        int l = LiquidLevel(s);
+        int h = (l == 0) ? 14 : (15 - l * 2);
+        if (l == 0 && floorH < 14) floorH = 14;
+        sum += h;
+        unsigned mh = minHAt(c, s);
+        if (floorH < mh) {
+            flag = 2;
+            floorH = mh;
+        }
+        return true;
+    };
+    auto flowX = [&](int a, int b, int dir) -> bool {
+        if (a < 0 || b < 0) return false;
+        return dir > 0
+            ? (IsFlowAllowed(a, FlowXP) & IsFlowAllowed(b, FlowXN)) != 0
+            : (IsFlowAllowed(a, FlowXN) & IsFlowAllowed(b, FlowXP)) != 0;
+    };
+    auto flowZ = [&](int a, int b, int dir) -> bool {
+        if (a < 0 || b < 0) return false;
+        return dir > 0
+            ? (IsFlowAllowed(a, FlowZP) & IsFlowAllowed(b, FlowZN)) != 0
+            : (IsFlowAllowed(a, FlowZN) & IsFlowAllowed(b, FlowZP)) != 0;
+    };
+
+    const bool atXP = (x >= originX + sizeX - 1);
+    const bool atXN = (x <= originX);
+    const bool atZP = (z >= originZ + sizeZ - 1);
+    const bool atZN = (z <= originZ);
+    const bool xStep = dx != 0 && !(dx > 0 ? atXP : atXN);
+    const bool zStep = dz != 0 && !(dz > 0 ? atZP : atZN);
+    const int x1 = dx > 0 ? x + 1 : x - 1;
+    const int z1 = dz > 0 ? z + 1 : z - 1;
+    const int i10 = xStep ? CoordToIndex(x1, y, z) : -1;
+    const int i01 = zStep ? CoordToIndex(x, y, z1) : -1;
+    const int i11 = (xStep && zStep) ? CoordToIndex(x1, y, z1) : -1;
+
+    int count = 1;
+    bool done = false;
+    if (xStep && flowX(index, i10, dx) && visit(i10)) {
+        count = 2;
+        if (!zStep) {
+            done = true;
+        } else if (flowZ(i10, i11, dz) && visit(i11)) {
+            if (flowX(i11, i01, -dx) && visit(i01)) {
+                count = 4;
+                done = true;
+            } else {
+                count = 3;
+            }
+        }
+    }
+    if (!done && zStep && flowZ(index, i01, dz) && visit(i01)) {
+        const int base = count;
+        count = base + 1;
+        if (count != 4 && xStep && flowX(i01, i11, dx) && visit(i11)) {
+            count = base + 2;
+            if (count == 3) {
+                if (flowZ(i11, i10, -dz) && visit(i10)) count = 4;
+            }
+        }
+    }
+
+    int h = sum / count;
+    if (h < (int)floorH) h = (int)floorH;
+    if (h < 14) {
+        if (floorH == 0) flag = 2;
+    } else {
+        flag = 0;
+    }
+    return flag + h * 8;
+}
+
+
+static const int8_t kFlowDirection[25] = {
+    10, 11, 12, 13, 14,
+     9, 10, 12, 14, 15,
+     8,  8, -1,  0,  0,
+     7,  6,  4,  2,  1,
+     6,  5,  4,  3,  2
+};
+static const float kFlowVector[16][2] = {
+    { 1.0f, 0.0f }, { 0.92388f, 0.382683f }, { 0.707107f, 0.707107f },
+    { 0.382683f, 0.92388f }, { 0.0f, 1.0f }, { -0.382684f, 0.92388f },
+    { -0.707107f, 0.707107f }, { -0.92388f, 0.382683f }, { -1.0f, 0.0f },
+    { -0.92388f, -0.382683f }, { -0.707107f, -0.707107f }, { -0.382683f, -0.92388f },
+    { 0.0f, -1.0f }, { 0.382684f, -0.923879f }, { 0.707107f, -0.707107f },
+    { 0.92388f, -0.382683f }
+};
+
+int GridData::GetWaterFlowDirection(int x, int y, int z) const {
+    int index = CoordToIndex(x, y, z);
+    if (index < 0) return -1;
+    unsigned short st = cellStates[index];
+    if ((st & STATE_LIQUID_ANY) == 0) return -1;
+    unsigned level = (st & STATE_LEVEL_MASK) >> STATE_LEVEL_SHIFT;
+    bool isWater = (st & STATE_BIT_2000) != 0;
+    auto cmp = [&](int n) -> int {
+        unsigned l = (cellStates[n] & STATE_LEVEL_MASK) >> STATE_LEVEL_SHIFT;
+        return (int)(level < l) - (int)(l < level);
+    };
+    auto sameLiq = [&](unsigned short s) -> bool {
+        if (isWater) return (s & STATE_BIT_2000) != 0;
+        return (s & STATE_BIT_3C0) != 0 && (s & STATE_BIT_2000) == 0;
+    };
+    int fx = 2, fz = 2;
+    auto tryDir = [&](int nx, int nz, FlowType outF, FlowType inF, int& axis) {
+        int n = CoordToIndex(nx, y, nz);
+        if (n < 0) return;
+        if ((IsFlowAllowed(index, outF) & IsFlowAllowed(n, inF)) == 0) return;
+        if (!sameLiq(cellStates[n])) return;
+        axis = cmp(n) + 2; // for +dirs; for -dirs we subtract below
+    };
+    // +X
+    {
+        int n = CoordToIndex(x + 1, y, z);
+        if (n >= 0 && (IsFlowAllowed(index, FlowXP) & IsFlowAllowed(n, FlowXN)) && sameLiq(cellStates[n]))
+            fx = cmp(n) + 2;
+    }
+    // +Z
+    {
+        int n = CoordToIndex(x, y, z + 1);
+        if (n >= 0 && (IsFlowAllowed(index, FlowZP) & IsFlowAllowed(n, FlowZN)) && sameLiq(cellStates[n]))
+            fz = cmp(n) + 2;
+    }
+    // -X
+    {
+        int n = CoordToIndex(x - 1, y, z);
+        if (n >= 0 && (IsFlowAllowed(index, FlowXN) & IsFlowAllowed(n, FlowXP)) && sameLiq(cellStates[n]))
+            fx -= cmp(n);
+    }
+    // -Z
+    {
+        int n = CoordToIndex(x, y, z - 1);
+        if (n >= 0 && (IsFlowAllowed(index, FlowZN) & IsFlowAllowed(n, FlowZP)) && sameLiq(cellStates[n]))
+            fz -= cmp(n);
+    }
+    if (fx < 0) fx = 0; if (fx > 4) fx = 4;
+    if (fz < 0) fz = 0; if (fz > 4) fz = 4;
+    return kFlowDirection[fz * 5 + fx];
+}
+
+Vector GridData::GetWaterFlowDirectionVec(const Vector& p) const {
+    int x = (int)std::floor(p.x);
+    int y = (int)std::floor(p.y);
+    int z = (int)std::floor(p.z);
+    int d = GetWaterFlowDirection(x, y, z);
+    if (d < 0) return Vector(0, 0, 0);
+    return Vector(kFlowVector[d][0], 0.0f, kFlowVector[d][1]);
+}
+
+// ============================================================================
+// Liquid simulation — ported from kiloblocks GridDataWater.cpp (clean-room of 1.x binary)
+//
+// Storage: type stays 0; liquid is STATE bits only.
+//   0x2000 = water, 0x1C00 = level 0..7 (0 = source), 0x03C0 = lava presence / flow nibble
+//   0x4000 = needs update
+//
+// SpreadWater/Lava: ONLY set 0x4000 on neighbours (kiloblocks wake()).
+// UpdateOneWaterState: compute new level, SetCell, then queue Spread.
+// ============================================================================
+
+// ============================================================================
+// Liquid simulation — kiloblocks GridDataWater.cpp behaviour
+//   Spread* only marks 0x4000 (wake)
+//   UpdateOneWaterState computes level + SetCell + queues Spread
+//   CRITICAL: after Spread marks cells, same-tick materialization for EMPTY
+//   receivers so flow is visible even if hierarchy scan order misses them.
+// ============================================================================
+
+// ============================================================================
+// LIQUID ENGINE — port of kiloblocks GridDataWater.cpp + TrackedBits scan
+//
+// Why previous ports "never flowed":
+//  hierarchy aux4000* desynced from cellStates 0x4000 -> UpdateWater visited
+//  nothing. Queue flush dropped cmds. This version ALWAYS scans cellStates for
+//  0x4000 (same as TrackedBits::FindNext walking data[i]&mask) and applies
+//  SetCell/Spread synchronously like FlushStateBuffer in the same pass.
+// ============================================================================
+
+void GridData::SpreadWater(int x, int y, int z, int level) {
+    // kiloblocks SpreadWater — wake only (set 0x4000)
+    // Horizontal: also WaterThresholdTest / MinWaterHeight so partial BH (BMT0)
+    // blocks whose floor is above this flow do not get woken.
+    static const int Hoff[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};
+    int srcIdx = CoordToIndex(x, y, z);
+    auto wake = [&](int ni, bool down) {
+        if (ni < 0 || ni >= (int)cellTypes.size()) return;
+        unsigned char t = cellTypes[ni];
+        // kiloblocks: only flowFlags (FTW) gates wake — waterlog hosts included
+        if (!materials.empty() && t < materials.size()) {
+            if (materials[t].flowFlags() == 0)
+                return;
+        } else if (t != 0) {
+            return;
+        }
+        unsigned short s = cellStates[ni];
+        bool ok;
+        if (down) {
+            ok = (s & STATE_LIQUID_ANY) == 0
+              || ((s & STATE_BIT_2000) != 0 && (s & STATE_LEVEL_MASK) > 0x400);
+        } else {
+            ok = ((s & STATE_LIQUID_ANY) == 0 && level < 7)
+              || ((s & STATE_BIT_2000) != 0 && level < LiquidLevel(s));
+            // Partial-height BMT0/stairs: flow must clear destination floor
+            // (kiloblocks WaterThresholdTest + MinWaterHeight).
+            if (ok && srcIdx >= 0 && !WaterThresholdTest(srcIdx, ni, level))
+                ok = false;
+        }
+        if (!ok) return;
+        if ((s & STATE_BIT_4000) == 0)
+            SetState(ni, (unsigned short)(s | STATE_BIT_4000));
+    };
+    for (int d = 0; d < 4; ++d)
+        wake(CoordToIndex(x + Hoff[d][0], y, z + Hoff[d][1]), false);
+    if (y > originY)
+        wake(CoordToIndex(x, y - 1, z), true);
+}
+
+void GridData::SpreadLava(int x, int y, int z, int level) {
+    static const int Hoff[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};
+    int srcIdx = CoordToIndex(x, y, z);
+    auto isLava = [](unsigned short s) {
+        return (s & STATE_BIT_3C0) != 0 && (s & STATE_BIT_2000) == 0;
+    };
+    auto wake = [&](int ni, bool down) {
+        if (ni < 0 || ni >= (int)cellTypes.size()) return;
+        unsigned char t = cellTypes[ni];
+        if (!materials.empty() && t < materials.size()) {
+            if (materials[t].flowFlags() == 0)
+                return;
+        } else if (t != 0) {
+            return;
+        }
+        unsigned short s = cellStates[ni];
+        bool lava = isLava(s);
+        bool ok;
+        if (down) {
+            ok = (s & STATE_LIQUID_ANY) == 0
+              || (lava && (s & STATE_LEVEL_MASK) > 0x400);
+        } else {
+            ok = ((s & STATE_LIQUID_ANY) == 0 && level < 6)
+              || (lava && level < LiquidLevel(s));
+            if (ok && srcIdx >= 0 && !WaterThresholdTest(srcIdx, ni, level))
+                ok = false;
+        }
+        if (!ok) return;
+        if ((s & STATE_BIT_4000) == 0)
+            SetState(ni, (unsigned short)(s | STATE_BIT_4000));
+    };
+    for (int d = 0; d < 4; ++d)
+        wake(CoordToIndex(x + Hoff[d][0], y, z + Hoff[d][1]), false);
+    if (y > originY)
+        wake(CoordToIndex(x, y - 1, z), true);
+}
+
+void GridData::UpdateOneWaterState(int x, int y, int z) {
+    // kiloblocks UpdateOneWaterState — cells with flowFlags≠0 can hold liquid
+    // (waterlog): type stays, state gets 0x3FC0 bits. flowFlags==0 → CLEAR only.
+    int idx = CoordToIndex(x, y, z);
+    if (idx < 0 || idx >= (int)cellStates.size()) return;
+    unsigned short st = cellStates[idx];
+    unsigned char type = cellTypes[idx];
+
+    auto clearUpdate = [&]() {
+        unsigned short s = cellStates[idx];
+        if (s & STATE_BIT_4000)
+            SetState(idx, (unsigned short)(s & ~STATE_BIT_4000));
+    };
+
+    // flowFlags==0 → cannot carry liquid (kiloblocks CLEAR)
+    bool canHoldLiquid = true;
+    if (!materials.empty() && type < materials.size()) {
+        if (materials[type].flowFlags() == 0) {
+            clearUpdate();
+            return;
+        }
+        canHoldLiquid = true;
+    } else if (type != 0) {
+        clearUpdate();
+        return;
+    }
+    (void)canHoldLiquid;
+
+    const bool isWater = (st & STATE_BIT_2000) != 0;
+    const bool isLava  = (st & STATE_BIT_3C0) != 0 && !isWater;
+    // kiloblocks: lavaTick_ && LavaBurns(t) → newType = 0 (block gone, liquid remains)
+    unsigned char writeType = type;
+    if (isLava && lavaTick_ && LavaBurns(type))
+        writeType = 0;
+    // Waterlog host: non-air type that still has FTW — keep type on write
+    // Burned hosts are not hosts: type becomes 0 with lava state only.
+    const bool waterlogHost = (writeType != 0);
+
+    // Write liquid result: pure air → type 0; waterlog host keeps block type
+    auto writeLiquid = [&](unsigned short liquidNs, bool drying) {
+        if (drying) {
+            if (waterlogHost) {
+                unsigned short keep = (unsigned short)(st & ~STATE_LIQUID_ANY & ~STATE_BIT_4000);
+                SetCell(x, y, z, writeType, keep);
+            } else {
+                SetCell(x, y, z, 0, 0);
+            }
+            return;
+        }
+        if (waterlogHost) {
+            unsigned short base = (unsigned short)(st & ~STATE_LIQUID_ANY & ~STATE_BIT_4000);
+            unsigned short ns = (unsigned short)(base | (liquidNs & STATE_LIQUID_ANY)
+                                                | (liquidNs & 0xC000));
+            SetCell(x, y, z, writeType, ns);
+        } else {
+            SetCell(x, y, z, 0, liquidNs);
+        }
+    };
+
+    static const int Hoff[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};
+    static const FlowType OutF[4] = {FlowXP, FlowXN, FlowZP, FlowZN};
+    static const FlowType InF[4]  = {FlowXN, FlowXP, FlowZN, FlowZP};
+    static const unsigned short DirBit[4] = {0x100, 0x40, 0x200, 0x80};
+
+    auto mutual = [&](int a, int b, FlowType outF, FlowType inF) -> bool {
+        if (a < 0 || b < 0) return false;
+        return (IsFlowAllowed(a, outF) & IsFlowAllowed(b, inF)) != 0;
+    };
+    auto cannotFall = [&](int ni, int nx, int ny, int nz) -> bool {
+        int f9 = IsFlowAllowed(ni, FlowYN);
+        if (f9 == 0) return true;
+        if (ny <= originY) return true;
+        int bel = CoordToIndex(nx, ny - 1, nz);
+        if (bel < 0) return true;
+        return (IsFlowAllowed(bel, FlowYP) & f9) == 0;
+    };
+    auto isSolid = [&](int ni) -> bool {
+        if (ni < 0 || ni >= (int)cellTypes.size()) return true;
+        unsigned char t = cellTypes[ni];
+        if (t == 0) {
+            // type0 with liquid source counts as support
+            unsigned short s = cellStates[ni];
+            return (s & STATE_LIQUID_ANY) != 0 && LiquidLevel(s) == 0;
+        }
+        if (!materials.empty() && t < materials.size())
+            return materials[t].col() != 0;
+        return true;
+    };
+
+    auto makeWater = [](int level, unsigned flowNibble) -> unsigned short {
+        if (level < 0) level = 0;
+        if (level > 7) level = 7;
+        return (unsigned short)(0xC000 | STATE_BIT_2000
+            | ((level & 7) << STATE_LEVEL_SHIFT)
+            | (flowNibble & STATE_BIT_3C0));
+    };
+    auto makeLava = [](int level, unsigned flowNibble) -> unsigned short {
+        if (level < 0) level = 0;
+        if (level > 7) level = 7;
+        // lava: 0x3c0 present, 0x2000 clear; level in 0x1c00; flow nibble in low of 0x3c0
+        return (unsigned short)(0xC000
+            | ((level & 7) << STATE_LEVEL_SHIFT)
+            | STATE_BIT_3C0
+            | (flowNibble & 0x3C0));
+    };
+
+    int below = CoordToIndex(x, y - 1, z);
+    int above = CoordToIndex(x, y + 1, z);
+
+    // ---- Liquid interaction (kiloblocks UpdateOneWaterState) ----
+    // 1.3.3 ids: cobble=23, obsidian=81 (2.0 used 0x5c / 0x51).
+    //
+    // Rules (any level, not only sources):
+    //   • water + adjacent lava  → this water cell becomes cobble (23)
+    //   • lava source + water    → obsidian (81)
+    //   • flowing lava + water   → cobble (23)
+    //   • water with lava above / lava with water above → same products
+    auto hasAdjLava = [&]() -> bool {
+        for (int d = 0; d < 4; ++d) {
+            int ni = CoordToIndex(x + Hoff[d][0], y, z + Hoff[d][1]);
+            if (ni < 0) continue;
+            unsigned short s = cellStates[ni];
+            if ((s & STATE_BIT_3C0) == 0 || (s & STATE_BIT_2000) != 0) continue;
+            if (!mutual(idx, ni, OutF[d], InF[d])) continue;
+            return true;
+        }
+        if (above >= 0) {
+            unsigned short as = cellStates[above];
+            if ((as & STATE_BIT_3C0) != 0 && (as & STATE_BIT_2000) == 0
+                && mutual(idx, above, FlowYP, FlowYN))
+                return true;
+        }
+        if (below >= 0) {
+            unsigned short bs = cellStates[below];
+            if ((bs & STATE_BIT_3C0) != 0 && (bs & STATE_BIT_2000) == 0
+                && mutual(idx, below, FlowYN, FlowYP))
+                return true;
+        }
+        return false;
+    };
+    auto hasAdjWater = [&]() -> bool {
+        for (int d = 0; d < 4; ++d) {
+            int ni = CoordToIndex(x + Hoff[d][0], y, z + Hoff[d][1]);
+            if (ni < 0) continue;
+            if ((cellStates[ni] & STATE_BIT_2000) == 0) continue;
+            if (!mutual(idx, ni, OutF[d], InF[d])) continue;
+            return true;
+        }
+        if (above >= 0 && (cellStates[above] & STATE_BIT_2000)
+            && mutual(idx, above, FlowYP, FlowYN))
+            return true;
+        if (below >= 0 && (cellStates[below] & STATE_BIT_2000)
+            && mutual(idx, below, FlowYN, FlowYP))
+            return true;
+        return false;
+    };
+    auto wakeLavaNeigh = [&]() {
+        for (int d = 0; d < 4; ++d) {
+            int ni = CoordToIndex(x + Hoff[d][0], y, z + Hoff[d][1]);
+            if (ni >= 0 && (cellStates[ni] & STATE_BIT_3C0) && !(cellStates[ni] & STATE_BIT_2000))
+                SetState(ni, (unsigned short)(cellStates[ni] | STATE_BIT_4000));
+        }
+        if (above >= 0 && (cellStates[above] & STATE_BIT_3C0) && !(cellStates[above] & STATE_BIT_2000))
+            SetState(above, (unsigned short)(cellStates[above] | STATE_BIT_4000));
+        if (below >= 0 && (cellStates[below] & STATE_BIT_3C0) && !(cellStates[below] & STATE_BIT_2000))
+            SetState(below, (unsigned short)(cellStates[below] | STATE_BIT_4000));
+    };
+    auto wakeWaterNeigh = [&]() {
+        for (int d = 0; d < 4; ++d) {
+            int ni = CoordToIndex(x + Hoff[d][0], y, z + Hoff[d][1]);
+            if (ni >= 0 && (cellStates[ni] & STATE_BIT_2000))
+                SetState(ni, (unsigned short)(cellStates[ni] | STATE_BIT_4000));
+        }
+        if (above >= 0 && (cellStates[above] & STATE_BIT_2000))
+            SetState(above, (unsigned short)(cellStates[above] | STATE_BIT_4000));
+        if (below >= 0 && (cellStates[below] & STATE_BIT_2000))
+            SetState(below, (unsigned short)(cellStates[below] | STATE_BIT_4000));
+    };
+
+    if (isWater && hasAdjLava()) {
+        // Any water (source or flowing) contacting lava → cobble
+        SetCell(x, y, z, 23, (unsigned short)(st & 0xC03F));
+        wakeLavaNeigh();
+        return;
+    }
+    if (isLava && hasAdjWater()) {
+        // Lava source → obsidian; flowing lava → cobble
+        unsigned char solid = (LiquidLevel(st) == 0) ? (unsigned char)81 : (unsigned char)23;
+        SetCell(x, y, z, solid, (unsigned short)(st & 0xC03F));
+        wakeWaterNeigh();
+        return;
+    }
+
+    //
+    // Feed scan
+    // kind: 0 empty air, 1 water, 2 lava
+    // ========================================================================
+    int kind = 0;
+    int level = 8;
+    int sourceNeigh = 0;
+    int minLevel = 8;
+
+    if (isWater) {
+        kind = 1;
+        level = LiquidLevel(st);
+    } else if (isLava) {
+        kind = 2;
+        level = LiquidLevel(st);
+    }
+
+    // kiloblocks minH = current MinWaterHeight — gates feed onto partial BH
+    int minH = 0;
+    int selfWaterLevel = 0;
+    if (!materials.empty() && type < materials.size()) {
+        const Material& selfM = materials[type];
+        minH = MinWaterHeight(selfM.raw[0x01], selfM.raw[0x03], st);
+        selfWaterLevel = (int)selfM.raw[0x04];
+    }
+
+    for (int d = 0; d < 4; ++d) {
+        int nx = x + Hoff[d][0], nz = z + Hoff[d][1];
+        int ni = CoordToIndex(nx, y, nz);
+        if (ni < 0) continue;
+        if (!mutual(idx, ni, OutF[d], InF[d])) continue;
+        unsigned short s = cellStates[ni];
+        if ((s & STATE_LIQUID_ANY) == 0) continue;
+
+        bool neighWater = (s & STATE_BIT_2000) != 0;
+        bool neighLava  = (s & STATE_BIT_3C0) != 0 && !neighWater;
+        int nl = LiquidLevel(s);
+
+        // kiloblocks feed height gate (UpdateOneWaterState):
+        //   accept if nl <= self.waterLevel OR minH <= neigh.MinWaterHeight
+        // Bottom slab (BH=8 → minH≈8, waterLevel≈3): only near-source levels
+        // can flood the top of the slab; weaker flow is blocked by the solid.
+        int neighMinH = 0;
+        if (!materials.empty() && cellTypes[ni] < materials.size()) {
+            const Material& nm = materials[cellTypes[ni]];
+            neighMinH = MinWaterHeight(nm.raw[0x01], nm.raw[0x03], s);
+        }
+        bool heightOk = (nl <= selfWaterLevel) || (minH <= neighMinH);
+
+        if (kind == 0 || kind == 1) {
+            if (neighWater) {
+                bool ok = (nl == 0);
+                if (!ok && nl != 7 && cannotFall(ni, nx, y, nz)) ok = true;
+                if (ok && !heightOk) ok = false;
+                if (ok) {
+                    if (nl == 0) ++sourceNeigh;
+                    if (nl < minLevel) minLevel = nl;
+                    if (kind == 0) { kind = 1; level = nl; }
+                    else if (nl < level) level = nl;
+                }
+            }
+        }
+        if (kind == 0 || kind == 2) {
+            if (neighLava) {
+                // lava feed only consumed on lavaTick (kiloblocks)
+                if (!lavaTick_) continue;
+                if (nl >= 6) continue;
+                bool ok = (nl == 0);
+                if (!ok && cannotFall(ni, nx, y, nz)) ok = true;
+                if (ok && !heightOk) ok = false;
+                if (ok) {
+                    if (nl == 0) ++sourceNeigh;
+                    if (nl < minLevel) minLevel = nl;
+                    if (kind == 0) { kind = 2; level = nl; }
+                    else if (kind == 2 && nl < level) level = nl;
+                }
+            }
+        }
+    }
+
+    bool waterAbove = above >= 0 && (cellStates[above] & STATE_BIT_2000)
+                      && mutual(idx, above, FlowYP, FlowYN);
+    bool lavaAbove  = above >= 0
+                      && (cellStates[above] & STATE_BIT_3C0)
+                      && !(cellStates[above] & STATE_BIT_2000)
+                      && mutual(idx, above, FlowYP, FlowYN);
+
+    if (waterAbove && (kind == 0 || kind == 1)) {
+        kind = 1;
+        level = 1;
+        minLevel = 0; // falling column
+    }
+    if (lavaAbove && (kind == 0 || kind == 2)) {
+        // only absorb lava-above on lavaTick; else keep dirty
+        if (!lavaTick_ && kind != 2) {
+            // empty under lava: wait for lavaTick
+            return; // keep 0x4000
+        }
+        if (lavaTick_) {
+            kind = 2;
+            level = 1;
+            minLevel = 0;
+        }
+    }
+
+    // Support under cell: solid or same-liquid source
+    bool supported = false;
+    if (below < 0 || y <= originY) {
+        supported = true;
+    } else {
+        unsigned char bt = cellTypes[below];
+        unsigned short bs = cellStates[below];
+        if (bt != 0) {
+            if (!materials.empty() && bt < materials.size())
+                supported = materials[bt].col() != 0;
+            else
+                supported = true;
+        } else if ((bs & STATE_LIQUID_ANY) != 0 && LiquidLevel(bs) == 0) {
+            // source liquid below supports
+            supported = true;
+        } else {
+            // cannot fall through floor → treated as supported for source rule
+            int f8 = IsFlowAllowed(idx, FlowYN);
+            if (f8 == 0 || (IsFlowAllowed(below, FlowYP) & f8) == 0)
+                supported = true;
+        }
+    }
+
+    bool wasSource = (isWater || isLava) && LiquidLevel(st) == 0;
+
+    // ---- WATER ----
+    if (kind == 1) {
+        int newLevel;
+        if (waterAbove) {
+            newLevel = 1;
+            if (sourceNeigh >= 2 && supported)
+                newLevel = 0;
+        } else if (wasSource || (isWater && LiquidLevel(st) == 0)) {
+            // Existing source always stays (kiloblocks/MC): does not fall like SAU.
+            // sourceNeigh>=2 is only for promoting flowing→source, not demoting.
+            newLevel = 0;
+        } else if (!isWater) {
+            // air → water from feed
+            if (minLevel < 7)
+                newLevel = minLevel + 1;
+            else
+                newLevel = 8;
+        } else {
+            // existing flowing water
+            if (minLevel < 7) {
+                newLevel = minLevel + 1;
+                if (newLevel > 7) newLevel = 8;
+            } else if (!supported) {
+                newLevel = 8;
+            } else {
+                newLevel = LiquidLevel(st) + 1;
+                if (newLevel > 7) newLevel = 8;
+            }
+        }
+
+        if (newLevel >= 8) {
+            writeLiquid(0, true);
+            for (int d = 0; d < 4; ++d) {
+                int ni = CoordToIndex(x + Hoff[d][0], y, z + Hoff[d][1]);
+                if (ni >= 0 && (cellStates[ni] & STATE_BIT_2000))
+                    SetState(ni, (unsigned short)(cellStates[ni] | STATE_BIT_4000));
+            }
+            // Always wake below on dry-out so a 1×1 shaft continues settling
+            if (below >= 0) {
+                unsigned char bt = cellTypes[below];
+                bool can = (bt == 0);
+                if (!can && !materials.empty() && bt < materials.size())
+                    can = materials[bt].flowFlags() != 0;
+                if (can)
+                    SetState(below, (unsigned short)(cellStates[below] | STATE_BIT_4000));
+            }
+            return;
+        }
+
+        unsigned flowN = 0;
+        if (newLevel > 0) {
+            int f8 = IsFlowAllowed(idx, FlowYN);
+            if (f8 == 0 || below < 0 || (IsFlowAllowed(below, FlowYP) & f8) == 0)
+                flowN = FindFlow(x, y, z, idx, 7 - newLevel);
+        }
+        writeLiquid(makeWater(newLevel, flowN), false);
+        if (newLevel < 7)
+            SpreadWater(x, y, z, newLevel);
+        // Dead-end / drying: no waterAbove and no horizontal feed (minLevel>=7).
+        // Old path always clearUpdate() → level 1..7 stuck forever in a 1×1 pit
+        // until a neighbour SetCell re-sets 0x4000 (break adjacent block).
+        // Keep scheduled until empty or a new feed arrives.
+        bool deadEndDrying = (newLevel > 0 && newLevel < 8
+                              && !waterAbove && minLevel >= 7
+                              && !(wasSource || (isWater && LiquidLevel(st) == 0 && newLevel == 0)));
+        if (deadEndDrying) {
+            unsigned short s = cellStates[idx];
+            if ((s & STATE_BIT_4000) == 0)
+                SetState(idx, (unsigned short)(s | STATE_BIT_4000));
+        } else {
+            clearUpdate();
+        }
+        return;
+    }
+
+    // ---- LAVA ----
+    if (kind == 2) {
+        // kiloblocks: !lavaTick_ → keep=false, do NOT clear 0x4000
+        if (!lavaTick_) {
+            return;
+        }
+        int newLevel;
+        if (lavaAbove) {
+            newLevel = 1;
+            if (sourceNeigh >= 2 && supported) newLevel = 0;
+        } else if (wasSource || (isLava && LiquidLevel(st) == 0)) {
+            // Existing lava source stays; does not fall when unsupported.
+            newLevel = 0;
+        } else if (!isLava) {
+            // air → lava
+            if (minLevel < 6)
+                newLevel = minLevel + 1 + (minLevel != 1 ? 1 : 0);
+            else
+                newLevel = 8;
+        } else {
+            if (minLevel < 6) {
+                newLevel = minLevel + 1 + (minLevel != 1 ? 1 : 0);
+                if (newLevel > 6) newLevel = 8;
+            } else if (!supported) {
+                newLevel = 8;
+            } else {
+                newLevel = LiquidLevel(st) + 2;
+                if (newLevel > 6) newLevel = 8;
+            }
+        }
+
+        if (newLevel >= 8) {
+            writeLiquid(0, true);
+            for (int d = 0; d < 4; ++d) {
+                int ni = CoordToIndex(x + Hoff[d][0], y, z + Hoff[d][1]);
+                if (ni >= 0 && (cellStates[ni] & STATE_BIT_3C0) && !(cellStates[ni] & STATE_BIT_2000))
+                    SetState(ni, (unsigned short)(cellStates[ni] | STATE_BIT_4000));
+            }
+            return;
+        }
+
+        unsigned flowN = 0;
+        if (newLevel > 0 && newLevel < 6) {
+            int f8 = IsFlowAllowed(idx, FlowYN);
+            if (f8 == 0 || below < 0 || (IsFlowAllowed(below, FlowYP) & f8) == 0) {
+                unsigned short fl = FindFlow(x, y, z, idx, 7 - newLevel);
+                if (fl) flowN = fl;
+            }
+        }
+        writeLiquid(makeLava(newLevel, flowN), false);
+        if (newLevel < 6)
+            SpreadLava(x, y, z, newLevel);
+        bool lavaDeadEnd = (newLevel > 0 && newLevel < 8
+                            && !lavaAbove && minLevel >= 6
+                            && !(wasSource && newLevel == 0));
+        if (lavaDeadEnd) {
+            unsigned short s = cellStates[idx];
+            if ((s & STATE_BIT_4000) == 0)
+                SetState(idx, (unsigned short)(s | STATE_BIT_4000));
+        } else {
+            clearUpdate();
+        }
+        return;
+    }
+
+    // kind == 0 air, no feed
+    clearUpdate();
+}
+
+void GridData::TickWater(int deltaMs, int maxSteps) {
+    if (deltaMs < 0) deltaMs = 0;
+    if (deltaMs > 200) deltaMs = 200;
+    waterClockMs_ += deltaMs;
+    const int now = waterClockMs_;
+    waterWasDue_ = (now >= waterDeadline_) ? 1 : 0;
+    if (!waterWasDue_)
+        return;
+    waterDeadline_ = now + waterPeriod_;
+    lavaTick_ = false;
+    if (now >= waterLongDeadline_) {
+        waterLongDeadline_ = now + waterPeriod_ * 8;
+        lavaTick_ = true;
+    }
+    UpdateWater(maxSteps);
+}
+
+void GridData::UpdateWater(int maxSteps) {
+    // kiloblocks ScanTrackedCells + FlushStateBuffer cascade:
+    // process dirty, Spreads mark new cells, re-scan until budget or stable.
+    if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) return;
+    if (cellStates.empty()) return;
+    if (maxSteps <= 0) maxSteps = 256;
+
+    const int total = (int)cellStates.size();
+    int processed = 0;
+    // Multiple passes so same-tick Spread→empty→fill works (FlushStateBuffer)
+    for (int pass = 0; pass < 8 && processed < maxSteps; ++pass) {
+        std::vector<int> dirty;
+        dirty.reserve(256);
+        for (int idx = 0; idx < total; ++idx) {
+            if (cellStates[idx] & STATE_BIT_4000)
+                dirty.push_back(idx);
+        }
+        if (dirty.empty()) break;
+        int before = processed;
+        for (size_t di = 0; di < dirty.size() && processed < maxSteps; ++di) {
+            int idx = dirty[di];
+            if (idx < 0 || idx >= total) continue;
+            if ((cellStates[idx] & STATE_BIT_4000) == 0) continue;
+            int lx = idx % sizeX;
+            int t = idx / sizeX;
+            int ly = t % sizeY;
+            int lz = t / sizeY;
+            UpdateOneWaterState(originX + lx, originY + ly, originZ + lz);
+            ++processed;
+        }
+        if (processed == before) break; // no progress
+    }
+}
+
+int GridData::ChunkDataSize() const {
+    // Ghidra @ 0xb2360: return *(this+0x5c) * 0x3000 + 0x210
+    // +0x5c = ry_ = sizeY / 16
+    int ry = sizeY > 0 ? (sizeY + 15) / 16 : 0;
+    return ry * 0x3000 + 0x210;
+}
+
+void GridData::EnsureChunkBuffers() {
+    const int raw = ChunkDataSize();
+    if ((int)chunk_.size() < raw) chunk_.assign((size_t)raw, 0);
+    const int bound = LZ4CompressBound(raw) + 0x10;
+    if ((int)compressed_.size() < bound) compressed_.assign((size_t)bound, 0);
+}
+
+void GridData::CopyRegionsToChunk(int rx, int rz) {
+    // Binary / 3rd-party column layout (GridDataChunk.cpp):
+    //   types:  sizeY*16 rows × 16 x  (row r = lz*sizeY + ly)
+    //   states: same order, uint16 each
+    //   sun:    0x210 after types+states
+    // Index in grid is WORLD coords via CoordToIndex (originY often −64).
+    EnsureChunkBuffers();
+    const int ry = sizeY > 0 ? (sizeY + 15) / 16 : 0;
+    uint8_t* types = chunk_.data();
+    uint8_t* states = chunk_.data() + ry * 0x1000;
+    uint8_t* sun = chunk_.data() + ry * 0x3000;
+    std::memset(chunk_.data(), 0, (size_t)ChunkDataSize());
+
+    const int wx0 = originX + rx * 16;
+    const int wz0 = originZ + rz * 16;
+    // Order matches 3rd-party: outer Z, then Y, row of 16 X
+    for (int lz = 0; lz < 16; ++lz) {
+        for (int ly = 0; ly < sizeY; ++ly) {
+            const int row = lz * sizeY + ly;
+            for (int lx = 0; lx < 16; ++lx) {
+                const int idx = CoordToIndex(wx0 + lx, originY + ly, wz0 + lz);
+                if (idx < 0 || idx >= (int)cellTypes.size()) continue;
+                const int tOff = row * 16 + lx;
+                types[tOff] = cellTypes[(size_t)idx];
+                uint16_t st = cellStates[(size_t)idx];
+                std::memcpy(states + tOff * 2, &st, 2);
+            }
+        }
+    }
+    (void)sun;
+    chunkFlags_ = 0;
+}
+
+void GridData::CopyChunkToRegions(int rx, int rz) {
+    if (chunk_.empty()) return;
+    const int ry = sizeY > 0 ? (sizeY + 15) / 16 : 0;
+    const uint8_t* types = chunk_.data();
+    const uint8_t* states = chunk_.data() + ry * 0x1000;
+    const int wx0 = originX + rx * 16;
+    const int wz0 = originZ + rz * 16;
+    for (int lz = 0; lz < 16; ++lz) {
+        for (int ly = 0; ly < sizeY; ++ly) {
+            const int row = lz * sizeY + ly;
+            for (int lx = 0; lx < 16; ++lx) {
+                const int idx = CoordToIndex(wx0 + lx, originY + ly, wz0 + lz);
+                if (idx < 0 || idx >= (int)cellTypes.size()) continue;
+                const int tOff = row * 16 + lx;
+                cellTypes[(size_t)idx] = types[tOff];
+                uint16_t st = 0;
+                std::memcpy(&st, states + tOff * 2, 2);
+                cellStates[(size_t)idx] = st;
+            }
+        }
+    }
+}
+
 void GridData::SaveChunk() {
-    // no-op without active stream; use SaveWorld for full dump
+    if (!storage_) return;
+    EnsureChunkBuffers();
+    const int raw = ChunkDataSize();
+    const int n = LZ4Compress((const char*)chunk_.data(), (char*)compressed_.data() + 0x10, raw);
+    uint8_t* h = compressed_.data();
+    int32_t wx = chunkWorldX_, wz = chunkWorldZ_, fl = chunkFlags_, cn = n;
+    std::memcpy(h + 0, &wx, 4);
+    std::memcpy(h + 4, &wz, 4);
+    std::memcpy(h + 8, &fl, 4);
+    std::memcpy(h + 12, &cn, 4);
+    storage_->WriteObject(EncodeWorldPos(chunkWorldX_, chunkWorldZ_), compressed_.data(), n + 0x10);
+}
+
+bool GridData::LoadChunk(int worldX, int worldZ, bool& loaded) {
+    loaded = false;
+    if (!storage_) return false;
+    EnsureChunkBuffers();
+    int size = LZ4CompressBound(ChunkDataSize()) + 0x10;
+    if ((int)compressed_.size() < size) compressed_.assign((size_t)size, 0);
+    if (!storage_->ReadObject(EncodeWorldPos(worldX, worldZ), compressed_.data(), size))
+        return false;
+    if (size == 0) return true;  // missing object
+    int32_t hx = 0, hz = 0;
+    std::memcpy(&hx, compressed_.data(), 4);
+    std::memcpy(&hz, compressed_.data() + 4, 4);
+    if (hx != worldX || hz != worldZ) return false;
+    loaded = true;
+    LZ4Uncompress((const char*)compressed_.data() + 0x10, (char*)chunk_.data(), ChunkDataSize());
+    chunkWorldX_ = hx;
+    chunkWorldZ_ = hz;
+    std::memcpy(&chunkFlags_, compressed_.data() + 8, 4);
+    return true;
+}
+
+bool GridData::SaveColumn(int rx, int rz, bool useTransaction) {
+    if (!storage_ || sizeX <= 0 || sizeZ <= 0) return false;
+    // world origin of this column inside the resident grid
+    chunkWorldX_ = originX + rx * 16;
+    chunkWorldZ_ = originZ + rz * 16;
+    CopyRegionsToChunk(rx, rz);
+    // SetView leaving-strip used to Begin/Commit per column → multi-ms hitch
+    // every chunk boundary (rxCount or rzCount disk txns). Batch under one txn.
+    if (useTransaction) {
+        const bool txn = storage_->BeginTransaction();
+        SaveChunk();
+        if (txn && !storage_->CommitTransaction()) {
+            storage_->CancelTransaction();
+            return false;
+        }
+    } else {
+        SaveChunk();
+    }
+    ClearColumnModified(rx, rz);
+    return true;
+}
+
+bool GridData::LoadColumn(int rx, int rz, int worldX, int worldZ) {
+    if (!storage_) return false;
+    bool loaded = false;
+    if (!LoadChunk(worldX, worldZ, loaded) || !loaded) return false;
+    CopyChunkToRegions(rx, rz);
+    ClearColumnModified(rx, rz);
+    return true;
+}
+
+bool GridData::OpenStorage(const char* path, bool createIfMissing) {
+    CloseStorage();
+    ownedStorage_.reset(new StorageFile());
+    if (ownedStorage_->Open(path, StorageFile::kDefaultPageSize)) {
+        storage_ = ownedStorage_.get();
+        return true;
+    }
+    if (!createIfMissing) {
+        ownedStorage_.reset();
+        return false;
+    }
+    if (!ownedStorage_->Create(path, StorageFile::kDefaultPageSize, StorageFile::kHeaderSize)) {
+        ownedStorage_.reset();
+        return false;
+    }
+    storage_ = ownedStorage_.get();
+    return true;
+}
+
+void GridData::CloseStorage() {
+    storage_ = nullptr;
+    ownedStorage_.reset();
 }
 
 bool GridData::SaveWorld(const char* path) {
-    FILE* fp = std::fopen(path, "wb");
-    if (!fp) return false;
-    // Simple portable format (documented; not byte-identical to original):
-    // magic "ELW1", origin, size, then type[] then state[]
-    const char magic[4] = {'E','L','W','1'};
-    std::fwrite(magic, 1, 4, fp);
-    int hdr[6] = { originX, originY, originZ, sizeX, sizeY, sizeZ };
-    std::fwrite(hdr, sizeof(int), 6, fp);
-    if (!cellTypes.empty())
-        std::fwrite(cellTypes.data(), 1, cellTypes.size(), fp);
-    if (!cellStates.empty())
-        std::fwrite(cellStates.data(), sizeof(unsigned short), cellStates.size(), fp);
-    std::fclose(fp);
+    // Flush resident columns into EXP1 only.
+    // Header object must remain EXPS GameHeader (set by Game::UpdateAndSaveGameHeader).
+    // Never overwrite it with raw int bounds — that broke list UI and load.
+    if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) return false;
+    if (!storage_ || !storage_->IsOpen()) {
+        if (!OpenStorage(path, true)) return false;
+    }
+
+    const int rxCount = (sizeX + 15) / 16;
+    const int rzCount = (sizeZ + 15) / 16;
+    for (int rz = 0; rz < rzCount; ++rz) {
+        for (int rx = 0; rx < rxCount; ++rx) {
+            if (!SaveColumn(rx, rz)) return false;
+        }
+    }
     return true;
 }
 
 bool GridData::LoadWorld(const char* path) {
-    FILE* fp = std::fopen(path, "rb");
-    if (!fp) return false;
-    char magic[4];
-    if (std::fread(magic, 1, 4, fp) != 4 || magic[0]!='E' || magic[1]!='L' || magic[2]!='W' || magic[3]!='1') {
-        std::fclose(fp); return false;
+    if (!OpenStorage(path, false)) {
+        FILE* fp = std::fopen(path, "rb");
+        if (!fp) return false;
+        char magic[4];
+        if (std::fread(magic, 1, 4, fp) != 4 || magic[0] != 'E' || magic[1] != 'L' ||
+            magic[2] != 'W' || magic[3] != '1') {
+            std::fclose(fp);
+            return false;
+        }
+        int hdr[6];
+        if (std::fread(hdr, sizeof(int), 6, fp) != 6) {
+            std::fclose(fp);
+            return false;
+        }
+        originX = hdr[0];
+        originY = hdr[1];
+        originZ = hdr[2];
+        sizeX = hdr[3];
+        sizeY = hdr[4];
+        sizeZ = hdr[5];
+        size_t n = (size_t)sizeX * (size_t)sizeY * (size_t)sizeZ;
+        cellTypes.assign(n, 0);
+        cellStates.assign(n, 0);
+        if (std::fread(cellTypes.data(), 1, n, fp) != n) {
+            std::fclose(fp);
+            return false;
+        }
+        std::fread(cellStates.data(), sizeof(unsigned short), n, fp);
+        std::fclose(fp);
+        SetLogicalWorldBounds(originX, originY, originZ, originX + sizeX, originY + sizeY,
+                              originZ + sizeZ);
+        streamingWorld_ = false;
+        meshesDirty_ = true;
+        return true;
     }
-    int hdr[6];
-    if (std::fread(hdr, sizeof(int), 6, fp) != 6) { std::fclose(fp); return false; }
-    originX = hdr[0]; originY = hdr[1]; originZ = hdr[2];
-    sizeX = hdr[3]; sizeY = hdr[4]; sizeZ = hdr[5];
-    size_t n = (size_t)sizeX * sizeY * sizeZ;
-    cellTypes.assign(n, 0);
-    cellStates.assign(n, 0);
-    if (std::fread(cellTypes.data(), 1, n, fp) != n) { std::fclose(fp); return false; }
-    std::fread(cellStates.data(), sizeof(unsigned short), n, fp); // optional
-    std::fclose(fp);
+
+    // Header object is EXPS GameHeader blob (magic 0x53505845).
+    // Layout matches Game::SaveGameHeader / 3rd-party GameHeader.
+    uint8_t raw[256];
+    int hdrSize = (int)sizeof(raw);
+    if (!storage_->BeginTransaction()) return false;
+    bool got = storage_->GetHeaderObject(raw, hdrSize) && hdrSize >= 28;
+    storage_->CancelTransaction();
+    if (!got) return false;
+
+    uint32_t magic = 0;
+    std::memcpy(&magic, raw, 4);
+    int sizeY = 128, minX = 0, minZ = 0, maxX = 128, maxZ = 128;
+    float posX = 0.f, posY = 64.f, posZ = 0.f;
+    if (magic == 0x53505845u && hdrSize >= 0x50) {
+        // EXPS: +0x14 sizeY, +0x18 minX, +0x1c minZ, +0x20 maxX, +0x24 maxZ
+        // +0x4c position[3]
+        std::memcpy(&sizeY, raw + 0x14, 4);
+        std::memcpy(&minX, raw + 0x18, 4);
+        std::memcpy(&minZ, raw + 0x1c, 4);
+        std::memcpy(&maxX, raw + 0x20, 4);
+        std::memcpy(&maxZ, raw + 0x24, 4);
+        if (hdrSize >= 0x58) {
+            std::memcpy(&posX, raw + 0x4c, 4);
+            std::memcpy(&posY, raw + 0x50, 4);
+            std::memcpy(&posZ, raw + 0x54, 4);
+        }
+    } else if (hdrSize >= 24) {
+        // Legacy host int[6/8] bounds (older RE builds)
+        int* hdr = (int*)raw;
+        minX = hdr[0]; sizeY = hdr[4] > 0 ? hdr[4] : 128;
+        minZ = hdr[2];
+        maxX = hdr[0] + hdr[3];
+        maxZ = hdr[2] + hdr[5];
+        posX = (float)((minX + maxX) / 2);
+        posZ = (float)((minZ + maxZ) / 2);
+        posY = (float)sizeY * 0.5f;
+    } else {
+        return false;
+    }
+    if (sizeY < 16) sizeY = 128;
+    if (maxX <= minX) maxX = minX + 128;
+    if (maxZ <= minZ) maxZ = minZ + 128;
+
+    // Binary / kiloblocks: block Y is [0, sizeY) — WorldToCell uses wy as local
+    // index with no -64 origin. Entity bounds may extend to [-64, sizeY+64] for
+    // fall/fly clamp only; grid originY must stay 0 or every column (and the
+    // player pose from EXPS) is shifted ~65 blocks vs original saves.
+    const int oy = 0;
+    logicalMinX_ = minX;
+    logicalMinY_ = 0;
+    logicalMinZ_ = minZ;
+    logicalMaxX_ = maxX;
+    logicalMaxY_ = sizeY;
+    logicalMaxZ_ = maxZ;
+    streamingWorld_ = true;
+    worldMin = Vector((float)logicalMinX_, (float)logicalMinY_, (float)logicalMinZ_);
+    worldMax = Vector((float)logicalMaxX_, (float)logicalMaxY_, (float)logicalMaxZ_);
+
+    int rsx = sizeX > 0 ? sizeX : 128;
+    int rsy = sizeY;
+    int rsz = sizeZ > 0 ? sizeZ : 128;
+    if (rsx > 192) rsx = 128;
+    if (rsz > 192) rsz = 128;
+    if (rsx < 16) rsx = 128;
+    if (rsz < 16) rsz = 128;
+
+    int centerX = (int)std::floor(posX);
+    int centerZ = (int)std::floor(posZ);
+    int ox = (centerX - rsx / 2) & ~15;
+    int oz = (centerZ - rsz / 2) & ~15;
+    AllocateResident(rsx, rsy, rsz, ox, oy, oz);
+
+    const int rxCount = (sizeX + 15) / 16;
+    const int rzCount = (sizeZ + 15) / 16;
+    for (int rz = 0; rz < rzCount; ++rz) {
+        for (int rx = 0; rx < rxCount; ++rx) {
+            LoadColumn(rx, rz, originX + rx * 16, originZ + rz * 16);
+        }
+    }
     meshesDirty_ = true;
     return true;
 }
 
-bool GridData::LoadChunk(int regionX, int regionZ) {
-    // Region key for lookup — full page cache not yet recovered
-    (void)EncodeWorldPos(regionX * 16, regionZ * 16);
-    return false; // page-cache path TBD
+void GridData::SetLogicalWorldBounds(int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
+    logicalMinX_ = minX;
+    logicalMinY_ = minY;
+    logicalMinZ_ = minZ;
+    logicalMaxX_ = maxX;
+    logicalMaxY_ = maxY;
+    logicalMaxZ_ = maxZ;
+    worldMin = Vector((float)minX, (float)minY, (float)minZ);
+    worldMax = Vector((float)maxX, (float)maxY, (float)maxZ);
+}
+
+void GridData::AllocateResident(int sx, int sy, int sz, int ox, int oy, int oz) {
+    if (sx < 16) sx = 16;
+    if (sy < 16) sy = 16;
+    if (sz < 16) sz = 16;
+    sx = (sx + 15) & ~15;
+    sz = (sz + 15) & ~15;
+    originX = ox;
+    originY = oy;
+    originZ = oz;
+    biasX_ = 0; // ring bias disabled (collision requires linear IndexToWorld)
+    biasZ_ = 0;
+    sizeX = sx;
+    sizeY = sy;
+    sizeZ = sz;
+    size_t n = (size_t)sx * (size_t)sy * (size_t)sz;
+    cellTypes.assign(n, 0);
+    cellStates.assign(n, 0);
+    aux4000L0_.assign((n >> 4) + 1, 0);
+    aux4000L1_.assign((n >> 8) + 1, 0);
+    aux4000L2_.assign((n >> 12) + 1, 0);
+    aux4000L3_.assign((n >> 16) + 1, 0);
+    columnModified_.clear();
+    EnsureColumnModifiedSize();
+    InitRegions();
+    meshesDirty_ = true;
+}
+
+bool GridData::ResizeResidentWindow(int newSX, int newSY, int newSZ,
+                                    float focusX, float focusZ) {
+    // Change only the in-RAM window. Logical world + column storage stay intact.
+    if (newSX < 16) newSX = 16;
+    if (newSY < 16) newSY = 16;
+    if (newSZ < 16) newSZ = 16;
+    newSX = (newSX + 15) & ~15;
+    newSZ = (newSZ + 15) & ~15;
+    if (newSY > 256) newSY = 256;
+
+    // 1) Persist every column still in the current window (edits must not vanish)
+    if (storage_ && sizeX >= 16 && sizeZ >= 16) {
+        const int rxCount = sizeX / 16;
+        const int rzCount = sizeZ / 16;
+        for (int rz = 0; rz < rzCount; ++rz)
+            for (int rx = 0; rx < rxCount; ++rx)
+                SaveColumn(rx, rz);
+    }
+    pendingLoads_.clear();
+    pendingSaves_.clear();
+    storeTypes_.clear();
+    storeStates_.clear();
+
+    // 2) New origin centred on focus, clamped to logical bounds when streaming
+    const int oy = originY; // keep vertical origin (terrain height band)
+    int sy = newSY;
+    // Prefer existing height band when it already matches the world
+    if (sizeY > 0 && (logicalMaxY_ - logicalMinY_) == sizeY)
+        sy = sizeY;
+    else if (logicalMaxY_ > logicalMinY_)
+        sy = logicalMaxY_ - logicalMinY_;
+    if (sy < 16) sy = newSY;
+
+    int newOx = ((int)focusX - newSX / 2) & ~15;
+    int newOz = ((int)focusZ - newSZ / 2) & ~15;
+    if (logicalMaxX_ > logicalMinX_ + newSX) {
+        if (newOx < logicalMinX_) newOx = logicalMinX_ & ~15;
+        if (newOx + newSX > logicalMaxX_) newOx = (logicalMaxX_ - newSX) & ~15;
+    }
+    if (logicalMaxZ_ > logicalMinZ_ + newSZ) {
+        if (newOz < logicalMinZ_) newOz = logicalMinZ_ & ~15;
+        if (newOz + newSZ > logicalMaxZ_) newOz = (logicalMaxZ_ - newSZ) & ~15;
+    }
+    const int newOy = (logicalMaxY_ > logicalMinY_) ? logicalMinY_ : oy;
+
+    AllocateResident(newSX, sy, newSZ, newOx, newOy, newOz);
+
+    // 3) Restore logical world AABB (AllocateResident does not touch these)
+    if (logicalMaxX_ > logicalMinX_) {
+        worldMin = Vector((float)logicalMinX_, (float)logicalMinY_, (float)logicalMinZ_);
+        worldMax = Vector((float)logicalMaxX_, (float)logicalMaxY_, (float)logicalMaxZ_);
+        streamingWorld_ = (logicalMaxX_ - logicalMinX_ > sizeX) ||
+                          (logicalMaxZ_ - logicalMinZ_ > sizeZ);
+    }
+
+    // 4) Fill window from storage / generator — never leave permanent air holes
+    const int rxCount = sizeX / 16;
+    const int rzCount = sizeZ / 16;
+    SetBatchFlag(1);
+    for (int rz = 0; rz < rzCount; ++rz) {
+        for (int rx = 0; rx < rxCount; ++rx) {
+            const int wx = originX + rx * 16;
+            const int wz = originZ + rz * 16;
+            if (logicalMaxX_ > logicalMinX_) {
+                if (wx < logicalMinX_ || wx >= logicalMaxX_ ||
+                    wz < logicalMinZ_ || wz >= logicalMaxZ_)
+                    continue;
+            }
+            if (!LoadColumn(rx, rz, wx, wz)) {
+                if (streamGenFn_) {
+                    streamGenFn_(streamGenUser_, *this, wx, wz, wx + 16, wz + 16);
+                    if (storage_)
+                        SaveColumn(rx, rz);
+                }
+            }
+            SyncHierarchyColumn(rx, rz);
+            MarkColumnAndNeighborsDirty(wx, wz);
+        }
+    }
+    SetBatchFlag(0);
+    SyncHierarchyFromStates();
+    meshesDirty_ = true;
+    return true;
+}
+
+void GridData::SyncHierarchyColumn(int rx, int rz) {
+    const int wx0 = originX + rx * 16;
+    const int wz0 = originZ + rz * 16;
+    for (int lz = 0; lz < 16; ++lz) {
+        for (int ly = 0; ly < sizeY; ++ly) {
+            for (int lx = 0; lx < 16; ++lx) {
+                const int idx = CoordToIndex(wx0 + lx, originY + ly, wz0 + lz);
+                if (idx < 0 || idx >= (int)cellStates.size()) continue;
+                if (cellStates[(size_t)idx] & STATE_BIT_4000)
+                    UpdateHierarchy4000(idx, true);
+            }
+        }
+    }
+}
+
+void GridData::MarkColumnAndNeighborsDirty(int worldX, int worldZ) {
+    // New column + XZ face neighbours. Neighbour remesh is required so water
+    // corner heights / WaterNeedFace see both sides of the chunk seam.
+    MarkRegionDirty(worldX, 0, worldZ);
+    MarkRegionDirty(worldX - 16, 0, worldZ);
+    MarkRegionDirty(worldX + 16, 0, worldZ);
+    MarkRegionDirty(worldX, 0, worldZ - 16);
+    MarkRegionDirty(worldX, 0, worldZ + 16);
+}
+
+int GridData::ProcessStreaming(int budget) {
+    if (budget < 1) budget = 1;
+    int done = 0;
+
+    // Saves first (free slots / persist leaving columns) — usually few.
+    while (done < budget && !pendingSaves_.empty()) {
+        PendingColumn pc = pendingSaves_.back();
+        pendingSaves_.pop_back();
+        // rx/rz are relative to the origin AT queue time. After SetView the
+        // origin moved; saves must use the OLD local indices captured in pc.
+        // We stored worldX/worldZ — recompute rx/rz against CURRENT origin only
+        // if the column is still inside (should not be). Prefer world-based
+        // pack: temporarily set chunk world and copy from absolute coords.
+        // SaveColumn uses originX+rx*16 — only valid if origin still matches.
+        // Capture: queue stores rx/rz against old origin; after shift those
+        // cells were zeroed. Saves MUST happen before the shift clears data.
+        // (SetView performs saves synchronously for leaving columns; queue is
+        // for any residual. If still pending, try world-relative.)
+        const int rx = (pc.worldX - originX) / 16;
+        const int rz = (pc.worldZ - originZ) / 16;
+        if (rx >= 0 && rz >= 0 && rx * 16 < sizeX && rz * 16 < sizeZ)
+            SaveColumn(rx, rz);
+        ++done;
+    }
+
+    while (done < budget && !pendingLoads_.empty()) {
+        // Front-to-back so earlier (closer-to-player when queued) loads first
+        PendingColumn pc = pendingLoads_.front();
+        pendingLoads_.erase(pendingLoads_.begin());
+        const int rx = (pc.worldX - originX) / 16;
+        const int rz = (pc.worldZ - originZ) / 16;
+        if (rx < 0 || rz < 0 || rx * 16 >= sizeX || rz * 16 >= sizeZ) {
+            ++done;
+            continue;
+        }
+        // Outside logical world → leave air
+        if (pc.worldX < logicalMinX_ || pc.worldX >= logicalMaxX_ ||
+            pc.worldZ < logicalMinZ_ || pc.worldZ >= logicalMaxZ_) {
+            ++done;
+            continue;
+        }
+        if (!LoadColumn(rx, rz, pc.worldX, pc.worldZ)) {
+            // kiloblocks FillRegions: missing object → generator, then persist
+            if (streamGenFn_) {
+                SetBatchFlag(1);
+                streamGenFn_(streamGenUser_, *this, pc.worldX, pc.worldZ,
+                             pc.worldX + 16, pc.worldZ + 16);
+                SetBatchFlag(0);
+                SaveColumn(rx, rz);
+            }
+        }
+        SyncHierarchyColumn(rx, rz);
+        MarkColumnAndNeighborsDirty(pc.worldX, pc.worldZ);
+        ++done;
+    }
+    return done;
+}
+
+bool GridData::SetView(float worldX, float worldZ) {
+    if (!streamingWorld_ || !storage_) return false;
+    // Don't start a new shift while loads are still draining — matches
+    // kiloblocks (SetView returns early when pendingChunks_ non-empty).
+    if (!pendingLoads_.empty()) return false;
+
+    int rsx = sizeX, rsy = sizeY, rsz = sizeZ;
+    if (rsx < 16 || rsz < 16) return false;
+
+    int newOx = ((int)worldX - rsx / 2) & ~15;
+    int newOz = ((int)worldZ - rsz / 2) & ~15;
+    if (logicalMaxX_ > logicalMinX_ + rsx) {
+        if (newOx < logicalMinX_) newOx = logicalMinX_ & ~15;
+        if (newOx + rsx > logicalMaxX_) newOx = (logicalMaxX_ - rsx) & ~15;
+    }
+    if (logicalMaxZ_ > logicalMinZ_ + rsz) {
+        if (newOz < logicalMinZ_) newOz = logicalMinZ_ & ~15;
+        if (newOz + rsz > logicalMaxZ_) newOz = (logicalMaxZ_ - rsz) & ~15;
+    }
+    if (newOx == originX && newOz == originZ) return false;
+
+    const int oldOx = originX;
+    const int oldOz = originZ;
+    const int rxCount = (rsx + 15) / 16;
+    const int rzCount = (rsz + 15) / 16;
+    const int dColX = (newOx - oldOx) / 16;
+    const int dColZ = (newOz - oldOz) / 16;
+
+    EnsureColumnModifiedSize();
+
+    // 1) Persist leaving columns while data still at old local indices.
+    // Only modified columns (kiloblocks ChunkColumn.modified) — skips disk for
+    // untouched terrain and removes a large part of the boundary hitch.
+    {
+        bool anyLeave = false;
+        for (int rz = 0; rz < rzCount && !anyLeave; ++rz)
+            for (int rx = 0; rx < rxCount && !anyLeave; ++rx) {
+                const int wx = oldOx + rx * 16;
+                const int wz = oldOz + rz * 16;
+                if (wx < newOx || wx >= newOx + rsx || wz < newOz || wz >= newOz + rsz)
+                    anyLeave = true;
+            }
+        if (anyLeave) {
+            const bool txn = storage_->BeginTransaction();
+            for (int rz = 0; rz < rzCount; ++rz) {
+                for (int rx = 0; rx < rxCount; ++rx) {
+                    const int wx = oldOx + rx * 16;
+                    const int wz = oldOz + rz * 16;
+                    if (wx < newOx || wx >= newOx + rsx || wz < newOz || wz >= newOz + rsz) {
+                        if (IsColumnModified(rx, rz))
+                            SaveColumn(rx, rz, false);
+                    }
+                }
+            }
+            if (txn && !storage_->CommitTransaction())
+                storage_->CancelTransaction();
+        }
+    }
+    pendingSaves_.clear();
+
+    // 2) Shift overlap in flat buffers. Linear layout is required so that
+    // IndexToWorld (cellIndex → world) stays correct for collision AABBs.
+    // Ring-bias without inverse IndexToWorld made new chunks non-solid.
+    const int oldMaxX = oldOx + rsx;
+    const int oldMaxZ = oldOz + rsz;
+    const int newMaxX = newOx + rsx;
+    const int newMaxZ = newOz + rsz;
+    const int ovMinX = (oldOx > newOx) ? oldOx : newOx;
+    const int ovMinZ = (oldOz > newOz) ? oldOz : newOz;
+    const int ovMaxX = (oldMaxX < newMaxX) ? oldMaxX : newMaxX;
+    const int ovMaxZ = (oldMaxZ < newMaxZ) ? oldMaxZ : newMaxZ;
+    const bool hasOverlap = (ovMinX < ovMaxX && ovMinZ < ovMaxZ);
+
+    const int srcLx0 = hasOverlap ? (ovMinX - oldOx) : 0;
+    const int srcLz0 = hasOverlap ? (ovMinZ - oldOz) : 0;
+    const int dstLx0 = hasOverlap ? (ovMinX - newOx) : 0;
+    const int dstLz0 = hasOverlap ? (ovMinZ - newOz) : 0;
+    const int ovW = hasOverlap ? (ovMaxX - ovMinX) : 0;
+    const int ovD = hasOverlap ? (ovMaxZ - ovMinZ) : 0;
+
+    biasX_ = 0;
+    biasZ_ = 0;
+
+    if (!hasOverlap) {
+        std::memset(cellTypes.data(), 0, cellTypes.size());
+        std::memset(cellStates.data(), 0, cellStates.size() * sizeof(uint16_t));
+        originX = newOx;
+        originZ = newOz;
+    } else {
+        const bool pureZ = (dColX == 0 && dColZ != 0 && ovW == rsx);
+        const bool pureX = (dColZ == 0 && dColX != 0 && ovD == rsz);
+        const size_t slab = (size_t)rsx * (size_t)rsy; // one Z-slice of types
+
+        if (pureZ) {
+            if (dColZ > 0) {
+                std::memmove(cellTypes.data() + (size_t)dstLz0 * slab,
+                             cellTypes.data() + (size_t)srcLz0 * slab,
+                             (size_t)ovD * slab);
+                std::memmove(cellStates.data() + (size_t)dstLz0 * slab,
+                             cellStates.data() + (size_t)srcLz0 * slab,
+                             (size_t)ovD * slab * sizeof(uint16_t));
+                const int clearLz0 = dstLz0 + ovD;
+                const int clearD = rsz - clearLz0;
+                if (clearD > 0) {
+                    std::memset(cellTypes.data() + (size_t)clearLz0 * slab, 0, (size_t)clearD * slab);
+                    std::memset(cellStates.data() + (size_t)clearLz0 * slab, 0,
+                                (size_t)clearD * slab * sizeof(uint16_t));
+                }
+            } else {
+                std::memmove(cellTypes.data() + (size_t)dstLz0 * slab,
+                             cellTypes.data() + (size_t)srcLz0 * slab,
+                             (size_t)ovD * slab);
+                std::memmove(cellStates.data() + (size_t)dstLz0 * slab,
+                             cellStates.data() + (size_t)srcLz0 * slab,
+                             (size_t)ovD * slab * sizeof(uint16_t));
+                if (dstLz0 > 0) {
+                    std::memset(cellTypes.data(), 0, (size_t)dstLz0 * slab);
+                    std::memset(cellStates.data(), 0, (size_t)dstLz0 * slab * sizeof(uint16_t));
+                }
+            }
+            originX = newOx;
+            originZ = newOz;
+        } else if (pureX) {
+            // X is contiguous axis — row memmoves. Still required for IndexToWorld.
+            const int clearW = rsx - ovW;
+            uint8_t* types = cellTypes.data();
+            uint16_t* states = cellStates.data();
+            if (dColX > 0) {
+                for (int lz = 0; lz < rsz; ++lz) {
+                    for (int ly = 0; ly < rsy; ++ly) {
+                        size_t rowBase = (size_t)sizeX * ((size_t)ly + (size_t)sizeY * (size_t)lz);
+                        std::memmove(types + rowBase + (size_t)dstLx0,
+                                     types + rowBase + (size_t)srcLx0, (size_t)ovW);
+                        std::memmove(states + rowBase + (size_t)dstLx0,
+                                     states + rowBase + (size_t)srcLx0,
+                                     (size_t)ovW * sizeof(uint16_t));
+                        if (clearW > 0) {
+                            std::memset(types + rowBase + (size_t)(dstLx0 + ovW), 0, (size_t)clearW);
+                            std::memset(states + rowBase + (size_t)(dstLx0 + ovW), 0,
+                                        (size_t)clearW * sizeof(uint16_t));
+                        }
+                    }
+                }
+            } else {
+                for (int lz = 0; lz < rsz; ++lz) {
+                    for (int ly = 0; ly < rsy; ++ly) {
+                        size_t rowBase = (size_t)sizeX * ((size_t)ly + (size_t)sizeY * (size_t)lz);
+                        std::memmove(types + rowBase + (size_t)dstLx0,
+                                     types + rowBase + (size_t)srcLx0, (size_t)ovW);
+                        std::memmove(states + rowBase + (size_t)dstLx0,
+                                     states + rowBase + (size_t)srcLx0,
+                                     (size_t)ovW * sizeof(uint16_t));
+                        if (dstLx0 > 0) {
+                            std::memset(types + rowBase, 0, (size_t)dstLx0);
+                            std::memset(states + rowBase, 0, (size_t)dstLx0 * sizeof(uint16_t));
+                        }
+                    }
+                }
+            }
+            originX = newOx;
+            originZ = newOz;
+        } else {
+            // Diagonal / multi-column: copy overlap via temp for XZ plane per Y is heavy;
+            // use column-wise copy into place with a temporary strip buffer.
+            std::vector<uint8_t> tmpT((size_t)ovW * (size_t)rsy * (size_t)ovD);
+            std::vector<uint16_t> tmpS((size_t)ovW * (size_t)rsy * (size_t)ovD);
+            size_t ti = 0;
+            for (int lz = 0; lz < ovD; ++lz) {
+                for (int ly = 0; ly < rsy; ++ly) {
+                    size_t srcRow = (size_t)sizeX * ((size_t)ly + (size_t)sizeY * (size_t)(srcLz0 + lz));
+                    std::memcpy(tmpT.data() + ti, cellTypes.data() + srcRow + (size_t)srcLx0, (size_t)ovW);
+                    std::memcpy(tmpS.data() + ti, cellStates.data() + srcRow + (size_t)srcLx0,
+                                (size_t)ovW * sizeof(uint16_t));
+                    ti += (size_t)ovW;
+                }
+            }
+            std::memset(cellTypes.data(), 0, cellTypes.size());
+            std::memset(cellStates.data(), 0, cellStates.size() * sizeof(uint16_t));
+            originX = newOx;
+            originZ = newOz;
+            ti = 0;
+            for (int lz = 0; lz < ovD; ++lz) {
+                for (int ly = 0; ly < rsy; ++ly) {
+                    size_t dstRow = (size_t)sizeX * ((size_t)ly + (size_t)sizeY * (size_t)(dstLz0 + lz));
+                    std::memcpy(cellTypes.data() + dstRow + (size_t)dstLx0, tmpT.data() + ti, (size_t)ovW);
+                    std::memcpy(cellStates.data() + dstRow + (size_t)dstLx0, tmpS.data() + ti,
+                                (size_t)ovW * sizeof(uint16_t));
+                    ti += (size_t)ovW;
+                }
+            }
+        }
+    }
+
+    // Remap columnModified for overlap locals
+    {
+        std::vector<uint8_t> mapped((size_t)rxCount * (size_t)rzCount, 0);
+        if (hasOverlap) {
+            for (int rz = 0; rz < rzCount; ++rz) {
+                for (int rx = 0; rx < rxCount; ++rx) {
+                    const int wx = oldOx + rx * 16;
+                    const int wz = oldOz + rz * 16;
+                    if (wx < newOx || wx >= newOx + rsx || wz < newOz || wz >= newOz + rsz)
+                        continue;
+                    const int nrx = (wx - newOx) / 16;
+                    const int nrz = (wz - newOz) / 16;
+                    if (nrx < 0 || nrz < 0 || nrx >= rxCount || nrz >= rzCount) continue;
+                    size_t oi = (size_t)rz * (size_t)rxCount + (size_t)rx;
+                    if (oi < columnModified_.size() && columnModified_[oi])
+                        mapped[(size_t)nrz * (size_t)rxCount + (size_t)nrx] = 1;
+                }
+            }
+        }
+        columnModified_.swap(mapped);
+    }
+
+    // Hierarchy: full clear + rebuild overlap only
+    std::fill(aux4000L0_.begin(), aux4000L0_.end(), 0);
+    std::fill(aux4000L1_.begin(), aux4000L1_.end(), 0);
+    std::fill(aux4000L2_.begin(), aux4000L2_.end(), 0);
+    std::fill(aux4000L3_.begin(), aux4000L3_.end(), 0);
+    if (hasOverlap) {
+        const int ox0 = (ovMinX - originX) / 16;
+        const int oz0 = (ovMinZ - originZ) / 16;
+        const int ox1 = (ovMaxX - originX + 15) / 16;
+        const int oz1 = (ovMaxZ - originZ + 15) / 16;
+        for (int rz = oz0; rz < oz1; ++rz)
+            for (int rx = ox0; rx < ox1; ++rx)
+                if (rx >= 0 && rz >= 0 && rx < rxCount && rz < rzCount)
+                    SyncHierarchyColumn(rx, rz);
+    }
+
+    regionOriginRx_ = (originX & ~15) >> 4;
+    regionOriginRz_ = (originZ & ~15) >> 4;
+    dirtyRegionIndices_.clear();
+    dirtyRegions_.clear();
+    for (int rz = 0; rz < regionCountZ_; ++rz) {
+        for (int rx = 0; rx < regionCountX_; ++rx) {
+            Region& r = regions_[(size_t)rz * (size_t)regionCountX_ + (size_t)rx];
+            int wx = (regionOriginRx_ + rx) * 16;
+            int wz = (regionOriginRz_ + rz) * 16;
+            r.Init(wx, 0, wz);
+            r.active() = 1;
+            r.dirty()  = 0;
+        }
+    }
+
+    pendingLoads_.clear();
+    for (int rz = 0; rz < rzCount; ++rz) {
+        for (int rx = 0; rx < rxCount; ++rx) {
+            const int wx = originX + rx * 16;
+            const int wz = originZ + rz * 16;
+            if (wx < oldOx || wx >= oldOx + rsx || wz < oldOz || wz >= oldOz + rsz) {
+                PendingColumn pc;
+                pc.rx = rx;
+                pc.rz = rz;
+                pc.worldX = wx;
+                pc.worldZ = wz;
+                pendingLoads_.push_back(pc);
+            }
+        }
+    }
+
+    if (hasOverlap && (dColX != 0 || dColZ != 0)) {
+        if (dColX > 0) {
+            const int seamWx = newOx + (rxCount - 1 - std::abs(dColX)) * 16;
+            for (int rz = 0; rz < rzCount; ++rz)
+                MarkRegionDirty(seamWx, 0, originZ + rz * 16);
+        } else if (dColX < 0) {
+            const int seamWx = newOx + std::abs(dColX) * 16;
+            for (int rz = 0; rz < rzCount; ++rz)
+                MarkRegionDirty(seamWx, 0, originZ + rz * 16);
+        }
+        if (dColZ > 0) {
+            const int seamWz = newOz + (rzCount - 1 - std::abs(dColZ)) * 16;
+            for (int rx = 0; rx < rxCount; ++rx)
+                MarkRegionDirty(originX + rx * 16, 0, seamWz);
+        } else if (dColZ < 0) {
+            const int seamWz = newOz + std::abs(dColZ) * 16;
+            for (int rx = 0; rx < rxCount; ++rx)
+                MarkRegionDirty(originX + rx * 16, 0, seamWz);
+        }
+    }
+
+    return true;
+}
+
+bool GridData::GenerateWorldStreamingFn(ColumnGenFn fn, void* user, int centerX, int centerZ,
+                                        int residentSX, int residentSY, int residentSZ) {
+    if (!fn || !storage_ || !storage_->IsOpen()) return false;
+    if (logicalMaxX_ <= logicalMinX_ || logicalMaxZ_ <= logicalMinZ_) return false;
+
+    const int y0 = logicalMinY_;
+    const int y1 = logicalMaxY_;
+    const int sy = y1 - y0;
+    streamingWorld_ = true;
+
+    // Generate column-by-column into a tiny resident grid, then SaveColumn
+    for (int wz = logicalMinZ_; wz < logicalMaxZ_; wz += 16) {
+        for (int wx = logicalMinX_; wx < logicalMaxX_; wx += 16) {
+            AllocateResident(16, sy > 0 ? sy : 128, 16, wx, y0, wz);
+            SetBatchFlag(1);
+            fn(user, *this, wx, wz, wx + 16, wz + 16);
+            SetBatchFlag(0);
+            if (!SaveColumn(0, 0)) return false;
+        }
+    }
+
+    // Place window around center and load
+    int rsx = residentSX > 0 ? residentSX : 128;
+    int rsy = residentSY > 0 ? residentSY : (sy > 0 ? sy : 128);
+    int rsz = residentSZ > 0 ? residentSZ : 128;
+    int ox = (centerX - rsx / 2) & ~15;
+    int oz = (centerZ - rsz / 2) & ~15;
+    AllocateResident(rsx, rsy, rsz, ox, y0, oz);
+    const int rxCount = (sizeX + 15) / 16;
+    const int rzCount = (sizeZ + 15) / 16;
+    for (int rz = 0; rz < rzCount; ++rz)
+        for (int rx = 0; rx < rxCount; ++rx)
+            LoadColumn(rx, rz, originX + rx * 16, originZ + rz * 16);
+    SyncHierarchyFromStates();
+    meshesDirty_ = true;
+    return true;
 }
