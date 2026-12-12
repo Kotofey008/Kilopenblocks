@@ -1096,19 +1096,101 @@ void UIDocument::DrawElement(const UIElement& e, float clipX, float clipY, float
                 Texture::TileUV(tu, tv, u0, v0, u1, v1);
                 float midY = (yy0 + yy1) * 0.5f;
                 float midX = (xx0 + xx1) * 0.5f;
-                // Low step: full width bottom half
                 {
                     const GLfloat verts[] = { xx0, midY, xx1, midY, xx1, yy1, xx0, yy1 };
                     float vv0 = v0 + (v1 - v0) * 0.5f;
                     drawTexQuadUV(verts, u0, vv0, u1, v1);
                 }
-                // High step: right half top (classic stair icon)
                 {
                     const GLfloat verts[] = { midX, yy0, xx1, yy0, xx1, midY, midX, midY };
                     float uu0 = u0 + (u1 - u0) * 0.5f;
                     float vv1 = v0 + (v1 - v0) * 0.5f;
                     drawTexQuadUV(verts, uu0, v0, u1, vv1);
                 }
+                continue;
+            }
+
+            // Map 1/128 box → screen cell. Front view uses X (horizontal) and Y
+            // (vertical, 0 bottom). Matches GetBlockIcon GridBoxFace face=2.
+            auto mapBox = [&](int bx0, int by0, int bz0, int bx1, int by1, int bz1,
+                              float& sx0, float& sy0, float& sx1, float& sy1) {
+                (void)bz0; (void)bz1;
+                float cellL = xx1 - xx0, cellT = yy1 - yy0;
+                sx0 = xx0 + cellL * ((float)bx0 / 128.f);
+                sx1 = xx0 + cellL * ((float)bx1 / 128.f);
+                // GL UI y grows downward in some paths; here yy0 is top of cell,
+                // yy1 bottom — match existing torch/stairs (yy0 top, yy1 bottom).
+                sy0 = yy1 - cellT * ((float)by1 / 128.f); // top of box
+                sy1 = yy1 - cellT * ((float)by0 / 128.f); // bottom of box
+                if (sx0 > sx1) { float t = sx0; sx0 = sx1; sx1 = t; }
+                if (sy0 > sy1) { float t = sy0; sy0 = sy1; sy1 = t; }
+            };
+            auto drawBox128 = [&](int bx0, int by0, int bz0, int bx1, int by1, int bz1,
+                                  float u0, float v0, float u1, float v1) {
+                float sx0, sy0, sx1, sy1;
+                mapBox(bx0, by0, bz0, bx1, by1, bz1, sx0, sy0, sx1, sy1);
+                // Crop UV to box fraction of full tile
+                float uu0 = u0 + (u1 - u0) * ((float)bx0 / 128.f);
+                float uu1 = u0 + (u1 - u0) * ((float)bx1 / 128.f);
+                float vv0 = v1 + (v0 - v1) * ((float)by1 / 128.f); // top
+                float vv1 = v1 + (v0 - v1) * ((float)by0 / 128.f); // bottom
+                const GLfloat verts[] = { sx0, sy0, sx1, sy0, sx1, sy1, sx0, sy1 };
+                drawTexQuadUV(verts, uu0, vv0, uu1, vv1);
+            };
+
+            // Fence (BMT5): GetBlockIcon → single centre post 0x38..0x48 full H
+            if (bmt == 5) {
+                tu = (int)mat->uFace(0);
+                tv = (int)mat->vFace(0);
+                float u0, v0, u1, v1;
+                Texture::TileUV(tu, tv, u0, v0, u1, v1);
+                drawBox128(0x38, 0, 0x38, 0x48, 0x80, 0x48, u0, v0, u1, v1);
+                // Hint rails (icon readability): two short side stubs at mid height
+                drawBox128(0x48, 0x30, 0x38, 0x70, 0x48, 0x48, u0, v0, u1, v1);
+                drawBox128(0x10, 0x30, 0x38, 0x38, 0x48, 0x48, u0, v0, u1, v1);
+                continue;
+            }
+
+            // Lamp (BMT8): GetBlockIcon uses GridLampBox(attach=2,w,h) + face ZP
+            // LampBox128: lo/hi = 0x40 ± w*4; for attach 2: X/Y lo..hi, Z 0..h*8
+            // Front view (XY) → small centred square of size w.
+            if (bmt == 8) {
+                tu = (int)mat->uFace(0);
+                tv = (int)mat->vFace(0);
+                float u0, v0, u1, v1;
+                Texture::TileUV(tu, tv, u0, v0, u1, v1);
+                int w = (int)mat->sizeW();
+                int h = (int)mat->sizeH();
+                if (w <= 0) w = 6;
+                if (h <= 0) h = 6;
+                if (w > 16) w = 16;
+                if (h > 16) h = 16;
+                const int lo = 0x40 - w * 4, hi = 0x40 + w * 4;
+                drawBox128(lo, lo, 0, hi, hi, h * 8, u0, v0, u1, v1);
+                continue;
+            }
+
+            // Gate (BMT9): closed silhouette — posts + rails + centre (GetBlockIcon)
+            if (bmt == 9) {
+                tu = (int)mat->uFace(0);
+                tv = (int)mat->vFace(0);
+                float u0, v0, u1, v1;
+                Texture::TileUV(tu, tv, u0, v0, u1, v1);
+                drawBox128(0x70, 0, 0x38, 0x80, 0x80, 0x48, u0, v0, u1, v1);
+                drawBox128(0, 0, 0x38, 0x10, 0x80, 0x48, u0, v0, u1, v1);
+                drawBox128(0x30, 0x20, 0x38, 0x50, 0x70, 0x48, u0, v0, u1, v1);
+                drawBox128(0x10, 0x10, 0x38, 0x70, 0x20, 0x48, u0, v0, u1, v1);
+                drawBox128(0x10, 0x70, 0x38, 0x70, 0x80, 0x48, u0, v0, u1, v1);
+                continue;
+            }
+
+            // Trapdoor (BMT10): thin horizontal slab icon
+            if (bmt == 10) {
+                tu = (int)mat->uFace(0);
+                tv = (int)mat->vFace(0);
+                float u0, v0, u1, v1;
+                Texture::TileUV(tu, tv, u0, v0, u1, v1);
+                drawBox128(0, 0, 0, 0x80, 0x18, 0x80, u0, v0, u1, v1);
                 continue;
             }
 
