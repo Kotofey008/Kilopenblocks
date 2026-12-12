@@ -2531,8 +2531,8 @@ void Game::SelectPrev() {
                 p.doc.ResolveAll((float)screenW_, (float)screenH_);
         }
     }
-    }
 }
+
 void Game::FlyModeToggle() {
     SetFlying(!playerSet_.GetFlying());
 }
