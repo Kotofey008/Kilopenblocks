@@ -143,11 +143,20 @@ private:
     float curveRow_[16]{};
     int sizeX_ = 0, sizeY_ = 0, sizeZ_ = 0;
     int ox_ = 0, oy_ = 0, oz_ = 0;
+    // Match GridData ring bias so light samples stay aligned after SetView without memmove
+    int biasX_ = 0, biasZ_ = 0;
     bool dirty_ = true;
     bool tableDirty_ = true;
 
     int Index(int x, int y, int z) const;
-    int XZIndex(int lx, int lz) const { return lx + sizeX_ * lz; }
+    int XZIndex(int lx, int lz) const {
+        int px = lx + biasX_, pz = lz + biasZ_;
+        if (px >= sizeX_) px -= sizeX_;
+        if (pz >= sizeZ_) pz -= sizeZ_;
+        if (px < 0) px += sizeX_;
+        if (pz < 0) pz += sizeZ_;
+        return px + sizeX_ * pz;
+    }
     void InitDefaultCurves();
 
     void SetSky(int wx, int wy, int wz, int sky);

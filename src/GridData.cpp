@@ -24,6 +24,8 @@ void GridData::InitDimensionsFromWorldBounds() {
     originX = (int)worldMin.x;
     originY = (int)worldMin.y;
     originZ = (int)worldMin.z;
+    biasX_ = 0;
+    biasZ_ = 0;
     int fullX = (int)worldMax.x - originX;
     int fullY = (int)worldMax.y - originY;
     int fullZ = (int)worldMax.z - originZ;
@@ -63,13 +65,79 @@ void GridData::InitDimensionsFromWorldBounds() {
     InitRegions();
 }
 
+int GridData::LocalToPhysicalIndex(int lx, int ly, int lz) const {
+    // Apply ring bias so SetView can rotate the window without memmoving cells.
+    int px = lx + biasX_;
+    int pz = lz + biasZ_;
+    if (px >= sizeX) px -= sizeX;
+    if (pz >= sizeZ) pz -= sizeZ;
+    // bias always in [0, size); lx/lz in range → single subtract is enough
+    if (px < 0) px += sizeX;
+    if (pz < 0) pz += sizeZ;
+    return px + sizeX * (ly + sizeY * pz);
+}
+
 int GridData::CoordToIndex(int x, int y, int z) const {
     int lx = x - originX;
     int ly = y - originY;
     int lz = z - originZ;
     if (lx < 0 || ly < 0 || lz < 0 || lx >= sizeX || ly >= sizeY || lz >= sizeZ)
         return -1;
-    return lx + sizeX * (ly + sizeY * lz);
+    if (biasX_ == 0 && biasZ_ == 0)
+        return lx + sizeX * (ly + sizeY * lz);
+    return LocalToPhysicalIndex(lx, ly, lz);
+}
+
+void GridData::EnsureColumnModifiedSize() {
+    const int rxCount = sizeX > 0 ? (sizeX + 15) / 16 : 0;
+    const int rzCount = sizeZ > 0 ? (sizeZ + 15) / 16 : 0;
+    const size_t n = (size_t)rxCount * (size_t)rzCount;
+    if (columnModified_.size() != n)
+        columnModified_.assign(n, 0);
+}
+
+void GridData::MarkColumnModified(int rx, int rz) {
+    EnsureColumnModifiedSize();
+    const int rxCount = (sizeX + 15) / 16;
+    if (rx < 0 || rz < 0 || rx >= rxCount) return;
+    const int rzCount = (sizeZ + 15) / 16;
+    if (rz >= rzCount) return;
+    columnModified_[(size_t)rz * (size_t)rxCount + (size_t)rx] = 1;
+}
+
+bool GridData::IsColumnModified(int rx, int rz) const {
+    const int rxCount = sizeX > 0 ? (sizeX + 15) / 16 : 0;
+    const int rzCount = sizeZ > 0 ? (sizeZ + 15) / 16 : 0;
+    if (rx < 0 || rz < 0 || rx >= rxCount || rz >= rzCount) return true;
+    if (columnModified_.size() != (size_t)rxCount * (size_t)rzCount) return true;
+    return columnModified_[(size_t)rz * (size_t)rxCount + (size_t)rx] != 0;
+}
+
+void GridData::ClearColumnModified(int rx, int rz) {
+    EnsureColumnModifiedSize();
+    const int rxCount = (sizeX + 15) / 16;
+    const int rzCount = (sizeZ + 15) / 16;
+    if (rx < 0 || rz < 0 || rx >= rxCount || rz >= rzCount) return;
+    columnModified_[(size_t)rz * (size_t)rxCount + (size_t)rx] = 0;
+}
+
+void GridData::ClearColumnCells(int rx, int rz) {
+    if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) return;
+    const int lx0 = rx * 16, lz0 = rz * 16;
+    for (int lz = 0; lz < 16; ++lz) {
+        for (int ly = 0; ly < sizeY; ++ly) {
+            for (int lx = 0; lx < 16; ++lx) {
+                int idx = LocalToPhysicalIndex(lx0 + lx, ly, lz0 + lz);
+                if (idx < 0 || (size_t)idx >= cellTypes.size()) continue;
+                // Hierarchy: clear 0x4000 bit tracking if was set
+                unsigned short old = cellStates[(size_t)idx];
+                cellTypes[(size_t)idx] = 0;
+                cellStates[(size_t)idx] = 0;
+                if (old & 0x4000)
+                    UpdateHierarchy4000(idx, false);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -168,6 +236,13 @@ void GridData::SetCell(int x, int y, int z, unsigned char type, unsigned short s
         // region[rx,rz] + 0x1f = 1  (XZ column)
         MarkRegionDirty(x, y, z);
         meshesDirty_ = true;
+        // Track EXP1 column dirty so SetView can skip saves for untouched strips
+        if (streamingWorld_ && sizeX > 0) {
+            int lxc = x - originX;
+            int lzc = z - originZ;
+            if (lxc >= 0 && lzc >= 0 && lxc < sizeX && lzc < sizeZ)
+                MarkColumnModified(lxc >> 4, lzc >> 4);
+        }
 
         // Neighbour region dirty only on X/Z faces of the 16-column (binary XZ regions).
         // Y is vertical inside the same column — no separate region key.
@@ -3579,6 +3654,7 @@ bool GridData::SaveColumn(int rx, int rz, bool useTransaction) {
     } else {
         SaveChunk();
     }
+    ClearColumnModified(rx, rz);
     return true;
 }
 
@@ -3587,6 +3663,7 @@ bool GridData::LoadColumn(int rx, int rz, int worldX, int worldZ) {
     bool loaded = false;
     if (!LoadChunk(worldX, worldZ, loaded) || !loaded) return false;
     CopyChunkToRegions(rx, rz);
+    ClearColumnModified(rx, rz);
     return true;
 }
 
@@ -3773,6 +3850,8 @@ void GridData::AllocateResident(int sx, int sy, int sz, int ox, int oy, int oz) 
     originX = ox;
     originY = oy;
     originZ = oz;
+    biasX_ = 0;
+    biasZ_ = 0;
     sizeX = sx;
     sizeY = sy;
     sizeZ = sz;
@@ -3783,6 +3862,8 @@ void GridData::AllocateResident(int sx, int sy, int sz, int ox, int oy, int oz) 
     aux4000L1_.assign((n >> 8) + 1, 0);
     aux4000L2_.assign((n >> 12) + 1, 0);
     aux4000L3_.assign((n >> 16) + 1, 0);
+    columnModified_.clear();
+    EnsureColumnModifiedSize();
     InitRegions();
     meshesDirty_ = true;
 }
@@ -3983,8 +4064,10 @@ bool GridData::SetView(float worldX, float worldZ) {
     const int dColX = (newOx - oldOx) / 16;
     const int dColZ = (newOz - oldOz) / 16;
 
-    // 1) Persist leaving columns NOW (data still present). One disk transaction
-    //    for the whole strip — per-column Begin/Commit was the chunk-boundary hitch.
+    EnsureColumnModifiedSize();
+
+    // ---- 1) Persist LEAVING columns (data still addressable under old origin) ----
+    // kiloblocks only writes modified columns. We skip unmodified to cut disk hitch.
     {
         bool anyLeave = false;
         for (int rz = 0; rz < rzCount && !anyLeave; ++rz)
@@ -4000,8 +4083,10 @@ bool GridData::SetView(float worldX, float worldZ) {
                 for (int rx = 0; rx < rxCount; ++rx) {
                     const int wx = oldOx + rx * 16;
                     const int wz = oldOz + rz * 16;
-                    if (wx < newOx || wx >= newOx + rsx || wz < newOz || wz >= newOz + rsz)
-                        SaveColumn(rx, rz, false);
+                    if (wx < newOx || wx >= newOx + rsx || wz < newOz || wz >= newOz + rsz) {
+                        if (IsColumnModified(rx, rz))
+                            SaveColumn(rx, rz, false);
+                    }
                 }
             }
             if (txn && !storage_->CommitTransaction())
@@ -4010,155 +4095,78 @@ bool GridData::SetView(float worldX, float worldZ) {
     }
     pendingSaves_.clear();
 
-    // 2) Shift overlap in flat buffers (idx = lx + sizeX*(ly + sizeY*lz)).
-    const int oldMaxX = oldOx + rsx;
-    const int oldMaxZ = oldOz + rsz;
-    const int newMaxX = newOx + rsx;
-    const int newMaxZ = newOz + rsz;
-    const int ovMinX = (oldOx > newOx) ? oldOx : newOx;
-    const int ovMinZ = (oldOz > newOz) ? oldOz : newOz;
-    const int ovMaxX = (oldMaxX < newMaxX) ? oldMaxX : newMaxX;
-    const int ovMaxZ = (oldMaxZ < newMaxZ) ? oldMaxZ : newMaxZ;
-    const bool hasOverlap = (ovMinX < ovMaxX) && (ovMinZ < ovMaxZ);
-
-    if (hasOverlap) {
-        const int srcLx0 = ovMinX - oldOx;
-        const int srcLz0 = ovMinZ - oldOz;
-        const int ovW = ovMaxX - ovMinX;
-        const int ovD = ovMaxZ - ovMinZ;
-        const int dstLx0 = ovMinX - newOx;
-        const int dstLz0 = ovMinZ - newOz;
-
-        // Pure Z shift: each X*Y slab is contiguous — memmove whole slabs.
-        // Pure X shift with same Z range: memmove each Y-row segment.
-        // General: temp buffer for overlap only (usually one strip less than full).
-        const bool pureZ = (dColX == 0 && dColZ != 0 && ovW == rsx);
-        const bool pureX = (dColZ == 0 && dColX != 0 && ovD == rsz);
-
-        if (pureZ) {
-            // Slab size in cells = sizeX * sizeY. Move ovD slabs from srcLz0 → dstLz0.
-            const size_t slab = (size_t)sizeX * (size_t)sizeY;
-            if (dColZ > 0) {
-                // Window +Z: data moves toward lower local Z
-                std::memmove(cellTypes.data()  + (size_t)dstLz0 * slab,
-                             cellTypes.data()  + (size_t)srcLz0 * slab,
-                             (size_t)ovD * slab);
-                std::memmove(cellStates.data() + (size_t)dstLz0 * slab,
-                             cellStates.data() + (size_t)srcLz0 * slab,
-                             (size_t)ovD * slab * sizeof(uint16_t));
-                // Clear the new high-Z strip
-                const int clearLz0 = dstLz0 + ovD;
-                const int clearD = rsz - clearLz0;
-                if (clearD > 0) {
-                    std::memset(cellTypes.data()  + (size_t)clearLz0 * slab, 0, (size_t)clearD * slab);
-                    std::memset(cellStates.data() + (size_t)clearLz0 * slab, 0,
-                                (size_t)clearD * slab * sizeof(uint16_t));
-                }
-            } else {
-                // Window -Z: data moves toward higher local Z — copy high→low carefully
-                std::memmove(cellTypes.data()  + (size_t)dstLz0 * slab,
-                             cellTypes.data()  + (size_t)srcLz0 * slab,
-                             (size_t)ovD * slab);
-                std::memmove(cellStates.data() + (size_t)dstLz0 * slab,
-                             cellStates.data() + (size_t)srcLz0 * slab,
-                             (size_t)ovD * slab * sizeof(uint16_t));
-                const int clearD = dstLz0;
-                if (clearD > 0) {
-                    std::memset(cellTypes.data(), 0, (size_t)clearD * slab);
-                    std::memset(cellStates.data(), 0, (size_t)clearD * slab * sizeof(uint16_t));
-                }
-            }
-            originX = newOx;
-            originZ = newOz;
-        } else if (pureX) {
-            // X is the contiguous axis: each row is sizeX bytes at
-            //   base = sizeX * (ly + sizeY * lz)
-            // Binary/kiloblocks avoid this cost via ring window (PosMod); we keep
-            // linear buffers so pure-X still memmoves. Tight loops + no lambda
-            // call overhead; clear leaving strip in a second pass.
-            const int clearW = rsx - ovW;
-            uint8_t* types = cellTypes.data();
-            uint16_t* states = cellStates.data();
-            if (dColX > 0) {
-                // Window +X: data moves toward lower local X
-                for (int lz = 0; lz < rsz; ++lz) {
-                    for (int ly = 0; ly < rsy; ++ly) {
-                        size_t rowBase = (size_t)sizeX * ((size_t)ly + (size_t)sizeY * (size_t)lz);
-                        std::memmove(types + rowBase + (size_t)dstLx0,
-                                     types + rowBase + (size_t)srcLx0, (size_t)ovW);
-                        std::memmove(states + rowBase + (size_t)dstLx0,
-                                     states + rowBase + (size_t)srcLx0,
-                                     (size_t)ovW * sizeof(uint16_t));
-                        if (clearW > 0) {
-                            std::memset(types + rowBase + (size_t)(dstLx0 + ovW), 0, (size_t)clearW);
-                            std::memset(states + rowBase + (size_t)(dstLx0 + ovW), 0,
-                                        (size_t)clearW * sizeof(uint16_t));
-                        }
-                    }
-                }
-            } else {
-                // Window -X: data moves toward higher local X
-                for (int lz = 0; lz < rsz; ++lz) {
-                    for (int ly = 0; ly < rsy; ++ly) {
-                        size_t rowBase = (size_t)sizeX * ((size_t)ly + (size_t)sizeY * (size_t)lz);
-                        std::memmove(types + rowBase + (size_t)dstLx0,
-                                     types + rowBase + (size_t)srcLx0, (size_t)ovW);
-                        std::memmove(states + rowBase + (size_t)dstLx0,
-                                     states + rowBase + (size_t)srcLx0,
-                                     (size_t)ovW * sizeof(uint16_t));
-                        if (dstLx0 > 0) {
-                            std::memset(types + rowBase, 0, (size_t)dstLx0);
-                            std::memset(states + rowBase, 0, (size_t)dstLx0 * sizeof(uint16_t));
-                        }
-                    }
-                }
-            }
-            originX = newOx;
-            originZ = newOz;
-        } else {
-            const size_t ovCells = (size_t)ovW * (size_t)rsy * (size_t)ovD;
-            std::vector<uint8_t>  tmpTypes(ovCells);
-            std::vector<uint16_t> tmpStates(ovCells);
-            for (int lz = 0; lz < ovD; ++lz) {
-                for (int ly = 0; ly < rsy; ++ly) {
-                    const size_t srcBase = (size_t)srcLx0
-                        + (size_t)sizeX * ((size_t)ly + (size_t)sizeY * (size_t)(srcLz0 + lz));
-                    const size_t dstBase = (size_t)ovW * ((size_t)ly + (size_t)rsy * (size_t)lz);
-                    std::memcpy(tmpTypes.data()  + dstBase, cellTypes.data()  + srcBase, (size_t)ovW);
-                    std::memcpy(tmpStates.data() + dstBase, cellStates.data() + srcBase,
-                                (size_t)ovW * sizeof(uint16_t));
-                }
-            }
-            std::fill(cellTypes.begin(),  cellTypes.end(),  0);
-            std::fill(cellStates.begin(), cellStates.end(), 0);
-            originX = newOx;
-            originZ = newOz;
-            for (int lz = 0; lz < ovD; ++lz) {
-                for (int ly = 0; ly < rsy; ++ly) {
-                    const size_t srcBase = (size_t)ovW * ((size_t)ly + (size_t)rsy * (size_t)lz);
-                    const size_t dstBase = (size_t)dstLx0
-                        + (size_t)sizeX * ((size_t)ly + (size_t)sizeY * (size_t)(dstLz0 + lz));
-                    std::memcpy(cellTypes.data()  + dstBase, tmpTypes.data()  + srcBase, (size_t)ovW);
-                    std::memcpy(cellStates.data() + dstBase, tmpStates.data() + srcBase,
-                                (size_t)ovW * sizeof(uint16_t));
-                }
+    // ---- 2) Ring shift: NO full-volume memmove (was the chunk-boundary lag) ----
+    // Physical cells for OVERLAP stay put. We rotate bias so
+    //   physical = (windowLocal + bias) mod size
+    // still points at the same world cells after origin moves.
+    // Leaving strips are zeroed; incoming strips are queued for ProcessStreaming.
+    //
+    // Clear leaving columns while still under OLD origin/bias mapping.
+    for (int rz = 0; rz < rzCount; ++rz) {
+        for (int rx = 0; rx < rxCount; ++rx) {
+            const int wx = oldOx + rx * 16;
+            const int wz = oldOz + rz * 16;
+            if (wx < newOx || wx >= newOx + rsx || wz < newOz || wz >= newOz + rsz) {
+                ClearColumnCells(rx, rz);
+                ClearColumnModified(rx, rz);
             }
         }
-    } else {
-        std::fill(cellTypes.begin(),  cellTypes.end(),  0);
-        std::fill(cellStates.begin(), cellStates.end(), 0);
-        originX = newOx;
-        originZ = newOz;
     }
 
-    // Hierarchy: spatial indices changed — full rebuild of aux maps, but only
-    // from remaining overlap bits (new columns still zero / pending load).
+    // Advance ring bias by the same delta as the origin (mod size).
+    // dWorld = newOx - oldOx is a multiple of 16; size is multiple of 16.
+    auto modAdvance = [](int bias, int delta, int size) {
+        if (size <= 0) return 0;
+        int b = bias + delta;
+        b %= size;
+        if (b < 0) b += size;
+        return b;
+    };
+    biasX_ = modAdvance(biasX_, newOx - oldOx, rsx);
+    biasZ_ = modAdvance(biasZ_, newOz - oldOz, rsz);
+
+    // Remap columnModified_ from old local rx/rz → new (overlap only).
+    {
+        std::vector<uint8_t> mapped((size_t)rxCount * (size_t)rzCount, 0);
+        for (int rz = 0; rz < rzCount; ++rz) {
+            for (int rx = 0; rx < rxCount; ++rx) {
+                const int wx = oldOx + rx * 16;
+                const int wz = oldOz + rz * 16;
+                if (wx < newOx || wx >= newOx + rsx || wz < newOz || wz >= newOz + rsz)
+                    continue;
+                const int nrx = (wx - newOx) / 16;
+                const int nrz = (wz - newOz) / 16;
+                if (nrx < 0 || nrz < 0 || nrx >= rxCount || nrz >= rzCount) continue;
+                if (IsColumnModified(rx, rz))
+                    mapped[(size_t)nrz * (size_t)rxCount + (size_t)nrx] = 1;
+            }
+        }
+        columnModified_.swap(mapped);
+    }
+
+    originX = newOx;
+    originZ = newOz;
+
+    // After bias rotate, physical slots that held LEAVING world columns now
+    // correspond to NEW window locals (incoming). Those slots were cleared above
+    // under the old local rx/rz labels. Map old leave (rx,rz) → new local index
+    // and ensure columnModified is clear for the NEW slot.
+    // old local lx = wx - oldOx; new local = wx - newOx for OVERLAP only.
+    // For LEAVING, new window has different world in that physical slot.
+
+    // Hierarchy: cheap full clear + rebuild overlap only (same as before).
     std::fill(aux4000L0_.begin(), aux4000L0_.end(), 0);
     std::fill(aux4000L1_.begin(), aux4000L1_.end(), 0);
     std::fill(aux4000L2_.begin(), aux4000L2_.end(), 0);
     std::fill(aux4000L3_.begin(), aux4000L3_.end(), 0);
+    const int oldMaxX = oldOx + rsx, oldMaxZ = oldOz + rsz;
+    const int newMaxX = newOx + rsx, newMaxZ = newOz + rsz;
+    const int ovMinX = (oldOx > newOx) ? oldOx : newOx;
+    const int ovMinZ = (oldOz > newOz) ? oldOz : newOz;
+    const int ovMaxX = (oldMaxX < newMaxX) ? oldMaxX : newMaxX;
+    const int ovMaxZ = (oldMaxZ < newMaxZ) ? oldMaxZ : newMaxZ;
+    const bool hasOverlap = (ovMinX < ovMaxX && ovMinZ < ovMaxZ);
     if (hasOverlap) {
-        // Only scan overlap columns (not the whole resident) — big win.
         const int ox0 = (ovMinX - originX) / 16;
         const int oz0 = (ovMinZ - originZ) / 16;
         const int ox1 = (ovMaxX - originX + 15) / 16;
@@ -4169,7 +4177,7 @@ bool GridData::SetView(float worldX, float worldZ) {
                     SyncHierarchyColumn(rx, rz);
     }
 
-    // 3) Rebind region control blocks
+    // Rebind region control blocks to new window world coords
     regionOriginRx_ = (originX & ~15) >> 4;
     regionOriginRz_ = (originZ & ~15) >> 4;
     dirtyRegionIndices_.clear();
@@ -4185,7 +4193,7 @@ bool GridData::SetView(float worldX, float worldZ) {
         }
     }
 
-    // 4) Queue incoming columns (binary/kiloblocks: ProcessChunk drains later)
+    // Queue incoming columns (kiloblocks pendingChunks_)
     pendingLoads_.clear();
     for (int rz = 0; rz < rzCount; ++rz) {
         for (int rx = 0; rx < rxCount; ++rx) {
@@ -4202,13 +4210,9 @@ bool GridData::SetView(float worldX, float worldZ) {
         }
     }
 
-    // 5) Immediately dirty the seam between old overlap and new strips so
-    //    water faces/corners re-mesh once neighbours arrive. Also dirty the
-    //    resident strip that faces the new content (was edge → now interior).
+    // Seam dirty so water faces / neighbour occlusion remesh when new cols arrive
     if (hasOverlap && (dColX != 0 || dColZ != 0)) {
-        // Columns that stayed resident and touch the new strip
         if (dColX > 0) {
-            // New content on +X side → dirty the highest-X overlap column
             const int seamWx = newOx + (rxCount - 1 - std::abs(dColX)) * 16;
             for (int rz = 0; rz < rzCount; ++rz)
                 MarkRegionDirty(seamWx, 0, originZ + rz * 16);

@@ -309,6 +309,9 @@ public:
     void UpdateHierarchy4000(int cellIndex, bool bitOn);
     int sizeX = 0, sizeY = 0, sizeZ = 0;     // dims used for index (orig +0x44 / +0x50 related)
     int originX = 0, originY = 0, originZ = 0;
+    // Ring bias (kiloblocks PosMod-style): physical index = (local + bias) mod size.
+    // Lets SetView re-center without memmoving the entire resident volume (chunk lag).
+    int biasX_ = 0, biasZ_ = 0;
     // materials at binary +0xe8; capacity +0xe0 (=256)
     std::vector<Material> materials;
     int materialCount = 0;
@@ -450,6 +453,10 @@ public:
 
     void InitDimensionsFromWorldBounds();
     int CoordToIndex(int x, int y, int z) const;
+    // Window-local → physical (applies bias). lx,lz in [0,size).
+    int LocalToPhysicalIndex(int lx, int ly, int lz) const;
+    int BiasX() const { return biasX_; }
+    int BiasZ() const { return biasZ_; }
 
     // Chunk key encoding (Ghidra EncodeWorldPos @ 0xb2300):
     // key = ((floor_div16(z)+0x8000)<<16) | (floor_div16(x)+0x8000)  — Z high, X low
@@ -548,6 +555,13 @@ private:
     // Deferred streaming (binary ProcessChunk / kiloblocks pendingChunks_)
     std::vector<PendingColumn> pendingSaves_;
     std::vector<PendingColumn> pendingLoads_;
+    // Per XZ-column dirty for EXP1 save skip (kiloblocks ChunkColumn.modified)
+    std::vector<uint8_t> columnModified_; // rxCount * rzCount, 1 if edited since load/save
+    void EnsureColumnModifiedSize();
+    void MarkColumnModified(int rx, int rz);
+    bool IsColumnModified(int rx, int rz) const;
+    void ClearColumnModified(int rx, int rz);
+    void ClearColumnCells(int rx, int rz); // zero 16×Y×16 physical cells
 
     ColumnGenFn streamGenFn_ = nullptr;
     void* streamGenUser_ = nullptr;
