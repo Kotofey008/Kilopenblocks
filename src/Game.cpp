@@ -1653,8 +1653,14 @@ void Game::EnterGameList() {
     }
     menuOpen_ = true;
     input_.SetMenuMode(true);
+    // Layout first so screenshot/play screenRect are valid for text placement.
+    for (auto& p : uiPanels_) {
+        if (!p.visible || !p.loaded) continue;
+        if (p.sceneName.find("select_terrain") != std::string::npos)
+            p.doc.ResolveAll((float)screenW_, (float)screenH_);
+    }
     UpdateGameListUI();
-    // Layout hit-rects now so prev/next are clickable immediately
+    // Second resolve after visibility toggles on prev/next
     for (auto& p : uiPanels_) {
         if (!p.visible || !p.loaded) continue;
         if (p.sceneName.find("select_terrain") != std::string::npos)
@@ -1860,16 +1866,30 @@ void Game::UpdateGameListUI() {
     if (play) {
         play->visible = true;
         play->hitTest = true;
-        // Binary: text sits under the screenshot area (bottom of play button).
-        // textAlignY=0.5 + textPosY ≈ h/2 + extra → near bottom. Use bottom align
-        // so the date is not vertically centred over the image.
+        // Date / index must sit BELOW the screenshot preview, not over it.
+        // Design TextPosition (0,166) + center align lands mid-play and collides
+        // with the centred screenshot (330×198 inside 398×266 play).
         play->textAlignX = 0.5f;
-        play->textAlignY = 1.0f; // bottom of element
-        // Small upward inset so glyphs aren't flush with the frame edge
-        float inset = play->sizeH > 0.f ? play->sizeH * 0.06f : 12.f;
-        if (play->screenRect.h > 0.f) inset = play->screenRect.h * 0.06f;
+        play->textAlignY = 0.f; // top of text = play.y + textPosY
         play->textPosX = 0.f;
-        play->textPosY = -inset;
+        float textPosY = 0.f;
+        if (screenshot && screenshot->screenRect.h > 0.f && play->screenRect.h > 0.f) {
+            // Screen-space: just under the preview, still inside play
+            float shotBottom = screenshot->screenRect.y + screenshot->screenRect.h;
+            float playTop = play->screenRect.y;
+            float playBot = playTop + play->screenRect.h;
+            textPosY = shotBottom - playTop + 6.f;
+            // Keep a line of text inside the play button
+            float maxPos = playBot - playTop - 28.f;
+            if (textPosY > maxPos) textPosY = maxPos;
+            if (textPosY < 0.f) textPosY = 0.f;
+        } else {
+            // Fallback before first layout: bottom band of play
+            float ph = play->screenRect.h > 0.f ? play->screenRect.h
+                                                : (play->sizeH > 0.f ? play->sizeH : 266.f);
+            textPosY = ph * 0.78f;
+        }
+        play->textPosY = textPosY;
         char tmod[64];
         TimeStrLocal(tmod, (int)sizeof(tmod), hdr.modificationTime);
         char text[128];
@@ -2481,8 +2501,12 @@ void Game::SelectNext() {
     if (gameList_.empty()) return;
     if (gameListIndex_ + 1 < (int)gameList_.size()) {
         ++gameListIndex_;
+        for (auto& p : uiPanels_) {
+            if (!p.visible || !p.loaded) continue;
+            if (p.sceneName.find("select_terrain") != std::string::npos)
+                p.doc.ResolveAll((float)screenW_, (float)screenH_);
+        }
         UpdateGameListUI();
-        // Re-resolve so hit-rects for prev/next match new visibility
         for (auto& p : uiPanels_) {
             if (!p.visible || !p.loaded) continue;
             if (p.sceneName.find("select_terrain") != std::string::npos)
@@ -2495,12 +2519,18 @@ void Game::SelectPrev() {
     if (gameList_.empty()) return;
     if (gameListIndex_ > 0) {
         --gameListIndex_;
+        for (auto& p : uiPanels_) {
+            if (!p.visible || !p.loaded) continue;
+            if (p.sceneName.find("select_terrain") != std::string::npos)
+                p.doc.ResolveAll((float)screenW_, (float)screenH_);
+        }
         UpdateGameListUI();
         for (auto& p : uiPanels_) {
             if (!p.visible || !p.loaded) continue;
             if (p.sceneName.find("select_terrain") != std::string::npos)
                 p.doc.ResolveAll((float)screenW_, (float)screenH_);
         }
+    }
     }
 }
 void Game::FlyModeToggle() {

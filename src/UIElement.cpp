@@ -524,13 +524,17 @@ void UIDocument::ResolveAll(float screenW, float screenH) {
             float parentH = sets->parent ? sets->parent->screenRect.h : screenH;
             float h = sets->screenRect.h;
 
-            // Primary: bottom of page tabs = top of first material slot button
-            float newY = mtl0->screenRect.y - h;
+            // Gap so page-number glyphs/shadows never sit inside the 3×3 palette.
+            // Design abutment was exact; scaled fonts + frame insets need air.
+            const float kGap = 10.f;
+
+            // Primary: bottom of page tabs = top of first material slot − gap
+            float newY = mtl0->screenRect.y - h - kGap;
 
             // Also never overlap the GridModelMtl panel itself
             if (UIElement* grid = Find("menu_GM0_mtl")) {
                 if (grid->screenRect.h > 0.f) {
-                    float byGrid = grid->screenRect.y - h;
+                    float byGrid = grid->screenRect.y - h - kGap;
                     if (byGrid < newY) // smaller Y = higher on screen
                         newY = byGrid;
                 }
@@ -548,14 +552,15 @@ void UIDocument::ResolveAll(float screenW, float screenH) {
             sets->posY = newY - parentTop - (parentH - h) * sets->yAlign;
 
             // Apply immediately: parent rect + all page-tab children
-            if (sets->screenRect.y != newY || true) {
-                sets->screenRect.y = newY;
-                sets->screenRect.h = h;
-                // Children are laid out relative to parent screenRect
-                for (auto* ch : sets->children) {
-                    if (!ch) continue;
-                    ch->ResolveLayout(screenW, screenH);
-                }
+            sets->screenRect.y = newY;
+            sets->screenRect.h = h;
+            // Bottom-align page labels inside the strip (YAlign 0.5 left a dead
+            // band under the digits that still looked like overlap with slots).
+            for (auto* ch : sets->children) {
+                if (!ch) continue;
+                ch->yAlign = 1.f; // bottom of sets
+                ch->posY = -2.f;  // tiny inset above strip bottom
+                ch->ResolveLayout(screenW, screenH);
             }
         }
     }
