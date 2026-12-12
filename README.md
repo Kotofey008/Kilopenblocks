@@ -1,66 +1,105 @@
-# Exploration Lite 1.3.3 — Reverse-Engineered Reimplementation
+# Kilopenblocks
 
-Native C++ reimplementation of **Exploration Lite 1.3.3** (`com.explorationbase.ExplorationLite`) for Android, recovered from the original `libExplorationLite.so` with Rizin.
+> Open-source reimplementation of **Kiloblocks** (ex. *Exploration*), based on Exploration v1.3.3.
 
-Original version string: `Exploration Lite 1.3.3 (c) Andrzej Chomiak`
+**Kilopenblocks** is a native multiplatform C++ reimplementation of Exploration Lite 1.3.3
+(`com.explorationbase.ExplorationLite`), recovered from the original
+`libExplorationLite.so` through reverse engineering (Rizin & Ghidra) and rebuilt as readable,
+maintainable source code.
+
+Original version string: `Exploration Lite 1.3.3 (c) Andrzej Chomiak`.
+
+<!-- ============================================================
+     STABLE ZONE — content below rarely changes.
+     Only touch this if the project's identity, layout, or build
+     pipeline actually changes. Routine code fixes and new features
+     do NOT require editing this file.
+     ============================================================ -->
 
 ## Status
 
-Playable source complete; host-compile clean for non-Android modules.  
-Build the APK with NDK (local or GitHub Actions).
+The project is in active development. The core engine (world generation,
+rendering, lighting, player, saving/loading and etc.) is implemented; the current,
+line-by-line implementation status is tracked in [`docs/PROGRESS.md`](docs/PROGRESS.md)
+— that file is the single source of truth for what works and what doesn't,
+so it is updated alongside the code, not this README.
 
-## Features recovered / implemented
+## Features
 
-| System | Notes |
-|--------|-------|
-| BlockDef | 113 blocks from `assets/scenes/blocks.txt` |
-| GridData | type+state cells, region 16, EncodeWorldPos |
-| Noise / Terrain / Trees | Earth generator, LCG 0x343FD, oak/birch |
-| Mesh | PCT1Vertex stride 24, greedy mesher |
-| Texture | blocks.png 256² atlas, per-face UVs |
-| Lighting | sky+block nibble pack, torch emit 14, BFS |
-| Clouds / SkyBox | scroll plane, sun/moon, time-of-day |
-| Font / HUD | selected block + time overlay |
-| Entity / Player / Camera / Input | move, look, dig/place |
-| Water | fall + horizontal spread tick |
-| Save / Load | ELW1 world format |
-| Entry | `android_main` → NativeActivity |
+Implemented as game systems (current details and edge cases live in `docs/PROGRESS.md`):
 
-## Build
+- **World** — procedural terrain generation (Earth, Shore, Flat and Test generators), trees, block storage with type + state cells.
+- **Rendering** — chunk meshing with greedy geometry, texture atlas with per-face UVs, sky / clouds / sun & moon with time of day.
+- **Lighting** — sky and block light propagation, light sources.
+- **Gameplay** — player movement and camera, block breaking and placing, liquid spreading, block states modification.
+- **Persistence** — original world save format (EXPS).
+- **UI / HUD** — block palette selection, on-screen controls.
 
-### GitHub Actions
-Push to `main` or run the **Build ExplorationLite APK** workflow. Artifact: `ExplorationLite-reimpl-debug.apk`.
+<!-- ============================================================
+     END OF STABLE ZONE
+     ============================================================ -->
 
-### Local
-```bash
-# requires NDK r21+ and Android SDK platform 19
+## Building
+
+The full, up-to-date build instructions (local NDK build and APK packaging steps)
+live in [`BUILD.md`](BUILD.md). Build via GitHub Actions is also available:
+the *Build ExplorationLite APK* workflow runs on push to `main` and publishes
+the debug APK as a workflow artifact.
+
+Quick native library build (requires Android NDK r21+ and Android SDK platform 19+):
+
+```sh
 ndk-build -C jni NDK_PROJECT_PATH=. \
-  APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk
-# then package — see BUILD.md
+    APP_BUILD_SCRIPT=jni/Android.mk \
+    NDK_APPLICATION_MK=jni/Application.mk
 ```
 
-## Layout
+## Project layout
 
-```
-include/   public headers
-src/       implementation
-jni/       Android.mk, Application.mk
-assets/    scenes, textures, font, ui (from original APK)
-res/       Android resources
-docs/      PROGRESS.md, analysis notes
-```
+| Path        | Contents                                            |
+|-------------|-----------------------------------------------------|
+| `include/`  | Public headers                                      |
+| `src/`      | Implementation (engine systems, game logic)         |
+| `jni/`      | Android build scripts: `Android.mk`, `Application.mk` |
+| `assets/`   | Scenes, textures, font, UI assets (open-source remake) |
+| `res/`      | Android resources                                   |
+| `docs/`     | `PROGRESS.md` and reverse-engineering analysis notes |
 
 ## Controls (touch)
 
-| Input | Action |
-|-------|--------|
-| Left half drag | Move |
-| Right half drag | Look |
-| Short tap | Break block |
-| Long press | Place selected block |
-| Palette messages | `Game SelectPaletteItem N` |
+| Input (Mobile)   | Input (Desktop) | Action                  |
+|------------------|-----------------|-------------------------|
+| On-screen arrows | "WASD"          | Move                    |
+| Drag the screen  | Mouse           | Look                    |
+| "Delete"         | LMB             | Break block             |
+| "Add"            | RMB             | Place selected block    |
+| "Menu ▶"        | "E"             | Inventory Menu          |
+
+## Documentation
+
+- [`BUILD.md`](BUILD.md) — how to build the native library and package the APK.
+- [`docs/PROGRESS.md`](docs/PROGRESS.md) — implementation status, what is done and what is next.
+- `docs/` also contains reverse-engineering notes on the original binary (fully Ai-generated).
+
+## Contributing
+
+PRs and issue reports are welcome. When implementing or fixing a system,
+please update `docs/PROGRESS.md` together with the code — the README itself
+does not need to change for routine development.
 
 ## License / credit
 
-Reverse-engineering for interoperability and preservation.  
-Original game © Andrzej Chomiak.
+Reverse engineering is done for interoperability and preservation purposes.
+
+- Original game **Exploration (Lite), Kiloblocks (Lite)** © Andrzej Chomiak.
+- Shore generator and liquids animations were implemented with the help of [`thebadinteger's kiloblocks reconstruction`](https://github.com/thebadinteger/kiloblocks).
+- This project is an independent reimplementation; it does not distribute
+  any original code or assets taken from the binary, and it is not affiliated
+  with the original author.
+- All assets in `assets/` folder are open to use under Apache 2.0 license. 
+
+## DISCLAIMER
+
+**NOT AFFILATED WITH OR ENDORSED BY Andrzej Chomiak AND/OR Render To Texture.**
+
+**Not an official Minecraft product. We are in no way affiliated with or endorsed by Mojang Synergies AB, Microsoft Corporation or other rightsholders.**

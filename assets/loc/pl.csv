@@ -20,11 +20,11 @@ Rozmiar terenu:
 Położenie: 
 Nazwa pliku: 
 Rozmiar pliku: "
-QuestionDelete,"Usunąć?"
+QuestionDelete,"  Usunąć?  "
 Yes,"Tak"
 FullVersion,"Pełna
 Wersja"
-FullVersionText,"Pełna wersja gry Exploration pozwala na zapis stanu gry."
+FullVersionText,"Pełna wersja gry Kiloblocks pozwala na zapis stanu gry."
 BuyFullVersion,"Kup pełną wersję"
 NoSavedGames,"Brak zapisów stanu gry."
 MaxNumOfSaveGames,"Osiągnięto maksymalną liczbę zapisów stanu gry."
@@ -37,6 +37,7 @@ DamagedSavedGame,"Uszkodzony zapis gry."
 TouchAndMoveTheBlocks,"Dotknij i przesuń bloki."
 NewTerrainMenuName,"Nowy teren"
 TerrainType,"Typ terenu: "
+TerrainTypeShore,"Wybrzeże"
 TerrainTypeEarth,"Ziemia"
 TerrainTypeFlat,"Płaski"
 TerrainTypeTest,"Latające bloki"
@@ -87,9 +88,10 @@ ScreenSizeTablet,"Tablet"
 MoreOptions,"Więcej opcji..."
 Continue,"Kontynuuj..."
 Connecting,"Łączenie..."
+ExplorationLite,"Kilopenblocks"
 FullVersionUnlocked,"Pełna wersja jest odblokowana."
-NoInternetConnection,"Błąd: Brak połączenia z Internetem."
-ServiceUnavailable,"Błąd: Serwer nie odpowiada.
+ErrorNoInternetConnection,"Błąd: Brak połączenia z Internetem."
+ErrorServiceUnavailable,"Błąd: Serwer nie odpowiada.
 
 Sprawdź połączenie z Internetem i spróbuj ponownie."
-UnableToWriteFile,"Błąd: Nie można zapisać pliku."
+ErrorUnableToWriteFile,"Błąd: Nie można zapisać pliku."

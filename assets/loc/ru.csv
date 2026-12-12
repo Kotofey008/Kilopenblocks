@@ -1,0 +1,102 @@
+﻿MoveForward,"↑"
+MoveBackward,"↓"
+MoveLeft,"←"
+MoveRight,"→"
+Jump,"⇡"
+Add,"Поста-
+вить"
+Delete,"Сломать"
+Toggle,"Вкл/выкл"
+Menu,"  Меню ‣"
+Inv, "... "
+NewTerrain,"Новый
+мир"
+SelectTerrain,"Выбрать
+мир"
+Options,"Опции"
+File,"Изменить"
+Copy,"Копиро-
+вать"
+FileProperties,"Создан: 
+Изменен: 
+Размер мира: 
+Положение: 
+Имя файла: 
+Размер файла: "
+QuestionDelete,"  Удалить?  "
+Yes,"Да"
+FullVersion,"Полная
+версия"
+FullVersionText,"В полной версии игры Kiloblocks доступна функция сохранения."
+BuyFullVersion,"Купить полную версию"
+NoSavedGames,"Нет сохраненных игр."
+MaxNumOfSaveGames,"У вас максимальное количество сохраненных игр."
+GameLoaded,"Игра загружена."
+Deleted,"Файл удален."
+Copied,"Файл скопирован."
+UnableToReadFile,"Ошибка чтения файла."
+UnableToWriteFile,"Ошибка записи файла."
+DamagedSavedGame,"Сохраненная игра повреждена."
+TouchAndMoveTheBlocks,"Нажмите и перемещайте блоки."
+NewTerrainMenuName,"Новый мир"
+TerrainType,"Тип мира: "
+TerrainTypeShore,"Побережье"
+TerrainTypeEarth,"Земля"
+TerrainTypeFlat,"Плоский"
+TerrainTypeTest,"Парящие блоки"
+More,"Еще…"
+Create,"Создать"
+NewTerrainSubMenuName,"Новый мир ‣ "
+TerrainSize,"Размер
+мира"
+GroundLevel,"Уровень
+земли"
+FlyingBlocks,"Парящие
+блоки"
+OptionsMenuName,"Опции"
+GraphicsOptions,"Графика"
+ControlsOptions,"Управ-
+ление"
+GameOptions,"Игра"
+Flying,"Лететь"
+Walking,"Идти"
+GraphicsMenuName,"Опции ‣ Графика"
+DrawDistance,"Расст. отрисовки:
+"
+DrawDistanceFar,"далеко"
+DrawDistanceNormal,"нормально"
+DrawDistanceShort,"близко"
+DrawDistanceTiny,"очень близко"
+LeavesQuality,"Качество листвы:
+"
+Performance,"среднее"
+HighPerformance,"низкое"
+Quality,"высокое"
+Clouds,"Облака:
+"
+CloudsOn,"вкл."
+CloudsOff,"откл."
+AnimatedWater,"Анимация воды:
+"
+AnimatedWaterOn,"вкл."
+AnimatedWaterOff,"откл."
+Apply,"Приме-
+нить"
+GameMenuName,"Опции ‣ Игра"
+Time,"Время"
+ControlsMenuName,"Опции ‣ Управление"
+Sensitivity,"Отклик"
+ScreenSize,"Масштаб экрана"
+ScreenSizePhone,"мобильный"
+ScreenSizeSmallTablet,"мал. планшет"
+ScreenSizeTablet,"планшет"
+MoreOptions,"More options..."
+Continue,"Продолжить..."
+Connecting,"Соединение..."
+ExplorationLite,"Kilopenblocks"
+FullVersionUnlocked,"Открыта полная версия."
+ErrorNoInternetConnection,"Ошибка: нет соединения с интернетом."
+ErrorServiceUnavailable,"Ошибка: сервер не отвечает.
+
+Проверьте соединение с интернетом и повторите попытку."
+ErrorUnableToWriteFile,"Ошибка: не удается записать файл."
