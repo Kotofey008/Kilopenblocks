@@ -1383,12 +1383,13 @@ void RegionMesher::AddBlockFace(MeshBuffer& out, GridData& grid, int x, int y, i
         return;
     }
 
-    // ---- BMT 9 gate — bit0 axis, bit1 open, bit2 open-side → 4 open directions
-    // Closed: 2 orientations (axis). Open: axis×side = 4 wing layouts (kiloblocks).
+    // ---- BMT 9 fence gate — kiloblocks AddGateFace (GridDataShapes.cpp)
+    // Units 1/128. bit0=axis (0: posts on ±X; 1: posts on ±Z), bit1=open, bit2=open side.
+    // Closed is NOT a solid panel: posts + top/bottom rails + centre bar → two holes.
     if (cls == 9) {
         if (ourFace != 0) return;
         auto emitAll = [&](int x0, int y0, int z0, int x1, int y1, int z1) {
-            int b[6] = {x0,y0,z0,x1,y1,z1};
+            int b[6] = {x0, y0, z0, x1, y1, z1};
             for (int of = 0; of < 6; ++of) {
                 int bf = OurToBin(of);
                 float uv[8], u0, v0, u1, v1;
@@ -1397,17 +1398,24 @@ void RegionMesher::AddBlockFace(MeshBuffer& out, GridData& grid, int x, int y, i
                 EmitBoxOurFace(out, fx, fy, fz, b, of, uv, c);
             }
         };
-        const bool axisZ = (st & 1) != 0; // bit0: 0 = posts on X (panel in XZ along Z), 1 = posts on Z
+        const bool axisZ = (st & 1) != 0;
         const bool open = (st & 2) != 0;
-        const bool side = (st & 4) != 0;  // bit2 open side
+        const bool side = (st & 4) != 0; // lo = !side in kiloblocks
+
+        // Posts (thick edge beams) — always
         if (!axisZ) {
-            // Posts on ±X ends
-            emitAll(0x70, 0, 0x38, 0x80, 0x80, 0x48);
-            emitAll(0, 0, 0x38, 0x10, 0x80, 0x48);
-            if (open) {
-                // Wings swing into ±Z from each post (side selects which Z half)
-                const int a0 = side ? 0x68 : 8, a1 = side ? 0x78 : 0x18;
-                const int r0 = side ? 0x48 : 0x18, r1 = side ? 0x68 : 0x38;
+            emitAll(0x70, 0, 0x38, 0x80, 0x80, 0x48); // +X post
+            emitAll(0, 0, 0x38, 0x10, 0x80, 0x48);    // -X post
+        } else {
+            emitAll(0x38, 0, 0x70, 0x48, 0x80, 0x80); // +Z post
+            emitAll(0x38, 0, 0, 0x48, 0x80, 0x10);    // -Z post
+        }
+
+        if (open) {
+            // Wings at posts + short rails (kiloblocks open branch)
+            const int a0 = side ? 0x68 : 8, a1 = side ? 0x78 : 0x18;
+            const int r0 = side ? 0x48 : 0x18, r1 = side ? 0x68 : 0x38;
+            if (!axisZ) {
                 emitAll(0, 0x10, a0, 0x10, 0x80, a1);
                 emitAll(0, 0x10, r0, 0x10, 0x20, r1);
                 emitAll(0, 0x70, r0, 0x10, 0x80, r1);
@@ -1415,23 +1423,25 @@ void RegionMesher::AddBlockFace(MeshBuffer& out, GridData& grid, int x, int y, i
                 emitAll(0x70, 0x10, r0, 0x80, 0x20, r1);
                 emitAll(0x70, 0x70, r0, 0x80, 0x80, r1);
             } else {
-                emitAll(0x10, 0x10, 0x38, 0x70, 0x80, 0x48);
-            }
-        } else {
-            // Posts on ±Z ends
-            emitAll(0x38, 0, 0x70, 0x48, 0x80, 0x80);
-            emitAll(0x38, 0, 0, 0x48, 0x80, 0x10);
-            if (open) {
-                const int a0 = side ? 0x68 : 8, a1 = side ? 0x78 : 0x18;
-                const int r0 = side ? 0x48 : 0x18, r1 = side ? 0x68 : 0x38;
                 emitAll(a0, 0x10, 0x70, a1, 0x80, 0x80);
                 emitAll(r0, 0x10, 0x70, r1, 0x20, 0x80);
                 emitAll(r0, 0x70, 0x70, r1, 0x80, 0x80);
                 emitAll(a0, 0x10, 0, a1, 0x80, 0x10);
                 emitAll(r0, 0x10, 0, r1, 0x20, 0x10);
                 emitAll(r0, 0x70, 0, r1, 0x80, 0x10);
+            }
+        } else {
+            // Closed: centre bar + top/bottom rails between posts (holes left/right)
+            // kiloblocks: middle 0x30..0x50 × 0x20..0x70; rails 0x10..0x70 at y 0x10..0x20
+            // and 0x70..0x80.
+            if (!axisZ) {
+                emitAll(0x30, 0x20, 0x38, 0x50, 0x70, 0x48); // vertical centre bar
+                emitAll(0x10, 0x10, 0x38, 0x70, 0x20, 0x48); // bottom rail
+                emitAll(0x10, 0x70, 0x38, 0x70, 0x80, 0x48); // top rail
             } else {
-                emitAll(0x38, 0x10, 0x10, 0x48, 0x80, 0x70);
+                emitAll(0x38, 0x20, 0x30, 0x48, 0x70, 0x50); // centre bar
+                emitAll(0x38, 0x10, 0x10, 0x48, 0x20, 0x70); // bottom rail
+                emitAll(0x38, 0x70, 0x10, 0x48, 0x80, 0x70); // top rail
             }
         }
         return;

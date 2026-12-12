@@ -880,25 +880,43 @@ int GridData::GetCellCollisionBoxArray(int cellIndex, CellAabb* out, int maxOut)
         return n;
     }
     if (cls == 9) {
-        // Gate: bit0 axis, bit1 open, bit2 open side — match AddGateFace posts/panel
+        // Gate collision ≈ mesh boxes (1/16 from 1/128 kiloblocks AddGateFace)
+        auto p128 = [&](int a) { return (float)a / 128.f; };
         if (!(st & 1)) {
-            push(ox + 14.f/16.f, oy, oz + 6.f/16.f, ox + 1.f, oy + 1.f, oz + 10.f/16.f);
-            push(ox, oy, oz + 6.f/16.f, ox + 2.f/16.f, oy + 1.f, oz + 10.f/16.f);
+            // posts ±X
+            push(ox + p128(0x70), oy, oz + p128(0x38), ox + p128(0x80), oy + 1.f, oz + p128(0x48));
+            push(ox + p128(0), oy, oz + p128(0x38), ox + p128(0x10), oy + 1.f, oz + p128(0x48));
             if (st & 2) {
-                // open wings approx
-                push(ox, oy + 2.f/16.f, oz + 12.f/16.f, ox + 2.f/16.f, oy + 1.f, oz + 15.f/16.f);
-                push(ox + 14.f/16.f, oy + 2.f/16.f, oz + 12.f/16.f, ox + 1.f, oy + 1.f, oz + 15.f/16.f);
+                const bool side = (st & 4) != 0;
+                const int a0 = side ? 0x68 : 8, a1 = side ? 0x78 : 0x18;
+                push(ox, oy + p128(0x10), oz + p128(a0), ox + p128(0x10), oy + 1.f, oz + p128(a1));
+                push(ox + p128(0x70), oy + p128(0x10), oz + p128(a0), ox + 1.f, oy + 1.f, oz + p128(a1));
             } else {
-                push(ox + 2.f/16.f, oy + 2.f/16.f, oz + 6.f/16.f, ox + 14.f/16.f, oy + 1.f, oz + 10.f/16.f);
+                // centre bar + rails (not a solid slab)
+                push(ox + p128(0x30), oy + p128(0x20), oz + p128(0x38),
+                     ox + p128(0x50), oy + p128(0x70), oz + p128(0x48));
+                push(ox + p128(0x10), oy + p128(0x10), oz + p128(0x38),
+                     ox + p128(0x70), oy + p128(0x20), oz + p128(0x48));
+                push(ox + p128(0x10), oy + p128(0x70), oz + p128(0x38),
+                     ox + p128(0x70), oy + p128(0x80), oz + p128(0x48));
             }
         } else {
-            push(ox + 6.f/16.f, oy, oz + 14.f/16.f, ox + 10.f/16.f, oy + 1.f, oz + 1.f);
-            push(ox + 6.f/16.f, oy, oz, ox + 10.f/16.f, oy + 1.f, oz + 2.f/16.f);
+            push(ox + p128(0x38), oy, oz + p128(0x70), ox + p128(0x48), oy + 1.f, oz + 1.f);
+            push(ox + p128(0x38), oy, oz, ox + p128(0x48), oy + 1.f, oz + p128(0x10));
             if (st & 2) {
-                push(ox + 12.f/16.f, oy + 2.f/16.f, oz + 14.f/16.f, ox + 15.f/16.f, oy + 1.f, oz + 1.f);
-                push(ox + 12.f/16.f, oy + 2.f/16.f, oz, ox + 15.f/16.f, oy + 1.f, oz + 2.f/16.f);
+                const bool side = (st & 4) != 0;
+                const int a0 = side ? 0x68 : 8, a1 = side ? 0x78 : 0x18;
+                push(ox + p128(a0), oy + p128(0x10), oz + p128(0x70),
+                     ox + p128(a1), oy + 1.f, oz + 1.f);
+                push(ox + p128(a0), oy + p128(0x10), oz,
+                     ox + p128(a1), oy + 1.f, oz + p128(0x10));
             } else {
-                push(ox + 6.f/16.f, oy + 2.f/16.f, oz + 2.f/16.f, ox + 10.f/16.f, oy + 1.f, oz + 14.f/16.f);
+                push(ox + p128(0x38), oy + p128(0x20), oz + p128(0x30),
+                     ox + p128(0x48), oy + p128(0x70), oz + p128(0x50));
+                push(ox + p128(0x38), oy + p128(0x10), oz + p128(0x10),
+                     ox + p128(0x48), oy + p128(0x20), oz + p128(0x70));
+                push(ox + p128(0x38), oy + p128(0x70), oz + p128(0x10),
+                     ox + p128(0x48), oy + p128(0x80), oz + p128(0x70));
             }
         }
         return n;
