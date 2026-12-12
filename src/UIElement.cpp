@@ -1053,17 +1053,29 @@ void UIDocument::DrawElement(const UIElement& e, float clipX, float clipY, float
             const bool solidBranch = (bmt == 4 || bmt < 2 || bmt == 3 || bmt == 7);
 
             if (bmt == 2) {
-                // Torch branch: separate templates (ebx+0xcdc / +0xd3c) — thin vertical.
+                // GetBlockIcon torch: kTorchPos + kTorchUV (NOT full tile squeezed).
+                // pos (1/128): x 56..72, y 0..80  → thin shaft; UV tile px: u 7..9, v 6..16
+                // (flame strip of the torch atlas cell — same as world AddTorch side UV).
                 tu = (int)mat->uFace(0);
                 tv = (int)mat->vFace(0);
-                xx0 = cx - cellW * 0.12f;
-                xx1 = cx + cellW * 0.12f;
-                yy0 = y0 + ch * 0.10f;
-                yy1 = y1 - ch * 0.06f;
                 float u0, v0, u1, v1;
                 Texture::TileUV(tu, tv, u0, v0, u1, v1);
-                const GLfloat verts[] = { xx0, yy0, xx1, yy0, xx1, yy1, xx0, yy1 };
-                drawTexQuadUV(verts, u0, v0, u1, v1);
+                const float tileDu = u1 - u0, tileDv = v1 - v0;
+                // Geometry in cell (yy0 top, yy1 bottom)
+                float cellL = xx1 - xx0, cellT = yy1 - yy0;
+                float sx0 = xx0 + cellL * (56.f / 128.f);
+                float sx1 = xx0 + cellL * (72.f / 128.f);
+                float sy0 = yy1 - cellT * (80.f / 128.f); // top of shaft
+                float sy1 = yy1 - cellT * (0.f / 128.f);  // bottom
+                // UV sub-rect of the material tile
+                float uu0 = u0 + tileDu * (7.f / 16.f);
+                float uu1 = u0 + tileDu * (9.f / 16.f);
+                float vv0 = v0 + tileDv * (6.f / 16.f);  // toward top of tile
+                float vv1 = v0 + tileDv * (16.f / 16.f); // bottom of tile
+                // Atlas V often increases downward; TileUV already gives v0/v1 order
+                // matching other icons (v0 near top of tile content).
+                const GLfloat verts[] = { sx0, sy0, sx1, sy0, sx1, sy1, sx0, sy1 };
+                drawTexQuadUV(verts, uu0, vv0, uu1, vv1);
                 continue;
             }
 
@@ -1138,16 +1150,23 @@ void UIDocument::DrawElement(const UIElement& e, float clipX, float clipY, float
                 drawTexQuadUV(verts, uu0, vv0, uu1, vv1);
             };
 
-            // Fence (BMT5): GetBlockIcon → single centre post 0x38..0x48 full H
+            // Fence (BMT5): GetBlockIcon is ONLY centre post — no side rails.
+            // Extra horizontal stubs formed a cross-like silhouette.
             if (bmt == 5) {
                 tu = (int)mat->uFace(0);
                 tv = (int)mat->vFace(0);
                 float u0, v0, u1, v1;
                 Texture::TileUV(tu, tv, u0, v0, u1, v1);
-                drawBox128(0x38, 0, 0x38, 0x48, 0x80, 0x48, u0, v0, u1, v1);
-                // Hint rails (icon readability): two short side stubs at mid height
-                drawBox128(0x48, 0x30, 0x38, 0x70, 0x48, 0x48, u0, v0, u1, v1);
-                drawBox128(0x10, 0x30, 0x38, 0x38, 0x48, 0x48, u0, v0, u1, v1);
+                // Full-height post; UV = full tile on that face (GridBoxUV on thin
+                // column still samples the material tile upright, not a cross).
+                float cellL = xx1 - xx0, cellT = yy1 - yy0;
+                float sx0 = xx0 + cellL * (0x38 / 128.f);
+                float sx1 = xx0 + cellL * (0x48 / 128.f);
+                float sy0 = yy0; // full cell height
+                float sy1 = yy1;
+                const GLfloat verts[] = { sx0, sy0, sx1, sy0, sx1, sy1, sx0, sy1 };
+                // Keep full vertical tile UV (not a horizontal crop of the atlas)
+                drawTexQuadUV(verts, u0, v0, u1, v1);
                 continue;
             }
 
