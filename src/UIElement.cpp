@@ -1150,23 +1150,29 @@ void UIDocument::DrawElement(const UIElement& e, float clipX, float clipY, float
                 drawTexQuadUV(verts, uu0, vv0, uu1, vv1);
             };
 
-            // Fence (BMT5): GetBlockIcon is ONLY centre post — no side rails.
-            // Extra horizontal stubs formed a cross-like silhouette.
+            // Fence (BMT5): world post is 48..80 in 1/128 (= 6..10/16 = 4px of tile).
+            // BoxCropUV face ZP on that box samples u 6..10, v 0..16 of the material
+            // tile — not the full tile squeezed into a 2px strip (old GetBlockIcon
+            // used 0x38..0x48 = 2px).
             if (bmt == 5) {
                 tu = (int)mat->uFace(0);
                 tv = (int)mat->vFace(0);
                 float u0, v0, u1, v1;
                 Texture::TileUV(tu, tv, u0, v0, u1, v1);
-                // Full-height post; UV = full tile on that face (GridBoxUV on thin
-                // column still samples the material tile upright, not a cross).
+                const float tileDu = u1 - u0, tileDv = v1 - v0;
                 float cellL = xx1 - xx0, cellT = yy1 - yy0;
-                float sx0 = xx0 + cellL * (0x38 / 128.f);
-                float sx1 = xx0 + cellL * (0x48 / 128.f);
-                float sy0 = yy0; // full cell height
+                // Geometry: 4/16 block wide, full height (match Mesh.cpp post[])
+                float sx0 = xx0 + cellL * (48.f / 128.f);
+                float sx1 = xx0 + cellL * (80.f / 128.f);
+                float sy0 = yy0;
                 float sy1 = yy1;
+                // UV crop = centre 4 texels of the 16×16 tile (BoxCropUV ZP)
+                float uu0 = u0 + tileDu * (6.f / 16.f);
+                float uu1 = u0 + tileDu * (10.f / 16.f);
+                float vv0 = v0;
+                float vv1 = v1;
                 const GLfloat verts[] = { sx0, sy0, sx1, sy0, sx1, sy1, sx0, sy1 };
-                // Keep full vertical tile UV (not a horizontal crop of the atlas)
-                drawTexQuadUV(verts, u0, v0, u1, v1);
+                drawTexQuadUV(verts, uu0, vv0, uu1, vv1);
                 continue;
             }
 
