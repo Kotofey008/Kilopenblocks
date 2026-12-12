@@ -278,18 +278,50 @@ int RegionMesher::NeedFace(GridData& grid, int x, int y, int z, int face) {
         return 2;
     }
 
-    // Both BMT 0 — height + upside (binary 0x835eb) with MBI-aware Hidden
-    if (nHt > 0x0f) {
-        if (selfHt > 0x0f)
+    // Both BMT 0 — kiloblocks NeedFaceYP/YN/XP (GridDataFaces.cpp).
+    //
+    // Y faces are special: a partial slab only touches the cell boundary on the
+    // side it is aligned to. Equal BH + same bit4 must NOT cull YP/YN — stacked
+    // bottom-slabs leave a gap; only geometry that actually meets the shared
+    // plane may hide the face.
+    //
+    // NeedFaceYP (face==2):
+    //   if selfHt<=15 && !selfUpside → always emit (top is mid-cell)
+    //   else if n full OR n bottom-aligned → Hidden; if n upside → emit
+    // NeedFaceYN (face==3):
+    //   if selfHt<=15 && selfUpside → always emit (bottom is mid-cell)
+    //   else if n full OR n upside → Hidden; if n bottom-aligned → emit
+    //
+    // Side faces (0/1/4/5): equal height + same upside bit → Hidden (flush).
+    const bool nUpside = (nSt & 4) != 0;
+    const bool nFull = (nHt > 0x0f);
+    const bool selfFull = (selfHt > 0x0f);
+
+    if (face == 2) { // +Y
+        if (!selfFull && !selfUpside)
+            return 2; // or 1; mid-cell top always visible
+        // Self reaches top of cell (full or upside partial)
+        if (nFull || !nUpside)
             return neighbourOccludes(nType, nMat) ? 0 : 2;
-        if (face == 2) return selfUpside ? 2 : (neighbourOccludes(nType, nMat) ? 0 : 2);
-        if (face == 3) return selfUpside ? (neighbourOccludes(nType, nMat) ? 0 : 2) : 2;
-        if (selfHt < 0x10) {
-            if (((selfSt ^ nSt) & 4) == 0)
-                return neighbourOccludes(nType, nMat) ? 0 : 2;
-            return 2;
-        }
-        return neighbourOccludes(nType, nMat) ? 0 : 2;
+        return 2; // neighbour upside → starts mid-cell above → gap
+    }
+    if (face == 3) { // -Y
+        if (!selfFull && selfUpside)
+            return 2; // mid-cell bottom always visible
+        // Self reaches bottom of cell (full or bottom partial)
+        if (nFull || nUpside)
+            return neighbourOccludes(nType, nMat) ? 0 : 2;
+        return 2; // neighbour bottom partial → does not reach its top → gap
+    }
+
+    // Side faces — height/upside flush test
+    if (nFull) {
+        if (selfFull)
+            return neighbourOccludes(nType, nMat) ? 0 : 2;
+        // Partial against full side: still visible (side is shorter) unless same
+        // upside bit and we treat full as covering — binary uses Hidden only when
+        // neighbour fully covers; partial side always shows against full.
+        return 2;
     }
     if (nHt < selfHt)
         return 2;
@@ -298,7 +330,7 @@ int RegionMesher::NeedFace(GridData& grid, int x, int y, int z, int face) {
             return neighbourOccludes(nType, nMat) ? 0 : 2;
         return 2;
     }
-    return 2;
+    return 2; // n taller partial → still show our side
 }
 
 bool RegionMesher::IsSolid(GridData& grid, int x, int y, int z) {
