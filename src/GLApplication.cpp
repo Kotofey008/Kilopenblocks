@@ -11,6 +11,7 @@
 #include <cmath>
 #include <unordered_map>
 #include <algorithm>
+#include <chrono>
 
 #define LOGI(...) ((void)__android_log_print(ANDROID_LOG_INFO, "ExplorationLite", __VA_ARGS__))
 #define LOGE(...) ((void)__android_log_print(ANDROID_LOG_ERROR, "ExplorationLite", __VA_ARGS__))
@@ -983,9 +984,23 @@ void GLApplication::Frame() {
             game_.GetInput().SyncHudRects(hr);
         }
     }
-    game_.Update();
-    clouds_.Update(1.f/60.f);
-    game_.UpdateTime();
+    // Real frame delta (monotonic). Physics inside Game::Update uses fixed 0.02
+    // substeps so walk/jump speed is independent of display refresh (60/90/144 Hz).
+    static auto s_prev = std::chrono::steady_clock::now();
+    static bool s_havePrev = false;
+    auto now = std::chrono::steady_clock::now();
+    float frameDt = 1.f / 60.f;
+    if (s_havePrev) {
+        frameDt = std::chrono::duration<float>(now - s_prev).count();
+        if (frameDt < 0.f) frameDt = 0.f;
+        if (frameDt > 0.1f) frameDt = 0.1f; // hitch / resume clamp
+    }
+    s_prev = now;
+    s_havePrev = true;
+
+    game_.Update(frameDt);
+    clouds_.Update(frameDt);
+    // UpdateTime already runs inside Game::Update — do not double-advance world clock.
     skyBox_.SetTimeOfDay(game_.GetTimeOfDay());
     // Render3D: glClearColor from lower sky color (+0x18c), not average
     float lr, lg, lb;
@@ -1016,21 +1031,21 @@ void GLApplication::Frame() {
         }
     }
     // Binary UpdateWaterState @ 0xa1040: gate on +0x2d8 vs now; period +0x2d4=200.
-    // TickWater advances clock by frame dt (~16ms) and runs body only when due.
-    // maxSteps mirrors binary budget path (default +0x2d4-related 200 cells).
-    game_.GetGrid().TickWater(16, 200);
+    // Advance water/SAU clocks by real frame ms so sim rate is Hz-independent.
+    const int frameMs = (int)(frameDt * 1000.f + 0.5f);
+    const int tickMs = frameMs > 0 ? (frameMs < 100 ? frameMs : 100) : 16;
+    game_.GetGrid().TickWater(tickMs, 200);
     // SELF-MADE SAU fall (not in binary): one cell / 100ms, budget 32.
-    game_.GetGrid().TickSau(16, 100, 32);
+    game_.GetGrid().TickSau(tickMs, 100, 32);
     // Stream/rebuild: dirty is per-Region +0x1f; GC always runs (no global stop).
     EnsureRegionMeshes();
     game_.GetGrid().ClearMeshesDirty();
     // Procedural water/lava textures (binary Water/LavaTextureEffect @ 50ms)
     if (game_.fluidAnim.enabled) {
         ProceduralFrame frame;
-        const float dt = 1.f / 60.f;
-        if (waterEffectOk_ && waterEffect_.Update(dt, frame))
+        if (waterEffectOk_ && waterEffect_.Update(frameDt, frame))
             waterTex_.UpdateFromARGB(frame.width, frame.height, frame.pixels.data());
-        if (lavaEffectOk_ && lavaEffect_.Update(dt, frame))
+        if (lavaEffectOk_ && lavaEffect_.Update(frameDt, frame))
             lavaTex_.UpdateFromARGB(frame.width, frame.height, frame.pixels.data());
     }
     RenderWorld();

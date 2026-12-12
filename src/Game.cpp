@@ -1096,11 +1096,12 @@ void Game::Play(int slot) {
     }
 }
 
-void Game::Update() {
+void Game::Update(float frameDt) {
     if (state_ != GameState::Playing) {
         // Title / world-list: keep select_terrain (or HUD fallback) alive
         if (forceWorldSelect_)
             EnsureStartupWorldSelectUI();
+        physicsAccum_ = 0.f;
         return;
     }
     // Create-only: one capture after a few rendered frames (not during normal play)
@@ -1109,15 +1110,19 @@ void Game::Update() {
         if (createScreenshotFrames_ == 0)
             RequestScreenshotCapture();
     }
-    // Resolve original HUD layout from ui/hud.txt
-    if (hudLoaded_) {
-        // screen size from input
-        // (SetScreenSize already called by GLApplication)
-        // We need W/H — store last from input layout
-    }
+
+    // Cap frame dt (Scene MaxTimestep-style); avoid spiral after resume/hitch.
+    if (frameDt < 0.f) frameDt = 0.f;
+    if (frameDt > 0.1f) frameDt = 0.1f;
+
+    // Binary SimplePlayer::Update @ 0xec9b0: while remaining >= 0.02 run fixed
+    // substep, then one residual step. Display Hz must NOT change walk/jump speed.
+    static const float kFixedDt = 0.02f;
+    static const int kMaxSubsteps = 5; // 100ms of physics max per frame
+
     // Feed input to player — match binary order:
     //   UpdateRotation (apply look deltas + clamp/wrap)
-    //   FixedUpdate / movement
+    //   FixedUpdate / movement (fixed substeps)
     //   UpdateCameraTransform (GetRotationVectors → Camera basis + eye)
     if (player_) {
         if (input_.ConsumeMenuAction()) OpenMenu();
@@ -1131,7 +1136,6 @@ void Game::Update() {
             player_->SetMoveInput(input_.GetMoveForward(), input_.GetMoveStrafe(), input_.GetJump());
             // Binary EntityPlayer::Update @ 0x5d290 each frame:
             //   TracePoint (always) → AddOrDeleteBlock (while flags held).
-            // TracePoint clears +0xf0 then re-rays — cursor never sticks on old cell.
             player_->TracePoint();
             if (input_.IsBreakHeld()) {
                 playerSet_.SetBreakAction(true);
@@ -1147,9 +1151,25 @@ void Game::Update() {
             }
             (void)input_.ConsumeBreakAction();
             (void)input_.ConsumePlaceAction();
-            player_->FixedUpdate();
+
+            physicsAccum_ += frameDt;
+            int steps = 0;
+            while (physicsAccum_ >= kFixedDt && steps < kMaxSubsteps) {
+                player_->FixedUpdate(kFixedDt);
+                physicsAccum_ -= kFixedDt;
+                ++steps;
+            }
+            // Residual step (binary applies remaining fraction once)
+            if (physicsAccum_ > 1e-5f && steps < kMaxSubsteps) {
+                player_->FixedUpdate(physicsAccum_);
+                physicsAccum_ = 0.f;
+            } else if (steps >= kMaxSubsteps) {
+                // Drop leftover time after hitch so we don't catch-up forever
+                physicsAccum_ = 0.f;
+            }
             player_->FixedPostUpdate();
             playerSet_.ClearActionFlags();
+
             // Stream window with player (binary ProcessChunk / SetView)
             if (grid_.IsStreamingWorld()) {
                 const Vector& pp = player_->GetPosition();
@@ -1158,15 +1178,14 @@ void Game::Update() {
                 if (grid_.HasPendingStreaming())
                     grid_.ProcessStreaming(2);
             }
-            // DrawCursor uses this frame's hit only (cellIndex < 0 → no cursor)
             crosshairHit_ = player_->GetHitTrace();
         } else {
             input_.ConsumeLookDelta();
             player_->SetMoveInput(0.f, 0.f, false);
-            // Binary EntityPlayerSet::Render gates on game phase; no cursor in menu
             crosshairHit_.Clear();
+            physicsAccum_ = 0.f;
         }
-        fluidAnim.Update(1.f / 60.f);
+        fluidAnim.Update(frameDt > 0.f ? frameDt : kFixedDt);
         input_.EndFrame();
         player_->UpdateCameraTransform(camera_);
     }

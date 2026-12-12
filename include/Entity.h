@@ -13,7 +13,8 @@ public:
 
     virtual void Init();
     virtual void Update();
-    virtual void FixedUpdate();
+    // Binary SimplePlayer::Update uses fixed substeps of 0.02s; dt is the step size.
+    virtual void FixedUpdate(float dt = 1.f / 50.f);
     virtual void FixedPostUpdate();
     virtual void Load(class Stream& s, int version);
     virtual void Save(class Stream& s);
@@ -85,7 +86,7 @@ public:
     ~EntityPlayer() override;
 
     void Init() override;
-    void FixedUpdate() override;
+    void FixedUpdate(float dt = 1.f / 50.f) override;
     void FixedPostUpdate() override;
     Matrix4 GetTransform(int index = 0) override;
 

@@ -4071,38 +4071,48 @@ bool GridData::SetView(float worldX, float worldZ) {
             originX = newOx;
             originZ = newOz;
         } else if (pureX) {
-            // Per (ly,lz) row of ovW bytes; direction matters for in-place.
-            auto shiftPlane = [&](uint8_t* types, uint16_t* states) {
+            // X is the contiguous axis: each row is sizeX bytes at
+            //   base = sizeX * (ly + sizeY * lz)
+            // Binary/kiloblocks avoid this cost via ring window (PosMod); we keep
+            // linear buffers so pure-X still memmoves. Tight loops + no lambda
+            // call overhead; clear leaving strip in a second pass.
+            const int clearW = rsx - ovW;
+            uint8_t* types = cellTypes.data();
+            uint16_t* states = cellStates.data();
+            if (dColX > 0) {
+                // Window +X: data moves toward lower local X
                 for (int lz = 0; lz < rsz; ++lz) {
                     for (int ly = 0; ly < rsy; ++ly) {
                         size_t rowBase = (size_t)sizeX * ((size_t)ly + (size_t)sizeY * (size_t)lz);
-                        if (dColX > 0) {
-                            std::memmove(types + rowBase + (size_t)dstLx0,
-                                         types + rowBase + (size_t)srcLx0, (size_t)ovW);
-                            std::memmove(states + rowBase + (size_t)dstLx0,
-                                         states + rowBase + (size_t)srcLx0,
-                                         (size_t)ovW * sizeof(uint16_t));
-                            int clearW = rsx - (dstLx0 + ovW);
-                            if (clearW > 0) {
-                                std::memset(types + rowBase + (size_t)(dstLx0 + ovW), 0, (size_t)clearW);
-                                std::memset(states + rowBase + (size_t)(dstLx0 + ovW), 0,
-                                            (size_t)clearW * sizeof(uint16_t));
-                            }
-                        } else {
-                            std::memmove(types + rowBase + (size_t)dstLx0,
-                                         types + rowBase + (size_t)srcLx0, (size_t)ovW);
-                            std::memmove(states + rowBase + (size_t)dstLx0,
-                                         states + rowBase + (size_t)srcLx0,
-                                         (size_t)ovW * sizeof(uint16_t));
-                            if (dstLx0 > 0) {
-                                std::memset(types + rowBase, 0, (size_t)dstLx0);
-                                std::memset(states + rowBase, 0, (size_t)dstLx0 * sizeof(uint16_t));
-                            }
+                        std::memmove(types + rowBase + (size_t)dstLx0,
+                                     types + rowBase + (size_t)srcLx0, (size_t)ovW);
+                        std::memmove(states + rowBase + (size_t)dstLx0,
+                                     states + rowBase + (size_t)srcLx0,
+                                     (size_t)ovW * sizeof(uint16_t));
+                        if (clearW > 0) {
+                            std::memset(types + rowBase + (size_t)(dstLx0 + ovW), 0, (size_t)clearW);
+                            std::memset(states + rowBase + (size_t)(dstLx0 + ovW), 0,
+                                        (size_t)clearW * sizeof(uint16_t));
                         }
                     }
                 }
-            };
-            shiftPlane(cellTypes.data(), cellStates.data());
+            } else {
+                // Window -X: data moves toward higher local X
+                for (int lz = 0; lz < rsz; ++lz) {
+                    for (int ly = 0; ly < rsy; ++ly) {
+                        size_t rowBase = (size_t)sizeX * ((size_t)ly + (size_t)sizeY * (size_t)lz);
+                        std::memmove(types + rowBase + (size_t)dstLx0,
+                                     types + rowBase + (size_t)srcLx0, (size_t)ovW);
+                        std::memmove(states + rowBase + (size_t)dstLx0,
+                                     states + rowBase + (size_t)srcLx0,
+                                     (size_t)ovW * sizeof(uint16_t));
+                        if (dstLx0 > 0) {
+                            std::memset(types + rowBase, 0, (size_t)dstLx0);
+                            std::memset(states + rowBase, 0, (size_t)dstLx0 * sizeof(uint16_t));
+                        }
+                    }
+                }
+            }
             originX = newOx;
             originZ = newOz;
         } else {

@@ -106,7 +106,9 @@ public:
     void ApplySceneConfigs(); // push Globals/Camera/EntityPlayerSet into runtime systems
     void InitSceneConnections();
     void Play(int slot);
-    void Update();
+    // frameDt: real seconds since last Frame (capped). Physics uses fixed 0.02 substeps
+    // (binary SimplePlayer::Update). Decouples movement from display refresh rate.
+    void Update(float frameDt = 1.f / 60.f);
     void TryBreakBlock();
     void TryPlaceBlock(unsigned char blockType);
     // Binary EntityPlayer mode 3 → ActivateCell (E / hud_activate)
@@ -356,6 +358,8 @@ private:
     bool screenSizeDirty_ = false;  // binary +0x98
     float timeMultiplier_ = 1.f; // Globals.TimeMultiplier from start.scene
     long long worldTimeMs_ = 0;  // Game+0x40 clock accumulator (binary UpdateTime)
+    // Physics fixed-step accumulator (binary SimplePlayer::Update uses 0.02 substeps).
+    float physicsAccum_ = 0.f;
     bool timeSliderApplyClock_ = false; // true only while user drags time slider
     // GridModel plane colors + procedural flag (from start.scene)
     float waterPlaneR_ = 0.f, waterPlaneG_ = 0.f, waterPlaneB_ = 0.f, waterPlaneA_ = 0.f;

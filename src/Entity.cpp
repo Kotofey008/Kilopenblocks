@@ -11,7 +11,7 @@ Entity::~Entity() {}
 
 void Entity::Init() {}
 void Entity::Update() {}
-void Entity::FixedUpdate() {}
+void Entity::FixedUpdate(float) {}
 void Entity::FixedPostUpdate() {}
 void Entity::Load(Stream&, int) {}
 void Entity::Save(Stream&) {}
@@ -614,11 +614,14 @@ static void ApplyAxisVel(float& v, bool pos, bool neg,
     }
 }
 
-void EntityPlayer::FixedUpdate() {
+void EntityPlayer::FixedUpdate(float dt) {
     // 1) Resolve mode → selects ParamSets[mode] (binary UpdateMode then physics)
+    // dt is a fixed substep (binary SimplePlayer::Update uses 0.02). Never derive
+    // from display refresh rate or movement/jumps scale with Hz (90/144 faster, 30 slower).
     UpdateMode();
     const PlayerParamSet& ps = CurrentParamSet();
-    const float dt = 1.f / 60.f;
+    if (dt < 1e-6f) dt = 1.f / 50.f;
+    if (dt > 0.05f) dt = 0.05f;
 
     // 2) Vertical — from SimplePlayer::Update(ParamSet const&, float) @ 0xdc9b0
     //    ParamSet layout (scene / binary): +0 maxSpeed, +4 accel, +8 decel,
@@ -783,8 +786,9 @@ void EntityPlayer::FixedUpdate() {
     Move(delta);
     jumpPressed_ = false;
 
-    // Advance action clock (binary uses scene time; 16ms ≈ one fixed step)
-    actionClockMs_ += 16;
+    // Advance action clock with this physics step (binary scene time; 0.02 → 20ms)
+    actionClockMs_ += (int)(dt * 1000.f + 0.5f);
+    if (actionClockMs_ < 0) actionClockMs_ = 0;
 
     // EntityPlayer::FixedUpdate @ 0x5b1d0 — apply pending mode 1 (break/place) and 3 (activate)
     if (pendingAction_ == 1 && grid_ && pendingCellIndex_ >= 0) {
