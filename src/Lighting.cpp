@@ -123,14 +123,7 @@ int LightMap::Index(int x, int y, int z) const {
     int lx = x - ox_, ly = y - oy_, lz = z - oz_;
     if (lx < 0 || ly < 0 || lz < 0 || lx >= sizeX_ || ly >= sizeY_ || lz >= sizeZ_)
         return -1;
-    if (biasX_ == 0 && biasZ_ == 0)
-        return lx + sizeX_ * (ly + sizeY_ * lz);
-    int px = lx + biasX_, pz = lz + biasZ_;
-    if (px >= sizeX_) px -= sizeX_;
-    if (pz >= sizeZ_) pz -= sizeZ_;
-    if (px < 0) px += sizeX_;
-    if (pz < 0) pz += sizeZ_;
-    return px + sizeX_ * (ly + sizeY_ * pz);
+    return lx + sizeX_ * (ly + sizeY_ * lz);
 }
 
 void LightMap::InitDefaultCurves() {
@@ -177,71 +170,106 @@ bool LightMap::RebaseToGrid(GridData& grid, int oldOx, int oldOz) {
 
     const int newOx = grid.originX;
     const int newOz = grid.originZ;
-    // Ring path (GridData::SetView): cell storage is NOT memmoved — only origin/bias
-    // rotate. Mirror that here: keep data_ in place, adopt grid bias, zero light
-    // for columns that left the window (now hold incoming empties until sky rebuild).
+    if (newOx == oldOx && newOz == oldOz) {
+        ox_ = newOx;
+        oz_ = newOz;
+        biasX_ = 0;
+        biasZ_ = 0;
+        return true;
+    }
+
     const int rsx = sizeX_, rsy = sizeY_, rsz = sizeZ_;
     const int oldMaxX = oldOx + rsx, oldMaxZ = oldOz + rsz;
     const int newMaxX = newOx + rsx, newMaxZ = newOz + rsz;
+    const int ovMinX = (oldOx > newOx) ? oldOx : newOx;
+    const int ovMinZ = (oldOz > newOz) ? oldOz : newOz;
+    const int ovMaxX = (oldMaxX < newMaxX) ? oldMaxX : newMaxX;
+    const int ovMaxZ = (oldMaxZ < newMaxZ) ? oldMaxZ : newMaxZ;
+    if (ovMinX >= ovMaxX || ovMinZ >= ovMaxZ) {
+        return false; // caller Init
+    }
 
-    // Clear light for world columns that left (physical slots will be reused for
-    // incoming — sky/block rebuilt by RefreshColumnSky / ProcessLightQueue).
-    // Use OLD origin + OLD bias for addressing those slots.
-    const int oldBiasX = biasX_, oldBiasZ = biasZ_;
-    auto phys = [&](int lx, int ly, int lz) {
-        int px = lx + oldBiasX, pz = lz + oldBiasZ;
-        if (px >= rsx) px -= rsx;
-        if (pz >= rsz) pz -= rsz;
-        if (px < 0) px += rsx;
-        if (pz < 0) pz += rsz;
-        return px + rsx * (ly + rsy * pz);
-    };
-    auto physXZ = [&](int lx, int lz) {
-        int px = lx + oldBiasX, pz = lz + oldBiasZ;
-        if (px >= rsx) px -= rsx;
-        if (pz >= rsz) pz -= rsz;
-        if (px < 0) px += rsx;
-        if (pz < 0) pz += rsz;
-        return px + rsx * pz;
-    };
+    const int srcLx0 = ovMinX - oldOx;
+    const int srcLz0 = ovMinZ - oldOz;
+    const int dstLx0 = ovMinX - newOx;
+    const int dstLz0 = ovMinZ - newOz;
+    const int ovW = ovMaxX - ovMinX;
+    const int ovD = ovMaxZ - ovMinZ;
+    const int dColX = (newOx - oldOx) / 16;
+    const int dColZ = (newOz - oldOz) / 16;
 
-    if (newOx != oldOx || newOz != oldOz) {
-        const int rxCount = (rsx + 15) / 16;
-        const int rzCount = (rsz + 15) / 16;
-        for (int rz = 0; rz < rzCount; ++rz) {
-            for (int rx = 0; rx < rxCount; ++rx) {
-                const int wx = oldOx + rx * 16;
-                const int wz = oldOz + rz * 16;
-                if (wx >= newOx && wx < newMaxX && wz >= newOz && wz < newMaxZ)
-                    continue; // overlap — keep light samples
-                const int lx0 = rx * 16, lz0 = rz * 16;
-                for (int lz = 0; lz < 16; ++lz) {
-                    for (int ly = 0; ly < rsy; ++ly) {
-                        for (int lx = 0; lx < 16; ++lx) {
-                            int i = phys(lx0 + lx, ly, lz0 + lz);
-                            if (i >= 0 && (size_t)i < data_.size())
-                                data_[(size_t)i] = 0;
-                        }
-                    }
-                    if (!skyHeight_.empty()) {
-                        int xi = physXZ(lx0, lz0 + lz); // only first of 16 x for strip? clear all x
-                        for (int lx = 0; lx < 16; ++lx) {
-                            int xz = physXZ(lx0 + lx, lz0 + lz);
-                            if (xz >= 0 && (size_t)xz < skyHeight_.size())
-                                skyHeight_[(size_t)xz] = 0;
-                        }
-                    }
+    const bool pureZ = (dColX == 0 && dColZ != 0 && ovW == rsx);
+    const bool pureX = (dColZ == 0 && dColX != 0 && ovD == rsz);
+    if (pureZ) {
+        const size_t slab = (size_t)rsx * (size_t)rsy;
+        if (dColZ > 0) {
+            std::memmove(data_.data() + (size_t)dstLz0 * slab,
+                         data_.data() + (size_t)srcLz0 * slab,
+                         (size_t)ovD * slab * sizeof(uint16_t));
+            const int clearLz0 = dstLz0 + ovD;
+            const int clearD = rsz - clearLz0;
+            if (clearD > 0)
+                std::memset(data_.data() + (size_t)clearLz0 * slab, 0,
+                            (size_t)clearD * slab * sizeof(uint16_t));
+        } else {
+            std::memmove(data_.data() + (size_t)dstLz0 * slab,
+                         data_.data() + (size_t)srcLz0 * slab,
+                         (size_t)ovD * slab * sizeof(uint16_t));
+            if (dstLz0 > 0)
+                std::memset(data_.data(), 0, (size_t)dstLz0 * slab * sizeof(uint16_t));
+        }
+        if (!skyHeight_.empty() && (int)skyHeight_.size() >= rsx * rsz) {
+            if (dColZ > 0) {
+                std::memmove(skyHeight_.data() + (size_t)dstLz0 * (size_t)rsx,
+                             skyHeight_.data() + (size_t)srcLz0 * (size_t)rsx,
+                             (size_t)ovD * (size_t)rsx * sizeof(uint16_t));
+                const int clearLz0 = dstLz0 + ovD;
+                const int clearD = rsz - clearLz0;
+                if (clearD > 0)
+                    std::memset(skyHeight_.data() + (size_t)clearLz0 * (size_t)rsx, 0,
+                                (size_t)clearD * (size_t)rsx * sizeof(uint16_t));
+            } else {
+                std::memmove(skyHeight_.data() + (size_t)dstLz0 * (size_t)rsx,
+                             skyHeight_.data() + (size_t)srcLz0 * (size_t)rsx,
+                             (size_t)ovD * (size_t)rsx * sizeof(uint16_t));
+                if (dstLz0 > 0)
+                    std::memset(skyHeight_.data(), 0, (size_t)dstLz0 * (size_t)rsx * sizeof(uint16_t));
+            }
+        }
+    } else if (pureX) {
+        for (int lz = 0; lz < rsz; ++lz) {
+            for (int ly = 0; ly < rsy; ++ly) {
+                uint16_t* row = data_.data() + (size_t)rsx * ((size_t)ly + (size_t)rsy * (size_t)lz);
+                if (dColX > 0) {
+                    std::memmove(row + dstLx0, row + srcLx0, (size_t)ovW * sizeof(uint16_t));
+                    std::memset(row + dstLx0 + ovW, 0, (size_t)(rsx - (dstLx0 + ovW)) * sizeof(uint16_t));
+                } else {
+                    std::memmove(row + dstLx0, row + srcLx0, (size_t)ovW * sizeof(uint16_t));
+                    std::memset(row, 0, (size_t)dstLx0 * sizeof(uint16_t));
                 }
             }
         }
+        if (!skyHeight_.empty() && (int)skyHeight_.size() >= rsx * rsz) {
+            for (int lz = 0; lz < rsz; ++lz) {
+                uint16_t* row = skyHeight_.data() + (size_t)lz * (size_t)rsx;
+                if (dColX > 0) {
+                    std::memmove(row + dstLx0, row + srcLx0, (size_t)ovW * sizeof(uint16_t));
+                    std::memset(row + dstLx0 + ovW, 0, (size_t)(rsx - (dstLx0 + ovW)) * sizeof(uint16_t));
+                } else {
+                    std::memmove(row + dstLx0, row + srcLx0, (size_t)ovW * sizeof(uint16_t));
+                    std::memset(row, 0, (size_t)dstLx0 * sizeof(uint16_t));
+                }
+            }
+        }
+    } else {
+        // Non-axis: fall back to full Init
+        return false;
     }
 
     ox_ = newOx;
     oz_ = newOz;
-    biasX_ = grid.BiasX();
-    biasZ_ = grid.BiasZ();
-    (void)oldMaxZ;
-    (void)newMaxZ;
+    biasX_ = 0;
+    biasZ_ = 0;
     return true;
 }
 
@@ -252,8 +280,8 @@ void LightMap::Init(GridData& grid) {
     ox_ = grid.originX;
     oy_ = grid.originY;
     oz_ = grid.originZ;
-    biasX_ = grid.BiasX();
-    biasZ_ = grid.BiasZ();
+    biasX_ = 0;
+    biasZ_ = 0;
     sizeX_ = grid.sizeX;
     sizeY_ = grid.sizeY;
     sizeZ_ = grid.sizeZ;

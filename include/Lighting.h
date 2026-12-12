@@ -149,14 +149,7 @@ private:
     bool tableDirty_ = true;
 
     int Index(int x, int y, int z) const;
-    int XZIndex(int lx, int lz) const {
-        int px = lx + biasX_, pz = lz + biasZ_;
-        if (px >= sizeX_) px -= sizeX_;
-        if (pz >= sizeZ_) pz -= sizeZ_;
-        if (px < 0) px += sizeX_;
-        if (pz < 0) pz += sizeZ_;
-        return px + sizeX_ * pz;
-    }
+    int XZIndex(int lx, int lz) const { return lx + sizeX_ * lz; }
     void InitDefaultCurves();
 
     void SetSky(int wx, int wy, int wz, int sky);
