@@ -4,6 +4,23 @@
 - Android NDK r16+ (r21–r25 recommended)
 - Android SDK build-tools + platform android-19 (or higher)
 
+
+## CI APK variants
+
+GitHub Actions (`.github/workflows/android.yml`) builds native libs **per ABI**
+(best-effort) and packages up to three signed APKs:
+
+| Artifact | ABIs included (when built) |
+|----------|----------------------------|
+| `*-android-x32` | `armeabi-v7a`, `armeabi` (if NDK supports), `x86` |
+| `*-android-x64` | `arm64-v8a`, `x86_64` |
+| `*-android-universal` | all of the above that succeeded |
+
+Each artifact is **APK only** (no loose `.so`). If one variant fails, the others
+are still uploaded; the job fails only when **no** APK was produced.
+
+Signing is unchanged (repo keystore secrets, or ephemeral debug keystore).
+
 ## App identity (package / lib name)
 
 Default application id: **`ir.explorationbase.Kilopenblocks`**.

@@ -21,6 +21,7 @@ on:
 
 jobs:
   build:
+    name: Build Android APKs
     runs-on: ubuntu-latest
     env:
       ANDROID_HOME: /opt/android-sdk
@@ -37,14 +38,12 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          # workflow_dispatch inputs take precedence when non-empty
           if [ -n "${{ github.event.inputs.app_id || '' }}" ]; then
             echo "APP_ID=${{ github.event.inputs.app_id }}" >> "$GITHUB_ENV"
           fi
           if [ -n "${{ github.event.inputs.native_lib_name || '' }}" ]; then
             echo "NATIVE_LIB_NAME=${{ github.event.inputs.native_lib_name }}" >> "$GITHUB_ENV"
           else
-            # If only APP_ID was set via input, keep lib name in sync unless already set
             if [ -n "${{ github.event.inputs.app_id || '' }}" ]; then
               echo "NATIVE_LIB_NAME=${{ github.event.inputs.app_id }}" >> "$GITHUB_ENV"
             fi
@@ -80,7 +79,7 @@ jobs:
           fi
 
           yes | "$ANDROID_HOME/cmdline-tools/bin/sdkmanager" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
-          "$ANDROID_HOME/cmdline-tools/bin/sdkmanager" --sdk_root="$ANDROID_HOME" --install "platform-tools" "platforms;android-19" "platforms;android-28" "build-tools;34.0.0"
+          "$ANDROID_HOME/cmdline-tools/bin/sdkmanager" --sdk_root="$ANDROID_HOME" --install "platform-tools" "platforms;android-19" "platforms;android-21" "platforms;android-28" "build-tools;34.0.0"
 
           echo "$ANDROID_HOME/cmdline-tools/bin" >> "$GITHUB_PATH"
           echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
@@ -92,7 +91,6 @@ jobs:
           ROOT=$(pwd)
           if [ -d ExplorationLite_RE ]; then ROOT=$ROOT/ExplorationLite_RE; fi
           cd "$ROOT"
-          # NATIVE_LIB_NAME defaults to APP_ID when empty
           export APP_ID="${APP_ID:-Kilopenblocks}"
           export NATIVE_LIB_NAME="${NATIVE_LIB_NAME:-$APP_ID}"
           export APP_DISPLAY_NAME="${APP_DISPLAY_NAME:-$APP_ID}"
@@ -102,36 +100,78 @@ jobs:
           echo "=== manifest package line ==="
           grep 'package=' AndroidManifest.xml
 
-      - name: NDK build
+      # Build each ABI independently so one toolchain failure does not kill the rest.
+      # NDK r25c ABIs: armeabi-v7a, arm64-v8a, x86, x86_64.
+      # Legacy "armeabi" is not shipped in r25c — attempted and skipped if missing.
+      - name: NDK build (per-ABI, best-effort)
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
-          set -euxo pipefail
+          set -uo pipefail
           ROOT=$(pwd)
           if [ -d ExplorationLite_RE ]; then ROOT=$ROOT/ExplorationLite_RE; fi
           cd "$ROOT"
-          # Re-read identity in case of partial env
           if [ -f build/app_identity.env ]; then set -a; source build/app_identity.env; set +a; fi
           export NATIVE_LIB_NAME="${NATIVE_LIB_NAME:-Kilopenblocks}"
-          $ANDROID_NDK_HOME/ndk-build -C jni \
-            NDK_PROJECT_PATH=$PWD \
-            APP_BUILD_SCRIPT=$PWD/jni/Android.mk \
-            NDK_APPLICATION_MK=$PWD/jni/Application.mk \
-            NATIVE_LIB_NAME=$NATIVE_LIB_NAME \
-            -j$(nproc)
-          # Sanity: expected .so exists
-          test -f "libs/armeabi-v7a/lib${NATIVE_LIB_NAME}.so" \
-            || test -f "libs/x86/lib${NATIVE_LIB_NAME}.so" \
-            || { echo "ERROR: lib${NATIVE_LIB_NAME}.so not produced"; ls -R libs || true; exit 1; }
 
-      - name: Package signed APK
+          mkdir -p libs
+          BUILT=0
+          FAILED_ABIS=""
+
+          # platform: 32-bit can use android-19; 64-bit needs >= 21
+          build_one_abi() {
+            local abi="$1"
+            local platform="$2"
+            echo "======== ndk-build APP_ABI=$abi APP_PLATFORM=$platform ========"
+            if $ANDROID_NDK_HOME/ndk-build -C jni \
+                NDK_PROJECT_PATH=$PWD \
+                APP_BUILD_SCRIPT=$PWD/jni/Android.mk \
+                NDK_APPLICATION_MK=$PWD/jni/Application.mk \
+                NATIVE_LIB_NAME=$NATIVE_LIB_NAME \
+                APP_ABI="$abi" \
+                APP_PLATFORM="$platform" \
+                -j$(nproc); then
+              if [ -f "libs/${abi}/lib${NATIVE_LIB_NAME}.so" ]; then
+                echo "OK: libs/${abi}/lib${NATIVE_LIB_NAME}.so"
+                BUILT=$((BUILT + 1))
+                return 0
+              fi
+              echo "WARN: ndk-build succeeded but .so missing for $abi"
+            else
+              echo "WARN: ndk-build failed for ABI=$abi"
+            fi
+            FAILED_ABIS="${FAILED_ABIS} ${abi}"
+            return 1
+          }
+
+          # x32 set (armeabi is gone in NDK r17+; attempt is harmless — skipped on failure)
+          build_one_abi armeabi-v7a android-19 || true
+          build_one_abi armeabi     android-19 || true
+          build_one_abi x86          android-19 || true
+
+          # x64 set (needs APP_PLATFORM >= 21)
+          build_one_abi arm64-v8a android-21 || true
+          build_one_abi x86_64    android-21 || true
+
+          echo "======== NDK summary ========"
+          echo "Built ABIs: $BUILT"
+          echo "Failed/skipped:$FAILED_ABIS"
+          ls -la libs/*/lib${NATIVE_LIB_NAME}.so 2>/dev/null || true
+
+          if [ "$BUILT" -lt 1 ]; then
+            echo "ERROR: no native libraries were produced"
+            exit 1
+          fi
+
+      - name: Package signed APKs (x32 / x64 / universal)
+        id: package
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          set -euxo pipefail
+          set -uo pipefail
           ROOT=$(pwd)
           if [ -d ExplorationLite_RE ]; then ROOT=$ROOT/ExplorationLite_RE; fi
           cd "$ROOT"
@@ -144,7 +184,6 @@ jobs:
           ZIPALIGN=$(ls $ANDROID_HOME/build-tools/*/zipalign | sort | tail -1)
           APKSIGNER=$(ls $ANDROID_HOME/build-tools/*/apksigner 2>/dev/null | sort | tail -1 || true)
 
-          # Prefer a modern android.jar if installed; fall back to 19
           PLATFORM=$ANDROID_HOME/platforms/android-28/android.jar
           if [ ! -f "$PLATFORM" ]; then PLATFORM=$ANDROID_HOME/platforms/android-19/android.jar; fi
 
@@ -153,68 +192,37 @@ jobs:
           DX=$(ls $ANDROID_HOME/build-tools/*/dx 2>/dev/null | sort | tail -1 || true)
           rm -rf build/javac build/dex
           mkdir -p build/javac build/dex
-          if [ -d java ]; then
-            echo "Compiling Java sources under java/"
-            find java -name '*.java' > build/java_sources.txt
-            javac -source 1.8 -target 1.8 -bootclasspath "$PLATFORM" \
-              -classpath "$PLATFORM" -d build/javac @build/java_sources.txt
-            if [ -n "$D8" ]; then
-              mapfile -t CLASS_FILES < <(find build/javac -name '*.class' | sort)
-              $D8 --min-api 19 --lib "$PLATFORM" --output build/dex "${CLASS_FILES[@]}"
-            elif [ -n "$DX" ]; then
-              $DX --dex --output=build/dex/classes.dex build/javac
-            else
-              echo "ERROR: neither d8 nor dx found in build-tools"; exit 1
-            fi
-            if [ ! -f build/dex/classes.dex ]; then
-              find build/dex -name 'classes*.dex' | head -1
-              test -f build/dex/classes.dex || {
-                echo "ERROR: classes.dex not produced"; find build/dex -type f; exit 1
-              }
-            fi
+          if [ ! -d java ]; then
+            echo "ERROR: java/ missing (need ir.explorationbase.Kilopenblocks.ELNativeActivity)"
+            exit 1
+          fi
+          echo "Compiling Java sources under java/"
+          find java -name '*.java' > build/java_sources.txt
+          javac -source 1.8 -target 1.8 -bootclasspath "$PLATFORM" \
+            -classpath "$PLATFORM" -d build/javac @build/java_sources.txt
+          if [ -n "$D8" ]; then
+            mapfile -t CLASS_FILES < <(find build/javac -name '*.class' | sort)
+            $D8 --min-api 19 --lib "$PLATFORM" --output build/dex "${CLASS_FILES[@]}"
+          elif [ -n "$DX" ]; then
+            $DX --dex --output=build/dex/classes.dex build/javac
           else
-            echo "ERROR: java/ missing (need ir.explorationbase.Kilopenblocks.ELNativeActivity)"; exit 1
+            echo "ERROR: neither d8 nor dx found in build-tools"; exit 1
+          fi
+          if [ ! -f build/dex/classes.dex ]; then
+            find build/dex -name 'classes*.dex' | head -1
+            test -f build/dex/classes.dex || {
+              echo "ERROR: classes.dex not produced"; find build/dex -type f; exit 1
+            }
           fi
 
-          # Build resource APK (manifest already rewritten by apply_app_identity)
+          # Shared resources + dex base (no native libs yet)
           $AAPT package -f -M AndroidManifest.xml -S res -A assets \
-            -I "$PLATFORM" -F build/base.apk
+            -I "$PLATFORM" -F build/base-nodex.apk
+          cp build/base-nodex.apk build/base-with-dex.apk
+          (cd build/dex && zip -u ../base-with-dex.apk classes.dex)
 
-          # classes.dex (required when hasCode=true)
-          if [ -f build/dex/classes.dex ]; then
-            (cd build/dex && zip -u ../base.apk classes.dex)
-          fi
-
-          # Stage native libs (must use store/uncompressed for reliable install)
-          rm -rf build/libstage
-          mkdir -p build/libstage
-          LIB_COPIED=0
-          for abi in armeabi-v7a x86 arm64-v8a x86_64; do
-            if [ -f "libs/${abi}/lib${NATIVE_LIB_NAME}.so" ]; then
-              mkdir -p "build/libstage/lib/${abi}"
-              cp "libs/${abi}/lib${NATIVE_LIB_NAME}.so" "build/libstage/lib/${abi}/"
-              LIB_COPIED=1
-            fi
-          done
-          if [ "$LIB_COPIED" -ne 1 ]; then
-            echo "ERROR: no lib${NATIVE_LIB_NAME}.so found under libs/"; ls -R libs || true; exit 1
-          fi
-          # zip -0 = store only (uncompressed)
-          if [ -d build/libstage/lib ]; then
-            (cd build/libstage && zip -0 -r ../base.apk lib)
-          fi
-
-          # Verify lib + dex present
-          unzip -l build/base.apk | grep -E "lib/.*/lib${NATIVE_LIB_NAME}\\.so" || {
-            echo "ERROR: native library missing from APK"; exit 1
-          }
-          unzip -l build/base.apk | grep -E 'classes\.dex' || {
-            echo "ERROR: classes.dex missing from APK (hasCode=true)"; exit 1
-          }
-
-          $ZIPALIGN -f 4 build/base.apk build/aligned.apk
-
-          # ---- Signing ----
+          # ---- Signing material (same logic as before; one keystore for all variants) ----
+          SIGN_SUFFIX="reimpl"
           if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
             echo "Using repository keystore from secrets"
             KEYSTORE=build/release.keystore
@@ -222,7 +230,7 @@ jobs:
             KS_PASS="${ANDROID_KEYSTORE_PASSWORD}"
             KEY_PASS="${ANDROID_KEY_PASSWORD}"
             ALIAS="${ANDROID_KEY_ALIAS}"
-            OUT_APK="build/${APP_ID}-reimpl.apk"
+            SIGN_SUFFIX="reimpl"
           else
             echo "WARNING: ANDROID_KEYSTORE_BASE64 secret not set — generating ephemeral debug keystore"
             KEYSTORE=build/debug.keystore
@@ -232,34 +240,153 @@ jobs:
             KS_PASS=android
             KEY_PASS=android
             ALIAS=androiddebugkey
-            OUT_APK="build/${APP_ID}-reimpl-debug.apk"
+            SIGN_SUFFIX="reimpl-debug"
           fi
 
-          if [ -n "$APKSIGNER" ]; then
-            $APKSIGNER sign --ks "$KEYSTORE" --ks-pass "pass:$KS_PASS" \
-              --key-pass "pass:$KEY_PASS" --ks-key-alias "$ALIAS" \
-              --out "$OUT_APK" build/aligned.apk
-            $APKSIGNER verify "$OUT_APK"
-          else
-            jarsigner -sigalg SHA256withRSA -digestalg SHA-256 \
-              -keystore "$KEYSTORE" -storepass "$KS_PASS" -keypass "$KEY_PASS" \
-              build/aligned.apk "$ALIAS"
-            cp build/aligned.apk "$OUT_APK"
+          sign_apk() {
+            local aligned="$1"
+            local out="$2"
+            if [ -n "$APKSIGNER" ]; then
+              $APKSIGNER sign --ks "$KEYSTORE" --ks-pass "pass:$KS_PASS" \
+                --key-pass "pass:$KEY_PASS" --ks-key-alias "$ALIAS" \
+                --out "$out" "$aligned"
+              $APKSIGNER verify "$out"
+            else
+              cp "$aligned" "$out"
+              jarsigner -sigalg SHA256withRSA -digestalg SHA-256 \
+                -keystore "$KEYSTORE" -storepass "$KS_PASS" -keypass "$KEY_PASS" \
+                "$out" "$ALIAS"
+            fi
+          }
+
+          # Package one variant: inject only the listed ABIs that actually exist.
+          # Returns 0 on success, 1 if no libs for that variant or packaging failed.
+          package_variant() {
+            local variant="$1"
+            shift
+            local abis=("$@")
+            echo "======== package variant=$variant abis=${abis[*]} ========"
+
+            rm -rf build/libstage
+            mkdir -p build/libstage
+            local lib_copied=0
+            local abi
+            for abi in "${abis[@]}"; do
+              if [ -f "libs/${abi}/lib${NATIVE_LIB_NAME}.so" ]; then
+                mkdir -p "build/libstage/lib/${abi}"
+                cp "libs/${abi}/lib${NATIVE_LIB_NAME}.so" "build/libstage/lib/${abi}/"
+                lib_copied=1
+                echo "  + lib/${abi}/lib${NATIVE_LIB_NAME}.so"
+              else
+                echo "  - missing libs/${abi}/lib${NATIVE_LIB_NAME}.so (skipped)"
+              fi
+            done
+            if [ "$lib_copied" -ne 1 ]; then
+              echo "WARN: variant=$variant has no native libs — skipping"
+              return 1
+            fi
+
+            local unsigned="build/unsigned-${variant}.apk"
+            local aligned="build/aligned-${variant}.apk"
+            local out="build/${APP_ID}-${SIGN_SUFFIX}-${variant}.apk"
+
+            cp build/base-with-dex.apk "$unsigned"
+            # zip -0 = store only (uncompressed) for .so
+            (cd build/libstage && zip -0 -r "../../${unsigned}" lib)
+
+            if ! unzip -l "$unsigned" | grep -qE "lib/.*/lib${NATIVE_LIB_NAME}\\.so"; then
+              echo "WARN: variant=$variant APK missing native lib after zip"
+              return 1
+            fi
+            if ! unzip -l "$unsigned" | grep -qE 'classes\.dex'; then
+              echo "WARN: variant=$variant APK missing classes.dex"
+              return 1
+            fi
+
+            $ZIPALIGN -f 4 "$unsigned" "$aligned"
+            if ! sign_apk "$aligned" "$out"; then
+              echo "WARN: signing failed for variant=$variant"
+              return 1
+            fi
+
+            echo "OK: $out"
+            ls -la "$out"
+            unzip -l "$out" | grep -E 'lib/|classes\.dex' | head -20
+            return 0
+          }
+
+          PACKED=0
+          # x32: 32-bit ABIs (armeabi is included if NDK produced it)
+          if package_variant x32 armeabi-v7a armeabi x86; then
+            PACKED=$((PACKED + 1))
+          fi
+          # x64: 64-bit ABIs
+          if package_variant x64 arm64-v8a x86_64; then
+            PACKED=$((PACKED + 1))
+          fi
+          # universal: every ABI we managed to build
+          if package_variant universal armeabi-v7a armeabi x86 arm64-v8a x86_64; then
+            PACKED=$((PACKED + 1))
           fi
 
           # Never leave the keystore in the workspace / artifact
           rm -f "$KEYSTORE"
 
-          ls -la build/*.apk
-          echo "APK contents:"
-          unzip -l "$OUT_APK" | head -40
-          echo "Package identity: ir.explorationbase.${APP_ID} / lib${NATIVE_LIB_NAME}.so"
+          echo "======== package summary ========"
+          echo "Successful APK variants: $PACKED"
+          ls -la build/${APP_ID}-${SIGN_SUFFIX}-*.apk 2>/dev/null || true
 
-      - name: Upload APK
+          # Expose for upload steps / final gate
+          echo "packed_count=$PACKED" >> "$GITHUB_OUTPUT"
+          echo "sign_suffix=$SIGN_SUFFIX" >> "$GITHUB_OUTPUT"
+          echo "app_id=$APP_ID" >> "$GITHUB_OUTPUT"
+
+          if [ "$PACKED" -lt 1 ]; then
+            echo "ERROR: no APK variants were packaged"
+            exit 1
+          fi
+
+      # Separate uploads so a missing variant does not fail the whole upload.
+      # Artifacts contain only .apk files (no loose .so).
+      - name: Upload x32 APK
+        if: always() && steps.package.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
-          name: kilopenblocks-reimpl
+          name: ${{ steps.package.outputs.app_id || 'Kilopenblocks' }}-android-x32
           path: |
-            **/build/*-reimpl.apk
-            **/build/*-reimpl-debug.apk
-            **/libs/**/lib*.so
+            **/build/*-x32.apk
+          if-no-files-found: ignore
+
+      - name: Upload x64 APK
+        if: always() && steps.package.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.app_id || 'Kilopenblocks' }}-android-x64
+          path: |
+            **/build/*-x64.apk
+          if-no-files-found: ignore
+
+      - name: Upload universal APK
+        if: always() && steps.package.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.app_id || 'Kilopenblocks' }}-android-universal
+          path: |
+            **/build/*-universal.apk
+          if-no-files-found: ignore
+
+      - name: Fail if nothing was packaged
+        if: always()
+        run: |
+          set -euo pipefail
+          ROOT=$(pwd)
+          if [ -d ExplorationLite_RE ]; then ROOT=$ROOT/ExplorationLite_RE; fi
+          cd "$ROOT"
+          count=$(ls build/*-x32.apk build/*-x64.apk build/*-universal.apk 2>/dev/null | wc -l || true)
+          echo "Found $count APK artifact(s) on disk"
+          ls -la build/*.apk 2>/dev/null || true
+          if [ "${{ steps.package.outputs.packed_count || '0' }}" = "0" ] && [ "$count" -lt 1 ]; then
+            echo "ERROR: no APK was produced — failing the job"
+            exit 1
+          fi
+          echo "At least one APK is available — job OK"
