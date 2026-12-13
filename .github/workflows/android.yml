@@ -1,10 +1,23 @@
-name: Build ExplorationLite APK
+name: Build Kilopenblocks APK
 
 on:
   push:
     branches: [ main, master ]
   pull_request:
   workflow_dispatch:
+    inputs:
+      app_id:
+        description: "APP_ID → package ir.explorationbase.<APP_ID>"
+        required: false
+        default: "Kilopenblocks"
+      native_lib_name:
+        description: "Native .so module name (default = APP_ID)"
+        required: false
+        default: ""
+      app_display_name:
+        description: "Launcher label (default = APP_ID)"
+        required: false
+        default: ""
 
 jobs:
   build:
@@ -12,9 +25,35 @@ jobs:
     env:
       ANDROID_HOME: /opt/android-sdk
       ANDROID_SDK_ROOT: /opt/android-sdk
+      # Default identity; workflow_dispatch inputs override below.
+      APP_ID: Kilopenblocks
+      NATIVE_LIB_NAME: Kilopenblocks
+      APP_DISPLAY_NAME: Kilopenblocks
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Resolve app identity
+        shell: bash
+        run: |
+          set -euxo pipefail
+          # workflow_dispatch inputs take precedence when non-empty
+          if [ -n "${{ github.event.inputs.app_id || '' }}" ]; then
+            echo "APP_ID=${{ github.event.inputs.app_id }}" >> "$GITHUB_ENV"
+          fi
+          if [ -n "${{ github.event.inputs.native_lib_name || '' }}" ]; then
+            echo "NATIVE_LIB_NAME=${{ github.event.inputs.native_lib_name }}" >> "$GITHUB_ENV"
+          else
+            # If only APP_ID was set via input, keep lib name in sync unless already set
+            if [ -n "${{ github.event.inputs.app_id || '' }}" ]; then
+              echo "NATIVE_LIB_NAME=${{ github.event.inputs.app_id }}" >> "$GITHUB_ENV"
+            fi
+          fi
+          if [ -n "${{ github.event.inputs.app_display_name || '' }}" ]; then
+            echo "APP_DISPLAY_NAME=${{ github.event.inputs.app_display_name }}" >> "$GITHUB_ENV"
+          elif [ -n "${{ github.event.inputs.app_id || '' }}" ]; then
+            echo "APP_DISPLAY_NAME=${{ github.event.inputs.app_id }}" >> "$GITHUB_ENV"
+          fi
 
       - name: Setup NDK
         uses: nttld/setup-ndk@v1
@@ -46,16 +85,44 @@ jobs:
           echo "$ANDROID_HOME/cmdline-tools/bin" >> "$GITHUB_PATH"
           echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
 
+      - name: Apply app identity
+        shell: bash
+        run: |
+          set -euxo pipefail
+          ROOT=$(pwd)
+          if [ -d ExplorationLite_RE ]; then ROOT=$ROOT/ExplorationLite_RE; fi
+          cd "$ROOT"
+          # NATIVE_LIB_NAME defaults to APP_ID when empty
+          export APP_ID="${APP_ID:-Kilopenblocks}"
+          export NATIVE_LIB_NAME="${NATIVE_LIB_NAME:-$APP_ID}"
+          export APP_DISPLAY_NAME="${APP_DISPLAY_NAME:-$APP_ID}"
+          bash scripts/apply_app_identity.sh
+          echo "=== identity ==="
+          cat build/app_identity.env
+          echo "=== manifest package line ==="
+          grep 'package=' AndroidManifest.xml
+
       - name: NDK build
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
-          cd ExplorationLite_RE 2>/dev/null || cd .
+          set -euxo pipefail
+          ROOT=$(pwd)
+          if [ -d ExplorationLite_RE ]; then ROOT=$ROOT/ExplorationLite_RE; fi
+          cd "$ROOT"
+          # Re-read identity in case of partial env
+          if [ -f build/app_identity.env ]; then set -a; source build/app_identity.env; set +a; fi
+          export NATIVE_LIB_NAME="${NATIVE_LIB_NAME:-Kilopenblocks}"
           $ANDROID_NDK_HOME/ndk-build -C jni \
             NDK_PROJECT_PATH=$PWD \
             APP_BUILD_SCRIPT=$PWD/jni/Android.mk \
             NDK_APPLICATION_MK=$PWD/jni/Application.mk \
+            NATIVE_LIB_NAME=$NATIVE_LIB_NAME \
             -j$(nproc)
+          # Sanity: expected .so exists
+          test -f "libs/armeabi-v7a/lib${NATIVE_LIB_NAME}.so" \
+            || test -f "libs/x86/lib${NATIVE_LIB_NAME}.so" \
+            || { echo "ERROR: lib${NATIVE_LIB_NAME}.so not produced"; ls -R libs || true; exit 1; }
 
       - name: Package signed APK
         env:
@@ -68,6 +135,9 @@ jobs:
           ROOT=$(pwd)
           if [ -d ExplorationLite_RE ]; then ROOT=$ROOT/ExplorationLite_RE; fi
           cd "$ROOT"
+          if [ -f build/app_identity.env ]; then set -a; source build/app_identity.env; set +a; fi
+          APP_ID="${APP_ID:-Kilopenblocks}"
+          NATIVE_LIB_NAME="${NATIVE_LIB_NAME:-$APP_ID}"
           mkdir -p build
 
           AAPT=$(ls $ANDROID_HOME/build-tools/*/aapt | sort | tail -1)
@@ -78,7 +148,7 @@ jobs:
           PLATFORM=$ANDROID_HOME/platforms/android-28/android.jar
           if [ ! -f "$PLATFORM" ]; then PLATFORM=$ANDROID_HOME/platforms/android-19/android.jar; fi
 
-          # ---- Java: ELNativeActivity (immersive fullscreen on UI thread) ----
+          # ---- Java: ELNativeActivity (fixed package ir.explorationbase.Kilopenblocks) ----
           D8=$(ls $ANDROID_HOME/build-tools/*/d8 2>/dev/null | sort | tail -1 || true)
           DX=$(ls $ANDROID_HOME/build-tools/*/dx 2>/dev/null | sort | tail -1 || true)
           rm -rf build/javac build/dex
@@ -89,7 +159,6 @@ jobs:
             javac -source 1.8 -target 1.8 -bootclasspath "$PLATFORM" \
               -classpath "$PLATFORM" -d build/javac @build/java_sources.txt
             if [ -n "$D8" ]; then
-              # --min-api matches uses-sdk; list class files explicitly (no anonymous $1 expected)
               mapfile -t CLASS_FILES < <(find build/javac -name '*.class' | sort)
               $D8 --min-api 19 --lib "$PLATFORM" --output build/dex "${CLASS_FILES[@]}"
             elif [ -n "$DX" ]; then
@@ -97,17 +166,17 @@ jobs:
             else
               echo "ERROR: neither d8 nor dx found in build-tools"; exit 1
             fi
-            # d8 may emit classes.dex directly in --output dir
             if [ ! -f build/dex/classes.dex ]; then
-              # some d8 versions write to the directory as classes.dex already
               find build/dex -name 'classes*.dex' | head -1
               test -f build/dex/classes.dex || {
                 echo "ERROR: classes.dex not produced"; find build/dex -type f; exit 1
               }
             fi
+          else
+            echo "ERROR: java/ missing (need ir.explorationbase.Kilopenblocks.ELNativeActivity)"; exit 1
           fi
 
-          # Build resource APK
+          # Build resource APK (manifest already rewritten by apply_app_identity)
           $AAPT package -f -M AndroidManifest.xml -S res -A assets \
             -I "$PLATFORM" -F build/base.apk
 
@@ -119,22 +188,24 @@ jobs:
           # Stage native libs (must use store/uncompressed for reliable install)
           rm -rf build/libstage
           mkdir -p build/libstage
-          if [ -f libs/armeabi-v7a/libExplorationLite.so ]; then
-            mkdir -p build/libstage/lib/armeabi-v7a
-            cp libs/armeabi-v7a/libExplorationLite.so build/libstage/lib/armeabi-v7a/
+          LIB_COPIED=0
+          for abi in armeabi-v7a x86 arm64-v8a x86_64; do
+            if [ -f "libs/${abi}/lib${NATIVE_LIB_NAME}.so" ]; then
+              mkdir -p "build/libstage/lib/${abi}"
+              cp "libs/${abi}/lib${NATIVE_LIB_NAME}.so" "build/libstage/lib/${abi}/"
+              LIB_COPIED=1
+            fi
+          done
+          if [ "$LIB_COPIED" -ne 1 ]; then
+            echo "ERROR: no lib${NATIVE_LIB_NAME}.so found under libs/"; ls -R libs || true; exit 1
           fi
-          if [ -f libs/x86/libExplorationLite.so ]; then
-            mkdir -p build/libstage/lib/x86
-            cp libs/x86/libExplorationLite.so build/libstage/lib/x86/
-          fi
-          # zip -0 = store only (uncompressed) — required for pre-M extractNativeLibs=false,
-          # and still safest for .so packaging
+          # zip -0 = store only (uncompressed)
           if [ -d build/libstage/lib ]; then
             (cd build/libstage && zip -0 -r ../base.apk lib)
           fi
 
           # Verify lib + dex present
-          unzip -l build/base.apk | grep -E 'lib/.*/libExplorationLite\.so' || {
+          unzip -l build/base.apk | grep -E "lib/.*/lib${NATIVE_LIB_NAME}\\.so" || {
             echo "ERROR: native library missing from APK"; exit 1
           }
           unzip -l build/base.apk | grep -E 'classes\.dex' || {
@@ -144,9 +215,6 @@ jobs:
           $ZIPALIGN -f 4 build/base.apk build/aligned.apk
 
           # ---- Signing ----
-          # Prefer repository secrets (stable signature across builds).
-          # Fallback to a throwaway debug keystore only when secrets are absent
-          # (e.g. PRs from forks that cannot access secrets).
           if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
             echo "Using repository keystore from secrets"
             KEYSTORE=build/release.keystore
@@ -154,7 +222,7 @@ jobs:
             KS_PASS="${ANDROID_KEYSTORE_PASSWORD}"
             KEY_PASS="${ANDROID_KEY_PASSWORD}"
             ALIAS="${ANDROID_KEY_ALIAS}"
-            OUT_APK=build/ExplorationLite-reimpl.apk
+            OUT_APK="build/${APP_ID}-reimpl.apk"
           else
             echo "WARNING: ANDROID_KEYSTORE_BASE64 secret not set — generating ephemeral debug keystore"
             KEYSTORE=build/debug.keystore
@@ -164,7 +232,7 @@ jobs:
             KS_PASS=android
             KEY_PASS=android
             ALIAS=androiddebugkey
-            OUT_APK=build/ExplorationLite-reimpl-debug.apk
+            OUT_APK="build/${APP_ID}-reimpl-debug.apk"
           fi
 
           if [ -n "$APKSIGNER" ]; then
@@ -185,12 +253,13 @@ jobs:
           ls -la build/*.apk
           echo "APK contents:"
           unzip -l "$OUT_APK" | head -40
+          echo "Package identity: ir.explorationbase.${APP_ID} / lib${NATIVE_LIB_NAME}.so"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: ExplorationLite-reimpl
+          name: kilopenblocks-reimpl
           path: |
-            **/build/ExplorationLite-reimpl.apk
-            **/build/ExplorationLite-reimpl-debug.apk
-            **/libs/**/libExplorationLite.so
+            **/build/*-reimpl.apk
+            **/build/*-reimpl-debug.apk
+            **/libs/**/lib*.so

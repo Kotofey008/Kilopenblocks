@@ -1,7 +1,12 @@
 LOCAL_PATH := $(call my-dir)
 
+# Optional identity from scripts/apply_app_identity.sh (NATIVE_LIB_NAME).
+# Fallback keeps a working default if the include was never generated.
+-include $(LOCAL_PATH)/AppIdentity.mk
+NATIVE_LIB_NAME ?= Kilopenblocks
+
 include $(CLEAR_VARS)
-LOCAL_MODULE := ExplorationLite
+LOCAL_MODULE := $(NATIVE_LIB_NAME)
 
 LOCAL_SRC_FILES := \
     ../src/android_main.cpp \

@@ -3,8 +3,8 @@
 > Open-source reimplementation of **Kiloblocks** (ex. *Exploration*), based on Exploration v1.3.3.
 
 **Kilopenblocks** is a native multiplatform C++ reimplementation of Exploration Lite 1.3.3
-(`com.explorationbase.ExplorationLite`), recovered from the original
-`libExplorationLite.so` through reverse engineering (Rizin & Ghidra) and rebuilt as readable,
+(`ir.explorationbase.Kilopenblocks` by default; original package was
+`com.explorationbase.ExplorationLite` / `libExplorationLite.so`) through reverse engineering (Rizin & Ghidra) and rebuilt as readable,
 maintainable source code.
 
 Original version string: `Exploration Lite 1.3.3 (c) Andrzej Chomiak`.
@@ -39,11 +39,15 @@ Implemented as game systems (current details and edge cases live in `docs/PROGRE
      END OF STABLE ZONE
      ============================================================ -->
 
+## App ID
+
+Android package defaults to `ir.explorationbase.Kilopenblocks`. Override with `APP_ID` via `scripts/apply_app_identity.sh` or GitHub Actions env / workflow_dispatch inputs. See [`BUILD.md`](BUILD.md).
+
 ## Building
 
 The full, up-to-date build instructions (local NDK build and APK packaging steps)
 live in [`BUILD.md`](BUILD.md). Build via GitHub Actions is also available:
-the *Build ExplorationLite APK* workflow runs on push to `main` and publishes
+the *Build Kilopenblocks APK* workflow runs on push to `main` and publishes
 the debug APK as a workflow artifact.
 
 Quick native library build (requires Android NDK r21+ and Android SDK platform 19+):

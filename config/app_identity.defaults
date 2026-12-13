@@ -1,0 +1,14 @@
+# Application identity defaults for packaging.
+# Override at build time without editing source:
+#   export APP_ID=MyFork
+#   export NATIVE_LIB_NAME=MyFork   # optional; defaults to APP_ID
+#   export APP_DISPLAY_NAME="My Fork"
+#   ./scripts/apply_app_identity.sh
+# Or in GitHub Actions: set env APP_ID / NATIVE_LIB_NAME / APP_DISPLAY_NAME on the job.
+#
+# Final Android applicationId / package = ir.explorationbase.<APP_ID>
+# Java activity package is FIXED at ir.explorationbase.Kilopenblocks (change only by hand).
+
+APP_ID=Kilopenblocks
+NATIVE_LIB_NAME=Kilopenblocks
+APP_DISPLAY_NAME=Kilopenblocks

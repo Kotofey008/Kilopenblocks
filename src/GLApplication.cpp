@@ -13,8 +13,8 @@
 #include <algorithm>
 #include <chrono>
 
-#define LOGI(...) ((void)__android_log_print(ANDROID_LOG_INFO, "ExplorationLite", __VA_ARGS__))
-#define LOGE(...) ((void)__android_log_print(ANDROID_LOG_ERROR, "ExplorationLite", __VA_ARGS__))
+#define LOGI(...) ((void)__android_log_print(ANDROID_LOG_INFO, "Kilopenblocks", __VA_ARGS__))
+#define LOGE(...) ((void)__android_log_print(ANDROID_LOG_ERROR, "Kilopenblocks", __VA_ARGS__))
 
 GLApplication::GLApplication(int a, int b) : ApplicationBase(false, 0) {
     (void)a; (void)b;

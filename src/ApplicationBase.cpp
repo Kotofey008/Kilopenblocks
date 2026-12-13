@@ -6,8 +6,8 @@
 #include <EGL/egl.h>
 #include <GLES/gl.h>
 
-#define LOGI(...) ((void)__android_log_print(ANDROID_LOG_INFO, "ExplorationLite", __VA_ARGS__))
-#define LOGE(...) ((void)__android_log_print(ANDROID_LOG_ERROR, "ExplorationLite", __VA_ARGS__))
+#define LOGI(...) ((void)__android_log_print(ANDROID_LOG_INFO, "Kilopenblocks", __VA_ARGS__))
+#define LOGE(...) ((void)__android_log_print(ANDROID_LOG_ERROR, "Kilopenblocks", __VA_ARGS__))
 
 static GLApplication* g_glApp = nullptr;
 

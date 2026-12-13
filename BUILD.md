@@ -1,15 +1,46 @@
-# Building ExplorationLite reimplementation
+# Building Kilopenblocks (Android)
 
 ## Prerequisites
 - Android NDK r16+ (r21–r25 recommended)
 - Android SDK build-tools + platform android-19 (or higher)
+
+## App identity (package / lib name)
+
+Default application id: **`ir.explorationbase.Kilopenblocks`**.
+
+Override without hand-editing sources:
+
+```bash
+# From repo root (ExplorationLite_RE/)
+APP_ID=MyFork APP_DISPLAY_NAME="My Fork" bash scripts/apply_app_identity.sh
+# optional: NATIVE_LIB_NAME=MyFork  (defaults to APP_ID)
+
+ndk-build -C jni NDK_PROJECT_PATH=.   APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk
+```
+
+What changes:
+
+| Knob | Effect |
+|------|--------|
+| `APP_ID` | `package="ir.explorationbase.<APP_ID>"` in the manifest |
+| `NATIVE_LIB_NAME` | `lib<name>.so` + `android.app.lib_name` |
+| `APP_DISPLAY_NAME` | launcher label (`res/values/strings.xml`) |
+
+**Fixed (change only by hand):** Java activity lives at
+`java/ir/explorationbase/Kilopenblocks/ELNativeActivity.java`.
+The manifest always references that fully-qualified class, even when `APP_ID`
+differs from `Kilopenblocks`.
+
+GitHub Actions: set job `env.APP_ID` / `NATIVE_LIB_NAME` / `APP_DISPLAY_NAME`,
+or use **workflow_dispatch** inputs on the *Build Kilopenblocks APK* workflow.
+
 - `ndk-build`, `aapt`, `zipalign`, `apksigner` (or `jarsigner`)
 
 ## Quick native library build
 ```bash
 cd ExplorationLite_RE
 ndk-build -C jni NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk
-# Output: libs/armeabi-v7a/libExplorationLite.so  libs/x86/libExplorationLite.so
+# Output: libs/armeabi-v7a/libKilopenblocks.so  libs/x86/libKilopenblocks.so
 ```
 
 ## Package APK (example)
@@ -19,18 +50,18 @@ ndk-build -C jni NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICAT
 mkdir -p build/apk/{lib/armeabi-v7a,lib/x86,assets,res}
 cp -r assets/* build/apk/assets/
 cp -r res/* build/apk/res/
-cp libs/armeabi-v7a/libExplorationLite.so build/apk/lib/armeabi-v7a/
-cp libs/x86/libExplorationLite.so build/apk/lib/x86/ 2>/dev/null || true
+cp libs/armeabi-v7a/libKilopenblocks.so build/apk/lib/armeabi-v7a/
+cp libs/x86/libKilopenblocks.so build/apk/lib/x86/ 2>/dev/null || true
 
 # 3. Resources + manifest
 aapt package -f -M AndroidManifest.xml -S res -A assets -I $ANDROID_HOME/platforms/android-19/android.jar -F build/unsigned.apk
 # add native libs into the apk
-cd build/apk && zip -u ../unsigned.apk lib/armeabi-v7a/libExplorationLite.so lib/x86/libExplorationLite.so
+cd build/apk && zip -u ../unsigned.apk lib/armeabi-v7a/libKilopenblocks.so lib/x86/libKilopenblocks.so
 cd ../..
 
 # 4. Align + sign
 zipalign -f 4 build/unsigned.apk build/aligned.apk
-apksigner sign --ks your.keystore --out ExplorationLite-reimpl.apk build/aligned.apk
+apksigner sign --ks your.keystore --out Kilopenblocks-reimpl.apk build/aligned.apk
 ```
 
 ## GitHub Actions
@@ -99,7 +130,7 @@ keytool -list -v -keystore my.keystore
 ```
 
 ## Package ID
-`com.explorationbase.ExplorationLite` — same as original.
+`ir.explorationbase.Kilopenblocks` by default (configurable via `APP_ID`).
 
 ## Entry point
-`android_main` in `libExplorationLite.so` via `NativeActivity` + `android.app.lib_name`.
+`android_main` in `libKilopenblocks.so` via `ELNativeActivity` + `android.app.lib_name`.

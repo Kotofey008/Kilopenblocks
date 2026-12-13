@@ -9,8 +9,8 @@
 #include "Assets.h"
 #if defined(__ANDROID__)
 #include <android/log.h>
-#define GAME_LOGI(...) ((void)__android_log_print(ANDROID_LOG_INFO, "ExplorationLite", __VA_ARGS__))
-#define GAME_LOGE(...) ((void)__android_log_print(ANDROID_LOG_ERROR, "ExplorationLite", __VA_ARGS__))
+#define GAME_LOGI(...) ((void)__android_log_print(ANDROID_LOG_INFO, "Kilopenblocks", __VA_ARGS__))
+#define GAME_LOGE(...) ((void)__android_log_print(ANDROID_LOG_ERROR, "Kilopenblocks", __VA_ARGS__))
 #else
 #define GAME_LOGI(...) ((void)0)
 #define GAME_LOGE(...) ((void)0)
