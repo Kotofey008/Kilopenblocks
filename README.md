@@ -2,108 +2,153 @@
 
 > Open-source reimplementation of **Kiloblocks** (ex. *Exploration*), based on Exploration v1.3.3.
 
-**Kilopenblocks** is a native multiplatform C++ reimplementation of Exploration Lite 1.3.3
+**Kilopenblocks** is a native Android C++ reimplementation of Exploration Lite 1.3.3
 (`ir.explorationbase.Kilopenblocks` by default; original package was
-`com.explorationbase.ExplorationLite` / `libExplorationLite.so`) through reverse engineering (Rizin & Ghidra) and rebuilt as readable,
-maintainable source code.
+`com.explorationbase.ExplorationLite` / `libExplorationLite.so`), recovered from the
+original binary (Rizin & Ghidra) and rewritten as readable source.
 
 Original version string: `Exploration Lite 1.3.3 (c) Andrzej Chomiak`.
 
 <!-- ============================================================
-     STABLE ZONE — content below rarely changes.
-     Only touch this if the project's identity, layout, or build
-     pipeline actually changes. Routine code fixes and new features
-     do NOT require editing this file.
+     STABLE ZONE — identity / high-level features.
+     Day-to-day status lives in docs/PROGRESS.md only.
      ============================================================ -->
 
 ## Status
 
-The project is in active development. The core engine (world generation,
-rendering, lighting, player, saving/loading and etc.) is implemented; the current,
-line-by-line implementation status is tracked in [`docs/PROGRESS.md`](docs/PROGRESS.md)
-— that file is the single source of truth for what works and what doesn't,
-so it is updated alongside the code, not this README.
+Active development. Core gameplay loop (generation, streaming, mesh, light, liquids,
+player, saves, HUD/menus) runs on device. Detailed “what works / what’s open” is only in
+[`docs/PROGRESS.md`](docs/PROGRESS.md) — update that file with the code, not this README.
 
 ## Features
 
-Implemented as game systems (current details and edge cases live in `docs/PROGRESS.md`):
-
-- **World** — procedural terrain generation (Earth, Shore, Flat and Test generators), trees, block storage with type + state cells.
-- **Rendering** — chunk meshing with greedy geometry, texture atlas with per-face UVs, sky / clouds / sun & moon with time of day.
-- **Lighting** — sky and block light propagation, light sources.
-- **Gameplay** — player movement and camera, block breaking and placing, liquid spreading, block states modification.
-- **Persistence** — original world save format (EXPS).
-- **UI / HUD** — block palette selection, on-screen controls.
+- **World** — Earth / Flat / Test generators, trees, type+state cells, streaming large worlds
+- **Rendering** — region meshing (including non-cube BMT models), atlas UVs, sky / clouds / sun & moon
+- **Lighting** — sky + block light, torches, day/night
+- **Gameplay** — move / fly / swim, place / break / activate, liquid flow
+- **Persistence** — EXPS header + EXP1 column saves, multi-slot world list
+- **UI** — start screen, terrain select, HUD, palette, localization
 
 <!-- ============================================================
      END OF STABLE ZONE
      ============================================================ -->
 
-## App ID
-
-Android package defaults to `ir.explorationbase.Kilopenblocks`. Override with `APP_ID` via `scripts/apply_app_identity.sh` or GitHub Actions env / workflow_dispatch inputs. See [`BUILD.md`](BUILD.md).
-
 ## Building
 
-The full, up-to-date build instructions (local NDK build and APK packaging steps)
-live in [`BUILD.md`](BUILD.md). Build via GitHub Actions is also available:
-the *Build Kilopenblocks APK* workflow runs on push to `main` and publishes
-the debug APK as a workflow artifact.
+Full packaging notes (identity knobs, secrets, local `aapt` example): **[`BUILD.md`](BUILD.md)**.
 
-Quick native library build (requires Android NDK r21+ and Android SDK platform 19+):
+### Requirements
 
-```sh
-ndk-build -C jni NDK_PROJECT_PATH=. \
-    APP_BUILD_SCRIPT=jni/Android.mk \
-    NDK_APPLICATION_MK=jni/Application.mk
+- Android NDK **r21+** (CI uses **r25c**)
+- Android SDK: platform **19+** (28 used for packaging), build-tools with `aapt` / `zipalign` / `apksigner`
+- JDK 8+ (for `ELNativeActivity`)
+
+### App identity
+
+Default application id: **`ir.explorationbase.Kilopenblocks`**.
+
+```bash
+cd ExplorationLite_RE   # or repo root if the tree is the root
+
+# Optional override (also available as GitHub Actions env / workflow_dispatch inputs)
+APP_ID=Kilopenblocks \
+APP_DISPLAY_NAME=Kilopenblocks \
+bash scripts/apply_app_identity.sh
 ```
+
+| Variable | Effect |
+|----------|--------|
+| `APP_ID` | `package=ir.explorationbase.<APP_ID>` |
+| `NATIVE_LIB_NAME` | `lib<name>.so` + manifest `lib_name` (defaults to `APP_ID`) |
+| `APP_DISPLAY_NAME` | launcher label |
+
+Java activity package stays **`ir.explorationbase.Kilopenblocks`** (change only by hand).
+
+### Native library (local)
+
+```bash
+ndk-build -C jni \
+  NDK_PROJECT_PATH=$PWD \
+  APP_BUILD_SCRIPT=$PWD/jni/Android.mk \
+  NDK_APPLICATION_MK=$PWD/jni/Application.mk
+# → libs/<abi>/libKilopenblocks.so
+```
+
+Default `APP_ABI` in `jni/Application.mk`: `armeabi-v7a arm64-v8a x86 x86_64`.
+Override on the command line if needed (`APP_ABI=armeabi-v7a`).
+
+### APK via GitHub Actions
+
+Workflow: [`.github/workflows/android.yml`](.github/workflows/android.yml) (*Build Kilopenblocks APK*).
+
+On push / PR / `workflow_dispatch` it:
+
+1. Applies app identity  
+2. Builds each ABI best-effort (`armeabi-v7a`, `armeabi` if available, `x86`, `arm64-v8a`, `x86_64`)  
+3. Packages **up to three signed APKs** and uploads **APK-only** artifacts:
+
+| Artifact | ABIs (when present) |
+|----------|---------------------|
+| `*-android-x32` | `armeabi-v7a`, `armeabi`, `x86` |
+| `*-android-x64` | `arm64-v8a`, `x86_64` |
+| `*-android-universal` | all that built |
+
+If one variant fails, the others still upload. The job fails only when **no** APK was produced.
+
+Signing: repository secrets (`ANDROID_KEYSTORE_*`) or an ephemeral debug keystore. See [`BUILD.md`](BUILD.md).
+
+### Manual APK (sketch)
+
+After `ndk-build` and `apply_app_identity.sh`: compile `java/`, `aapt package` with `AndroidManifest.xml` + `res` + `assets`, add `classes.dex` and uncompressed `lib/<abi>/*.so`, `zipalign`, `apksigner`. Step-by-step copy-paste lives in [`BUILD.md`](BUILD.md).
 
 ## Project layout
 
-| Path        | Contents                                            |
-|-------------|-----------------------------------------------------|
-| `include/`  | Public headers                                      |
-| `src/`      | Implementation (engine systems, game logic)         |
-| `jni/`      | Android build scripts: `Android.mk`, `Application.mk` |
-| `assets/`   | Scenes, textures, font, UI assets (open-source remake) |
-| `res/`      | Android resources                                   |
-| `docs/`     | `PROGRESS.md` and reverse-engineering analysis notes |
+| Path | Contents |
+|------|----------|
+| `include/` `src/` | Engine and game logic |
+| `jni/` | `Android.mk`, `Application.mk`, generated `AppIdentity.mk` |
+| `java/` | `ELNativeActivity` (fixed package) |
+| `assets/` | Scenes, UI, textures, localization |
+| `res/` | Android resources / icons |
+| `scripts/` | `apply_app_identity.sh` |
+| `config/` | Identity defaults |
+| `docs/PROGRESS.md` | Implementation status |
+| `BUILD.md` | Build and CI details |
 
-## Controls (touch)
+## Controls
 
-| Input (Mobile)   | Input (Desktop) | Action                  |
-|------------------|-----------------|-------------------------|
-| On-screen arrows | "WASD"          | Move                    |
-| Drag the screen  | Mouse           | Look                    |
-| "Delete"         | LMB             | Break block             |
-| "Add"            | RMB             | Place selected block    |
-| "Menu ▶"        | "E"             | Inventory Menu          |
+| Mobile | Desktop | Action |
+|--------|---------|--------|
+| On-screen stick / pad | WASD | Move |
+| Drag | Mouse | Look |
+| Delete | LMB | Break |
+| Add | RMB | Place |
+| Menu | E | Inventory / activate flows |
 
 ## Documentation
 
-- [`BUILD.md`](BUILD.md) — how to build the native library and package the APK.
-- [`docs/PROGRESS.md`](docs/PROGRESS.md) — implementation status, what is done and what is next.
-- `docs/` also contains reverse-engineering notes on the original binary (fully Ai-generated).
+- [`docs/PROGRESS.md`](docs/PROGRESS.md) — what is implemented and what is still open  
+- [`BUILD.md`](BUILD.md) — local NDK, identity, secrets, APK packaging  
 
 ## Contributing
 
-PRs and issue reports are welcome. When implementing or fixing a system,
-please update `docs/PROGRESS.md` together with the code — the README itself
-does not need to change for routine development.
+PRs and issues welcome. When you change behaviour or finish a system, update
+`docs/PROGRESS.md` in the same change.
 
 ## License / credit
 
-Reverse engineering is done for interoperability and preservation purposes.
+Reverse engineering is for interoperability and preservation.
 
-- Original game **Exploration (Lite), Kiloblocks (Lite)** © Andrzej Chomiak.
-- Shore generator and liquids animations were implemented with the help of [`thebadinteger's kiloblocks reconstruction`](https://github.com/thebadinteger/kiloblocks).
-- This project is an independent reimplementation; it does not distribute
-  any original code or assets taken from the binary, and it is not affiliated
-  with the original author.
-- All assets in `assets/` folder are open to use under Apache 2.0 license. 
+- Original **Exploration (Lite)** / **Kiloblocks (Lite)** © Andrzej Chomiak  
+- Shore generator and liquid animation ideas cross-checked against
+  [thebadinteger’s kiloblocks reconstruction](https://gitlab.com/badinteger/kiloblocks)  
+- Independent reimplementation: no original binary code or proprietary assets redistributed;
+  not affiliated with the original author  
+- Files under `assets/` are available under the **Apache 2.0** license  
 
 ## DISCLAIMER
 
-**NOT AFFILATED WITH OR ENDORSED BY Andrzej Chomiak AND/OR Render To Texture.**
+**NOT AFFILIATED WITH OR ENDORSED BY Andrzej Chomiak AND/OR Render To Texture.**
 
-**Not an official Minecraft product. We are in no way affiliated with or endorsed by Mojang Synergies AB, Microsoft Corporation or other rightsholders.**
+**Not an official Minecraft product. Not affiliated with or endorsed by Mojang Synergies AB,
+Microsoft Corporation, or other rightsholders.**
