@@ -1869,6 +1869,19 @@ void GridData::ScheduleLiquidAfterPlace(int wx, int wy, int wz, unsigned short s
         SetState(idx, (unsigned short)(cellStates[idx] | STATE_BIT_4000));
 }
 
+void GridData::ScheduleAllLiquidsDirty() {
+    // Worldgen / ELW1 load write liquid states without 0x4000. Without this,
+    // lava (and still water) never enters UpdateOneWaterState and never flows.
+    if (cellStates.empty()) return;
+    const size_t n = cellStates.size();
+    for (size_t i = 0; i < n; ++i) {
+        unsigned short s = cellStates[i];
+        if ((s & STATE_LIQUID_ANY) == 0) continue;
+        if (s & STATE_BIT_4000) continue;
+        SetState((int)i, (unsigned short)(s | STATE_BIT_4000));
+    }
+}
+
 // Binary facing from look: argmin of {look.x, look.z, -look.x, -look.z}
 // → local_12 in {1, 2, 3, 0} respectively (ConfigureState @ 0x997f0 else-branch).
 static unsigned short BinaryLookFacingXZ(float lx, float lz) {
@@ -2050,21 +2063,15 @@ bool GridData::PlaceBlock(const GridDataTraceResult& tr, unsigned char blockType
         state = ConfigureState(tr, placeType, look);
     }
 
-    // World liquid is type 0 + state bits. Material row for water in blocks.txt is
-    // index 5 (S-Index 99, not in palette — palette S-Index 5 is Dirt type 7).
-    // kiloblocks EntityPlayer: if (operationType == 5) { type=0; state=0xc3c0; }
-    // 1.3.3 source encoding: WATER_SOURCE_STATE 0xE000 + schedule 0x4000.
-    // Also accept material shape of water row: Col=0, MBI=3, L as int8 -2.
+    // World liquid is type 0 + state bits.
+    // Binary AddOrDeleteBlock @ 0x5d1f7: if (placeType == 5) { type=0; state=0xc3c0; }
+    // Material index 5 is labeled "Water" in blocks.txt but the place path writes
+    // LAVA_SOURCE_STATE (confirmed disasm). Water sources come from worldgen (0xe000)
+    // and ActivateCell type 70 (ice → water).
     unsigned char writeType = placeType;
-    bool placeAsWater = (placeType == 5);
-    if (!placeAsWater && !materials.empty() && placeType < materials.size()) {
-        const Material& pm = materials[placeType];
-        if (pm.col() == 0 && pm.raw[2] == 3 && (int8_t)pm.raw[0x1a] == -2)
-            placeAsWater = true;
-    }
-    if (placeAsWater) {
+    if (placeType == 5) {
         writeType = 0;
-        state = (unsigned short)(WATER_SOURCE_STATE | STATE_BIT_4000);
+        state = (unsigned short)(LAVA_SOURCE_STATE | STATE_BIT_4000);
     } else {
         // SetLiquidState merge from destination cell (binary end of ConfigureState)
         if (idx >= 0)
@@ -2077,7 +2084,7 @@ bool GridData::PlaceBlock(const GridDataTraceResult& tr, unsigned char blockType
     }
     int wx = originX + lx, wy = originY + ly, wz = originZ + lz;
     SetCell(wx, wy, wz, writeType, state);
-    if (placeAsWater || HasLiquidState(state))
+    if (placeType == 5 || HasLiquidState(state))
         ScheduleLiquidAfterPlace(wx, wy, wz, state);
     // Binary: place at target cell. SELF-MADE: schedule stepwise SAU fall if unsupported.
     ScheduleSauCheck(wx, wy, wz);
@@ -3343,37 +3350,41 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
         }
     }
 
-    bool wasSource = (isWater || isLava) && LiquidLevel(st) == 0;
+    // Horiz feed present if any accepted neighbour contributed (minLevel starts at 8).
+    const bool hasHorizFeed = (minLevel < 8);
 
     // ---- WATER ----
+    // kiloblocks L30c8 / L3114:
+    //   • sourceNeigh>=2 + supported → source (with OR without waterAbove)
+    //   • existing source without 2 neighbours, no waterAbove, unsupported → dry
+    //   • flowing with no feed → dry immediately (not age+1)
+    //   • waterAbove forces level 1 then promotion may still make source
     if (kind == 1) {
         int newLevel;
         if (waterAbove) {
             newLevel = 1;
-            if (sourceNeigh >= 2 && supported)
-                newLevel = 0;
-        } else if (wasSource || (isWater && LiquidLevel(st) == 0)) {
-            // Existing source always stays (kiloblocks/MC): does not fall like SAU.
-            // sourceNeigh>=2 is only for promoting flowing→source, not demoting.
-            newLevel = 0;
         } else if (!isWater) {
             // air → water from feed
-            if (minLevel < 7)
-                newLevel = minLevel + 1;
-            else
-                newLevel = 8;
+            newLevel = (minLevel < 7) ? (minLevel + 1) : 8;
+        } else if (LiquidLevel(st) == 0) {
+            // Provisional source; may demote below.
+            newLevel = 0;
+        } else if (minLevel < 7) {
+            newLevel = minLevel + 1;
+            if (newLevel > 7) newLevel = 8;
         } else {
-            // existing flowing water
-            if (minLevel < 7) {
-                newLevel = minLevel + 1;
-                if (newLevel > 7) newLevel = 8;
-            } else if (!supported) {
-                newLevel = 8;
-            } else {
-                newLevel = LiquidLevel(st) + 1;
-                if (newLevel > 7) newLevel = 8;
-            }
+            // No horizontal feed and not a source path → dry this tick.
+            newLevel = 8;
         }
+
+        // Promote: 2+ source neighbours on a supported cell (flat infinite water).
+        if (newLevel < 8 && sourceNeigh >= 2 && supported)
+            newLevel = 0;
+
+        // Demote unsupported source (kiloblocks: canFall + no feed + no waterAbove).
+        // supported==false means empty below with open YN/YP flow (floating).
+        if (newLevel == 0 && sourceNeigh < 2 && !waterAbove && !supported)
+            newLevel = 8;
 
         if (newLevel >= 8) {
             writeLiquid(0, true);
@@ -3403,13 +3414,10 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
         writeLiquid(makeWater(newLevel, flowN), false);
         if (newLevel < 7)
             SpreadWater(x, y, z, newLevel);
-        // Dead-end / drying: no waterAbove and no horizontal feed (minLevel>=7).
-        // Old path always clearUpdate() → level 1..7 stuck forever in a 1×1 pit
-        // until a neighbour SetCell re-sets 0x4000 (break adjacent block).
-        // Keep scheduled until empty or a new feed arrives.
+        // Keep dirty while drying / settling with no feed so pit water finishes.
         bool deadEndDrying = (newLevel > 0 && newLevel < 8
-                              && !waterAbove && minLevel >= 7
-                              && !(wasSource || (isWater && LiquidLevel(st) == 0 && newLevel == 0)));
+                              && !waterAbove && !hasHorizFeed
+                              && newLevel != 0);
         if (deadEndDrying) {
             unsigned short s = cellStates[idx];
             if ((s & STATE_BIT_4000) == 0)
@@ -3421,35 +3429,35 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
     }
 
     // ---- LAVA ----
+    // Same source promote/demote rules; max horizontal level 6; only on lavaTick_.
     if (kind == 2) {
-        // kiloblocks: !lavaTick_ → keep=false, do NOT clear 0x4000
+        // kiloblocks: !lavaTick_ → keep dirty, do NOT clear 0x4000
         if (!lavaTick_) {
             return;
         }
         int newLevel;
         if (lavaAbove) {
             newLevel = 1;
-            if (sourceNeigh >= 2 && supported) newLevel = 0;
-        } else if (wasSource || (isLava && LiquidLevel(st) == 0)) {
-            // Existing lava source stays; does not fall when unsupported.
-            newLevel = 0;
         } else if (!isLava) {
-            // air → lava
+            // air → lava (kiloblocks: level+1+(level!=1))
             if (minLevel < 6)
                 newLevel = minLevel + 1 + (minLevel != 1 ? 1 : 0);
             else
                 newLevel = 8;
+        } else if (LiquidLevel(st) == 0) {
+            newLevel = 0;
+        } else if (minLevel < 6) {
+            newLevel = minLevel + 1 + (minLevel != 1 ? 1 : 0);
+            if (newLevel > 6) newLevel = 8;
         } else {
-            if (minLevel < 6) {
-                newLevel = minLevel + 1 + (minLevel != 1 ? 1 : 0);
-                if (newLevel > 6) newLevel = 8;
-            } else if (!supported) {
-                newLevel = 8;
-            } else {
-                newLevel = LiquidLevel(st) + 2;
-                if (newLevel > 6) newLevel = 8;
-            }
+            newLevel = 8;
         }
+
+        if (newLevel < 8 && sourceNeigh >= 2 && supported)
+            newLevel = 0;
+
+        if (newLevel == 0 && sourceNeigh < 2 && !lavaAbove && !supported)
+            newLevel = 8;
 
         if (newLevel >= 8) {
             writeLiquid(0, true);
@@ -3457,6 +3465,14 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
                 int ni = CoordToIndex(x + Hoff[d][0], y, z + Hoff[d][1]);
                 if (ni >= 0 && (cellStates[ni] & STATE_BIT_3C0) && !(cellStates[ni] & STATE_BIT_2000))
                     SetState(ni, (unsigned short)(cellStates[ni] | STATE_BIT_4000));
+            }
+            if (below >= 0) {
+                unsigned char bt = cellTypes[below];
+                bool can = (bt == 0);
+                if (!can && !materials.empty() && bt < materials.size())
+                    can = materials[bt].flowFlags() != 0;
+                if (can)
+                    SetState(below, (unsigned short)(cellStates[below] | STATE_BIT_4000));
             }
             return;
         }
@@ -3473,8 +3489,7 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
         if (newLevel < 6)
             SpreadLava(x, y, z, newLevel);
         bool lavaDeadEnd = (newLevel > 0 && newLevel < 8
-                            && !lavaAbove && minLevel >= 6
-                            && !(wasSource && newLevel == 0));
+                            && !lavaAbove && !hasHorizFeed);
         if (lavaDeadEnd) {
             unsigned short s = cellStates[idx];
             if ((s & STATE_BIT_4000) == 0)
@@ -3673,6 +3688,21 @@ bool GridData::LoadColumn(int rx, int rz, int worldX, int worldZ) {
     if (!LoadChunk(worldX, worldZ, loaded) || !loaded) return false;
     CopyChunkToRegions(rx, rz);
     ClearColumnModified(rx, rz);
+    // Saved liquid often has no 0x4000; mark so flow resumes after stream-in.
+    const int x0 = originX + rx * 16;
+    const int z0 = originZ + rz * 16;
+    for (int lz = 0; lz < 16; ++lz) {
+        for (int lx = 0; lx < 16; ++lx) {
+            for (int ly = 0; ly < sizeY; ++ly) {
+                int idx = CoordToIndex(x0 + lx, originY + ly, z0 + lz);
+                if (idx < 0 || idx >= (int)cellStates.size()) continue;
+                unsigned short s = cellStates[idx];
+                if ((s & STATE_LIQUID_ANY) == 0) continue;
+                if (s & STATE_BIT_4000) continue;
+                SetState(idx, (unsigned short)(s | STATE_BIT_4000));
+            }
+        }
+    }
     return true;
 }
 
@@ -3752,6 +3782,7 @@ bool GridData::LoadWorld(const char* path) {
         SetLogicalWorldBounds(originX, originY, originZ, originX + sizeX, originY + sizeY,
                               originZ + sizeZ);
         streamingWorld_ = false;
+        ScheduleAllLiquidsDirty();
         meshesDirty_ = true;
         return true;
     }
@@ -3958,6 +3989,7 @@ bool GridData::ResizeResidentWindow(int newSX, int newSY, int newSZ,
     }
     SetBatchFlag(0);
     SyncHierarchyFromStates();
+    ScheduleAllLiquidsDirty();
     meshesDirty_ = true;
     return true;
 }
@@ -4365,6 +4397,7 @@ bool GridData::GenerateWorldStreamingFn(ColumnGenFn fn, void* user, int centerX,
         for (int rx = 0; rx < rxCount; ++rx)
             LoadColumn(rx, rz, originX + rx * 16, originZ + rz * 16);
     SyncHierarchyFromStates();
+    ScheduleAllLiquidsDirty();
     meshesDirty_ = true;
     return true;
 }

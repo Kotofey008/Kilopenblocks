@@ -1101,7 +1101,11 @@ bool TerrainGeneratorEarth::AddLiquidSource(GridRegion& grid, int x, int y, int 
   if (open != 1 || solid != 3) return false;
   *cell = kAir;
   const int index = (z + cacheZ_) * grid.zStride + y * grid.sizeX + x + cacheX_;
-  grid.states[index] = type == GridData::LiquidWater ? 0xe000 : 0xc3c0;
+  // Include 0x4000 so UpdateWater sees the source on the first tick (otherwise
+  // worldgen lava/water never enters the dirty set and never flows).
+  grid.states[index] = type == GridData::LiquidWater
+                           ? (unsigned short)(0xe000 | 0x4000)
+                           : (unsigned short)(0xc3c0 | 0x4000);
   return true;
 }
 

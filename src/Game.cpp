@@ -1053,6 +1053,8 @@ void Game::Play(int slot) {
     }
     grid_.SetBatchFlag(0);
     grid_.SyncHierarchyFromStates();
+    // Worldgen liquid states may lack 0x4000; mark all liquid cells dirty so lava/water flow.
+    grid_.ScheduleAllLiquidsDirty();
     // Generate used SetCell under batchFlag — region dirty may be incomplete.
     // Force every resident XZ column dirty so EnsureRegionMeshes builds geometry
     // (Test/partial windows showed solid physics but empty mesh until a neighbour edit).

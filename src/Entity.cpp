@@ -926,9 +926,11 @@ void EntityPlayer::AddOrDeleteBlock(bool deleteMode, unsigned char placeType, bo
     // Non-SAU uses FixedUpdate (mode 1). Keep as disasm.
     pendingCellIndex_ = addIdx;
     pendingType_ = writeType;
+    // Binary @ 0x5d1f7: placeType==5 → type 0, state 0xc3c0 (lava source).
+    // blocks.txt labels material 5 "Water", but the runtime place path is lava.
     if (writeType == 5) {
         pendingType_ = 0;
-        pendingState_ = (unsigned short)(0xE000 | 0x4000); // water source + schedule
+        pendingState_ = (unsigned short)(GridData::LAVA_SOURCE_STATE | GridData::STATE_BIT_4000);
     } else {
         // kiloblocks ConfigureState ends with SetLiquidState(place, state, dest…)
         // Gameplay place uses THIS path (not GridData::PlaceBlock) — merge is mandatory

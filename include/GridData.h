@@ -225,6 +225,9 @@ public:
     void MergeLiquidFromCell(unsigned char placeType, unsigned short& outState, int cellIndex) const;
     // Wake liquid neighbours after place/waterlog (SpreadWater/Lava + 0x4000)
     void ScheduleLiquidAfterPlace(int wx, int wy, int wz, unsigned short state);
+    // After gen/load: OR 0x4000 on every cell that already holds liquid bits so
+    // UpdateWater sees worldgen lava/water (states often lack the dirty bit).
+    void ScheduleAllLiquidsDirty();
     // kiloblocks LavaBurns — leaves/flowers/cane/grass etc. destroyed by lava → type 0
     static bool LavaBurns(unsigned char type);
     void GetCellSelectionBox(int cellIndex, Vector& outMin, Vector& outMax);
