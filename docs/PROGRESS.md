@@ -1,6 +1,6 @@
 # Progress — Kilopenblocks (ExplorationLite_RE)
 
-**Last updated:** 2026-12-16  
+**Last updated:** 2026-12-16 (void columns + Flat ground + spawn)  
 **Baseline:** Exploration Lite 1.3.3 (`libExplorationLite.so`) + cross-checks vs Kiloblocks 2.0 reconstruction  
 **Target package:** `ir.explorationbase.Kilopenblocks` (configurable via `APP_ID`)
 

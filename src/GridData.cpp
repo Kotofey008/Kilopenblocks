@@ -3841,7 +3841,6 @@ bool GridData::LoadWorld(const char* path) {
     logicalMaxX_ = maxX;
     logicalMaxY_ = sizeY;
     logicalMaxZ_ = maxZ;
-    streamingWorld_ = true;
     worldMin = Vector((float)logicalMinX_, (float)logicalMinY_, (float)logicalMinZ_);
     worldMax = Vector((float)logicalMaxX_, (float)logicalMaxY_, (float)logicalMaxZ_);
 
@@ -3853,16 +3852,40 @@ bool GridData::LoadWorld(const char* path) {
     if (rsx < 16) rsx = 128;
     if (rsz < 16) rsz = 128;
 
+    // streaming only when logical footprint exceeds resident window
+    streamingWorld_ = ((maxX - minX) > rsx) || ((maxZ - minZ) > rsz);
+
     int centerX = (int)std::floor(posX);
     int centerZ = (int)std::floor(posZ);
     int ox = (centerX - rsx / 2) & ~15;
     int oz = (centerZ - rsz / 2) & ~15;
+    // Clamp window into logical AABB so we never park on out-of-world air.
+    if ((maxX - minX) > rsx) {
+        if (ox < minX) ox = minX & ~15;
+        if (ox + rsx > maxX) ox = (maxX - rsx) & ~15;
+    }
+    if ((maxZ - minZ) > rsz) {
+        if (oz < minZ) oz = minZ & ~15;
+        if (oz + rsz > maxZ) oz = (maxZ - rsz) & ~15;
+    }
     AllocateResident(rsx, rsy, rsz, ox, oy, oz);
+
+    // Re-apply logical bounds — AllocateResident overwrites them from resident box.
+    logicalMinX_ = minX;
+    logicalMinY_ = 0;
+    logicalMinZ_ = minZ;
+    logicalMaxX_ = maxX;
+    logicalMaxY_ = sizeY;
+    logicalMaxZ_ = maxZ;
+    worldMin = Vector((float)logicalMinX_, (float)logicalMinY_, (float)logicalMinZ_);
+    worldMax = Vector((float)logicalMaxX_, (float)logicalMaxY_, (float)logicalMaxZ_);
+    streamingWorld_ = ((maxX - minX) > sizeX) || ((maxZ - minZ) > sizeZ);
 
     const int rxCount = (sizeX + 15) / 16;
     const int rzCount = (sizeZ + 15) / 16;
     for (int rz = 0; rz < rzCount; ++rz) {
         for (int rx = 0; rx < rxCount; ++rx) {
+            // Missing objects stay air until Game sets streamGen + FillMissing.
             LoadColumn(rx, rz, originX + rx * 16, originZ + rz * 16);
         }
     }
@@ -4017,6 +4040,57 @@ void GridData::MarkColumnAndNeighborsDirty(int worldX, int worldZ) {
     MarkRegionDirty(worldX + 16, 0, worldZ);
     MarkRegionDirty(worldX, 0, worldZ - 16);
     MarkRegionDirty(worldX, 0, worldZ + 16);
+}
+
+int GridData::FillMissingResidentColumns(bool saveToStorage) {
+    if (!streamGenFn_ || sizeX < 16 || sizeZ < 16 || sizeY <= 0) return 0;
+    const int rxCount = sizeX / 16;
+    const int rzCount = sizeZ / 16;
+    int filled = 0;
+    SetBatchFlag(1);
+    for (int rz = 0; rz < rzCount; ++rz) {
+        for (int rx = 0; rx < rxCount; ++rx) {
+            const int wx = originX + rx * 16;
+            const int wz = originZ + rz * 16;
+            if (logicalMaxX_ > logicalMinX_) {
+                if (wx < logicalMinX_ || wx >= logicalMaxX_ ||
+                    wz < logicalMinZ_ || wz >= logicalMaxZ_)
+                    continue;
+            }
+            // Already on disk and loadable → keep (edits / prior gen).
+            if (storage_ && LoadColumn(rx, rz, wx, wz)) {
+                SyncHierarchyColumn(rx, rz);
+                continue;
+            }
+            // Detect void column: no solid in the 16×16×sizeY slab.
+            bool anySolid = false;
+            for (int lz = 0; lz < 16 && !anySolid; ++lz) {
+                for (int lx = 0; lx < 16 && !anySolid; ++lx) {
+                    for (int ly = 0; ly < sizeY; ++ly) {
+                        int idx = CoordToIndex(wx + lx, originY + ly, wz + lz);
+                        if (idx < 0) continue;
+                        if (cellTypes[(size_t)idx] != 0) {
+                            anySolid = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (anySolid) continue;
+            streamGenFn_(streamGenUser_, *this, wx, wz, wx + 16, wz + 16);
+            if (saveToStorage && storage_)
+                SaveColumn(rx, rz);
+            SyncHierarchyColumn(rx, rz);
+            MarkColumnAndNeighborsDirty(wx, wz);
+            ++filled;
+        }
+    }
+    SetBatchFlag(0);
+    if (filled > 0) {
+        SyncHierarchyFromStates();
+        meshesDirty_ = true;
+    }
+    return filled;
 }
 
 int GridData::ProcessStreaming(int budget) {

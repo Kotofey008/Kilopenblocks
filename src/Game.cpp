@@ -942,6 +942,9 @@ void Game::Play(int slot) {
                 genEarth_.Init(grid_, seed);
                 genShore_.Init(grid_, seed);
                 grid_.SetStreamGenerator(&Game::StreamGenThunk, this);
+                // LoadWorld only LoadColumn — misses become permanent air holes
+                // because SetView only fills on window shift. Generate voids now.
+                grid_.FillMissingResidentColumns(true);
             }
             // Loaded columns may have region.dirty cleared by InitRegions/AllocateResident
             // order — mark resident so meshes rebuild (esp. after GL context loss).
@@ -956,12 +959,17 @@ void Game::Play(int slot) {
             SpawnPlayer();
             if (headerLoaded_ && (header_.flags & 1))
                 SetFlying(true);
-            // Window may still be at (0,0) from AllocateResident — re-center on saved pose
-            if (player_ && grid_.IsStreamingWorld()) {
+            // Always re-center resident window on spawn pose (streaming or not).
+            // Without this, a previous world's origin can leave the player over
+            // unloaded/empty columns until the first SetView shift.
+            if (player_) {
                 Vector pp = player_->GetPosition();
-                grid_.SetView(pp.x, pp.z);
-                while (grid_.HasPendingStreaming())
-                    grid_.ProcessStreaming(8);
+                if (grid_.IsStreamingWorld()) {
+                    grid_.SetView(pp.x, pp.z);
+                    while (grid_.HasPendingStreaming())
+                        grid_.ProcessStreaming(8);
+                    grid_.FillMissingResidentColumns(true);
+                }
             }
             state_ = GameState::Playing;
             UpdateAndSaveGameSettings(GameState::Playing);
@@ -1079,6 +1087,16 @@ void Game::Play(int slot) {
     worldTimeMs_ = 8LL * 50304LL;
     timeOfDay_ = (float)worldTimeMs_ / 1209600.f;
     SpawnPlayer();
+    // New world: centre window on spawn and fill any void columns (same as load path).
+    if (player_) {
+        Vector pp = player_->GetPosition();
+        if (grid_.IsStreamingWorld()) {
+            grid_.SetView(pp.x, pp.z);
+            while (grid_.HasPendingStreaming())
+                grid_.ProcessStreaming(8);
+        }
+        grid_.FillMissingResidentColumns(true);
+    }
     state_ = GameState::Playing;
     UpdateAndSaveGameSettings(GameState::Playing);
     // Create/play paths in start.scene often omit "hud_* SetVisible 1"; binary shows HUD
@@ -1200,18 +1218,72 @@ void Game::Update(float frameDt) {
 void Game::SpawnPlayer() {
     // kiloblocks/binary: position + xRotation/yRotation come from EXPS header when
     // loading a save. Only brand-new worlds use generator start + surface scan.
+    // headerLoaded_ is the only gate — never reuse a previous world's pose for a
+    // brand-new Create (headerLoaded_ is forced false on the new-world path).
     const bool fromHeader = headerLoaded_ && header_.magic == GameHeader::kMagic;
 
     float px = 0.f, py = 64.f, pz = 0.f;
     float yaw = 0.f, pitch = 0.f;
 
+    auto isSolid = [&](int bx, int by, int bz) -> bool {
+        int idx = grid_.CoordToIndex(bx, by, bz);
+        if (idx < 0) return false;
+        unsigned char t = grid_.cellTypes[(size_t)idx];
+        return t != 0 && t != 5 && t != 11 && t != 10 && t != 20
+            && t != 12 && t != 13 && t != 14 && t != 17 && t != 18;
+    };
+
+    auto snapToSurface = [&](int x, int y, int z) -> int {
+        int maxY = (int)grid_.worldMax.y - 2;
+        int minY = (int)grid_.worldMin.y + 1;
+        if (maxY <= minY) maxY = grid_.originY + (grid_.sizeY > 2 ? grid_.sizeY - 2 : 1);
+        if (minY < grid_.originY) minY = grid_.originY;
+        if (y < minY) y = minY;
+        if (y > maxY) y = maxY;
+        // If the column under feet is still void (not generated / not loaded),
+        // search upward from bedrock for the first solid then stand on it.
+        bool columnHasSolid = false;
+        for (int sy = minY; sy <= maxY; ++sy) {
+            if (isSolid(x, sy, z)) { columnHasSolid = true; break; }
+        }
+        if (!columnHasSolid) {
+            // Prefer generator ground estimate so we do not spawn at y=0 under a
+            // still-streaming column (Create from menu showed under-world spawn).
+            int gy = y;
+            if (terrainType_ == TerrainType::Flat)
+                gy = genFlat_.GetGroundLevel(x, z);
+            else if (terrainType_ == TerrainType::Test)
+                gy = genTest_.GetGroundLevel(x, z);
+            else if (terrainType_ == TerrainType::Earth)
+                gy = genEarth_.GetGroundLevel(x, z);
+            else if (terrainType_ == TerrainType::Shore)
+                gy = genShore_.GetGroundLevel(x, z);
+            if (gy < minY) gy = minY;
+            if (gy > maxY) gy = maxY;
+            return gy + 1; // feet above estimated surface
+        }
+        while (y < maxY && isSolid(x, y, z)) ++y;
+        while (y > minY && !isSolid(x, y - 1, z)) --y;
+        if (isSolid(x, y, z)) ++y;
+        if (y + 1 < maxY && isSolid(x, y + 1, z)) ++y;
+        return y;
+    };
+
     if (fromHeader) {
         px = header_.position[0];
         py = header_.position[1];
         pz = header_.position[2];
-        // Binary: xRotation = pitch (look up/down), yRotation = yaw (turn)
         pitch = header_.xRotation;
         yaw = header_.yRotation;
+        // Soft safety: if saved pose is outside logical Y or deep void, resnap.
+        int hx = (int)std::floor(px);
+        int hz = (int)std::floor(pz);
+        int hy = (int)std::floor(py);
+        if (hy < (int)grid_.worldMin.y - 2 || hy > (int)grid_.worldMax.y + 4 ||
+            !isSolid(hx, hy - 1, hz)) {
+            hy = snapToSurface(hx, hy, hz);
+            py = (float)hy;
+        }
     } else {
         int x = 0, y = 64, z = 0;
         bool got = false;
@@ -1221,30 +1293,14 @@ void Game::SpawnPlayer() {
         else got = genFlat_.GetStartPosition(x, y, z);
         if (!got) {
             x = 0; z = 0;
-            y = grid_.originY + grid_.sizeY / 2;
+            y = grid_.originY + (grid_.sizeY > 0 ? grid_.sizeY / 2 : 64);
         }
-        if (y < grid_.originY || y >= grid_.originY + grid_.sizeY)
-            y = grid_.originY + y;
+        // GetStartPosition is in block Y (originY=0 space). Never add originY twice.
+        if (y < grid_.originY) y = grid_.originY;
+        if (y >= grid_.originY + grid_.sizeY)
+            y = grid_.originY + (grid_.sizeY > 1 ? grid_.sizeY / 2 : 0);
 
-        auto isSolid = [&](int bx, int by, int bz) -> bool {
-            int idx = grid_.CoordToIndex(bx, by, bz);
-            if (idx < 0) return false;
-            unsigned char t = grid_.cellTypes[idx];
-            return t != 0 && t != 5 && t != 11 && t != 10 && t != 20
-                && t != 12 && t != 13 && t != 14 && t != 17 && t != 18;
-        };
-        int maxY = (int)grid_.worldMax.y - 2;
-        int minY = (int)grid_.worldMin.y + 1;
-        if (y < minY) y = minY;
-        // Stand on first solid below: feet cell is air with solid at y-1.
-        // Old loop required TWO free cells (y and y+1) which parked the player
-        // one block too high → immediate 1-block fall on new worlds / Test / Flat.
-        while (y < maxY && isSolid(x, y, z)) ++y;
-        while (y > minY && !isSolid(x, y - 1, z)) --y;
-        if (isSolid(x, y, z)) ++y;
-        // Head clearance: only step up if the head cell is solid (no extra air demand).
-        if (y + 1 < maxY && isSolid(x, y + 1, z)) ++y;
-
+        y = snapToSurface(x, y, z);
         px = (float)x + 0.5f;
         py = (float)y;
         pz = (float)z + 0.5f;
@@ -1258,18 +1314,18 @@ void Game::SpawnPlayer() {
     }
     player_->SetGrid(&grid_);
     playerSet_.ApplyToLocalPlayer();
+    // Force pose after Apply — previous world residual must not stick.
     player_->SetPosition(Vector(px, py, pz));
-    // Binary xRotation↔pitch, yRotation↔yaw
     player_->SetYawPitch(yaw, pitch);
     player_->Init(); // clears residual velocity from previous world
-    // Keep header_ in sync so first pause saves the spawn pose for new worlds
+    player_->SetPosition(Vector(px, py, pz)); // re-apply after Init
+    player_->SetYawPitch(yaw, pitch);
     header_.position[0] = px;
     header_.position[1] = py;
     header_.position[2] = pz;
     header_.xRotation = pitch;
     header_.yRotation = yaw;
     header_.magic = GameHeader::kMagic;
-    // Camera projection from start.scene Camera section (not hard-coded 70/0.1/256)
     if (scene_.camera.present) {
         camera_.SetPerspective(scene_.camera.fieldOfView, 1.777f, scene_.camera.nearPlane);
         camera_.SetFarPlane(scene_.camera.farPlane);
@@ -1412,8 +1468,18 @@ void Game::UpdateTestFlyingBlocks() {
 // Game::UpdateFlatGroundLevel @ 0x65b40 / UpdateTestGroundLevel @ kiloblocks:
 //   value = 1 - slider; store 0..1 into *GroundLevel_; label absolute height.
 // MUST write members — generators read them in Play/Create Init().
+//
+// BUG (fixed): label used maxLevel = table[Y]/2 while TerrainGeneratorFlat/Test::Init
+// uses SliderLevel(4, sizeY-4, slider). UI said e.g. 34, world generated at 64 →
+// Flat "settings look wrong". Label now matches generator exactly.
 void Game::UpdateTestGroundLevel() {
     const int (*table)[3] = ActiveWorldSizeTable();
+    auto sliderLevel = [](int minL, int maxL, float slider) -> int {
+        int level = (int)((float)(maxL - minL) * slider + 0.5f) + minL;
+        if (level < minL) level = minL;
+        if (level > maxL) level = maxL;
+        return level;
+    };
     for (auto& p : uiPanels_) {
         if (!p.loaded) continue;
         {
@@ -1428,11 +1494,13 @@ void Game::UpdateTestGroundLevel() {
                 int idx = terrainSizeIndex_;
                 if (idx < 0) idx = 0;
                 if (idx >= kWorldSizeCount) idx = kWorldSizeCount - 1;
-                int maxLevel = table[idx][1] / 2;
-                if (maxLevel < 4) maxLevel = 4;
-                int h = (int)((float)(maxLevel - 4) * mapped + 0.5f) + 4;
-                if (h < 4) h = 4;
-                if (h > maxLevel) h = maxLevel;
+                int sizeY = table[idx][1];
+                if (sizeY < 16) sizeY = 128;
+                int minL = 4;
+                int maxL = sizeY - 4;
+                if (maxL < minL) maxL = minL;
+                // Same formula as TerrainGeneratorFlat::Init → SliderLevel
+                int h = sliderLevel(minL, maxL, mapped);
                 char buf[32];
                 std::snprintf(buf, sizeof(buf), "%d", h);
                 if (UIElement* lab = p.doc.Find("flat_ground_level_v"))
@@ -1448,10 +1516,16 @@ void Game::UpdateTestGroundLevel() {
                 if (v > 1.f) v = 1.f;
                 float mapped = 1.f - v;
                 testGroundLevel_ = mapped;
-                // kiloblocks: Clamp((int)(value*44+0.5)+2, 2, 46)
-                int h = (int)(mapped * 44.f + 0.5f) + 2;
-                if (h < 2) h = 2;
-                if (h > 46) h = 46;
+                int idx = terrainSizeIndex_;
+                if (idx < 0) idx = 0;
+                if (idx >= kWorldSizeCount) idx = kWorldSizeCount - 1;
+                int sizeY = table[idx][1];
+                if (sizeY < 16) sizeY = 128;
+                int minL = 4;
+                int maxL = sizeY - 4;
+                if (maxL < minL) maxL = minL;
+                // Match TerrainGeneratorTest::Init → SliderLevel(4, sizeY-4, …)
+                int h = sliderLevel(minL, maxL, mapped);
                 char buf[32];
                 std::snprintf(buf, sizeof(buf), "%d", h);
                 if (UIElement* lab = p.doc.Find("test_ground_level_v"))

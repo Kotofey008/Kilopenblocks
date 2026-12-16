@@ -531,6 +531,12 @@ public:
     }
     void ClearStreamGenerator() { streamGenFn_ = nullptr; streamGenUser_ = nullptr; }
 
+    // After LoadWorld (or any path that LoadColumn-missed): fill air/missing
+    // resident 16×16 columns via streamGenFn_ and optionally persist. Prevents
+    // permanent void holes when EXP1 has no object for a column yet the window
+    // already contains it (SetView only generates on shift, not in-place).
+    int FillMissingResidentColumns(bool saveToStorage = true);
+
     // Pre-generate full logical world column-by-column into EXP1, then load window
     bool GenerateWorldStreamingFn(ColumnGenFn fn, void* user, int centerX, int centerZ,
                                   int residentSX, int residentSY, int residentSZ);
