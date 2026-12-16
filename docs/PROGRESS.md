@@ -1,6 +1,6 @@
 # Progress — Kilopenblocks (ExplorationLite_RE)
 
-**Last updated:** 2026-12-14  
+**Last updated:** 2026-12-16  
 **Baseline:** Exploration Lite 1.3.3 (`libExplorationLite.so`) + cross-checks vs Kiloblocks 2.0 reconstruction  
 **Target package:** `ir.explorationbase.Kilopenblocks` (configurable via `APP_ID`)
 
@@ -20,7 +20,7 @@ Not a line-for-line binary clone everywhere — several systems are binary-align
 | World gen + trees | Done (binary-aligned TreeBuilder) |
 | Streaming / draw distance | Done (linear window; ring bias tried then reverted) |
 | Meshing (BMT models, water, leaves) | Done (major cases) |
-| Lighting (sky + block, materials opacity) | Done |
+| Lighting (sky + block, materials opacity) | Done (2026-12-16: L>0 additive LUT fix) |
 | Liquids (water/lava sim + anim) | Done (rewritten from binary + 2.0 cross-check) |
 | Player / camera / fly / swim | Done |
 | Place / break / activate / cursor | Done (deferred action queue) |

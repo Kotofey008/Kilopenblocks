@@ -1020,8 +1020,8 @@ void GLApplication::Frame() {
         float oldB = lightMap_.GetBrightness();
         lightMap_.SetBrightness(newB);
         lightMap_.UpdateLightMap();
-        // skyDarken changed → remesh loaded columns so GetLightColor picks new skyEff
-        // (torches stay bright; sky dims). Budgeted drain avoids hitch.
+        // Brightness changed → rebuild 16×16 additive LUT (sky + block L>0) and
+        // remesh so baked vertex colours track day/night. Torches stay bright.
         float db = newB - oldB;
         if (db < 0.f) db = -db;
         if (db >= 0.08f) {

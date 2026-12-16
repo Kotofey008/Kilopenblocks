@@ -3,6 +3,7 @@
 // budget. Mesh dirty only when a nibble actually changes (MarkRegionDirty).
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <queue>
 #include <vector>
@@ -830,60 +831,158 @@ void LightMap::SetBrightness(float b) {
     brightness_ = b;
 }
 
-void LightMap::UpdateLightMap() {
-    static const int kSky[16] = {
-        12,  28,  44,  60,  78,  96, 116, 136,
-       156, 176, 196, 216, 236, 255, 255, 255
-    };
-    static const int kBlk[16] = {
-        12,  28,  44,  60,  78,  96, 116, 136,
-       156, 176, 196, 216, 236, 255, 255, 255
-    };
-    if (brightnessApplied_ >= 0.f) {
-        brightnessApplied_ = brightness_;
-        return;
-    }
-    brightnessApplied_ = brightness_;
-    for (int sky = 0; sky < 16; ++sky) {
-        for (int block = 0; block < 16; ++block) {
-            int s = kSky[sky];
-            int b = kBlk[block];
-            int r = s > b ? s : b;
-            int g = s > b ? s : b;
-            int bl = s > b ? s : b;
-            if (b > s) {
-                r = b;
-                g = (b * 230) / 255;
-                bl = (b * 200) / 255;
-            }
-            colorTable_[sky * 16 + block] =
-                0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)bl;
+// =============================================================================
+// Light colour LUT — kiloblocks / original Exploration Lite interpretation.
+//
+// BUG (fixed): previous LUT used max(sky, block) with an identical grey curve
+// for both channels.  Daytime sky=15 then completely hid any L>0 emission
+// outdoors; torch/lamp levels looked wrong even when the BFS nibble was correct.
+//
+// Correct model (GridDataLight.cpp / GridDataLightTables.inc):
+//   • separate sRGB ramps for sun (5 day→night tables) and block light
+//   • convert to linear, ADD sky + block, EncodeSRGB back
+//   • L>0 is a block-channel contribution that adds on top of sky, not a
+//     replacement via max()
+// LUT is 16×16 = 256 entries, rebuilt only when brightness changes — zero
+// per-vertex cost beyond the existing table lookup.
+// =============================================================================
+namespace {
+
+constexpr float kLightTableBias = 0.5f;
+
+// Default block-light sRGB colours (level 0..15), warm torch/lamp curve.
+const uint32_t kDefaultBlockLights[16] = {
+    0xff181818, 0xff1b1b1a, 0xff1f1e1d, 0xff252320, 0xff2c2925, 0xff34312c,
+    0xff3f3b34, 0xff4c483f, 0xff5d584e, 0xff716c60, 0xff8b8578, 0xffaca598,
+    0xffd5cec1, 0xfffffff6, 0xffffffff, 0xffffffff};
+
+// Sun tables: [0] full day … [4] night (level 0..15).
+const uint32_t kDefaultSunLights[5][16] = {
+    {0xff000000, 0xff020202, 0xff050505, 0xff080808, 0xff0d0d0d, 0xff131313, 0xff1a1a1a,
+     0xff232323, 0xff2e2e2e, 0xff3b3b3b, 0xff4d4d4d, 0xff626262, 0xff7e7e7e, 0xff9f9f9f,
+     0xffcacaca, 0xffffffff},
+    {0xff000000, 0xff010101, 0xff030304, 0xff060607, 0xff090a0a, 0xff0d0e0f, 0xff131315,
+     0xff191a1c, 0xff212325, 0xff2b2d30, 0xff383a3e, 0xff484b50, 0xff5c5f66, 0xff747981,
+     0xff9399a4, 0xffbac1cf},
+    {0xff000000, 0xff010101, 0xff020203, 0xff040405, 0xff060708, 0xff090a0b, 0xff0d0e10,
+     0xff111315, 0xff17191c, 0xff1e2025, 0xff262930, 0xff31353d, 0xff3f444e, 0xff505663,
+     0xff656d7e, 0xff7f8a9f},
+    {0xff000000, 0xff000001, 0xff010102, 0xff020303, 0xff040405, 0xff050608, 0xff08090b,
+     0xff0a0c0f, 0xff0e1014, 0xff12151a, 0xff171b21, 0xff1e222b, 0xff262c37, 0xff313845,
+     0xff3e4758, 0xff4e596f},
+    {0xff000000, 0xff000000, 0xff000001, 0xff010102, 0xff020203, 0xff020304, 0xff030406,
+     0xff050608, 0xff06080b, 0xff090b0e, 0xff0b0e13, 0xff0e1218, 0xff12171f, 0xff181d27,
+     0xff1e2532, 0xff262f3f},
+};
+
+float SrgbToLinear(float v) {
+    if (v <= 0.04045f) return v / 12.92f;
+    return powf((v + 0.055f) / 1.055f, 2.4f);
+}
+
+float EncodeSRGB(float v) {
+    if (v <= 0.0031308f) return v * 12.92f * 255.0f;
+    return (powf(v, 0.41666666f) * 1.055f - 0.055f) * 255.0f;
+}
+
+void LoadLightTableRow(const uint32_t* colors, float* out16x3) {
+    for (int i = 0; i < 16; ++i) {
+        uint32_t c = colors[i];
+        float rgb[3] = {
+            (float)((c >> 16) & 0xff),
+            (float)((c >> 8) & 0xff),
+            (float)(c & 0xff)};
+        for (int k = 0; k < 3; ++k) {
+            float v = (rgb[k] + kLightTableBias) / 255.0f;
+            out16x3[i * 3 + k] = SrgbToLinear(v);
         }
     }
-    tableDirty_ = false;
+}
+
+} // namespace
+
+void LightMap::UpdateLightMap() {
+    // Skip rebuild only when brightness unchanged and table already valid.
+    // tableDirty_ is a consumer signal (remesh), not a rebuild request.
+    if (brightnessApplied_ >= 0.f && brightnessApplied_ == brightness_)
+        return;
+    brightnessApplied_ = brightness_;
+
+    // Linear block ramp (static for process lifetime).
+    static float blockLin[16 * 3];
+    static float sunLin[5][16 * 3];
+    static bool tablesReady = false;
+    if (!tablesReady) {
+        LoadLightTableRow(kDefaultBlockLights, blockLin);
+        for (int t = 0; t < 5; ++t)
+            LoadLightTableRow(kDefaultSunLights[t], sunLin[t]);
+        tablesReady = true;
+    }
+
+    // brightness 1 → day (table 0), 0 → night (table 4). Same as kiloblocks SunTables
+    // with sunLight = brightness_.
+    float t = 1.f - brightness_;
+    int i0 = 0, i1 = 0;
+    float w0 = 1.f, w1 = 0.f;
+    if (t >= 0.f) {
+        i0 = i1 = 4;
+        if (t <= 1.f) {
+            t *= 4.f;
+            i0 = (int)floorf(t);
+            i1 = (int)ceilf(t);
+            if (i0 < i1) {
+                w1 = t - (float)i0;
+                w0 = 1.f - w1;
+            }
+            if (i0 > 4) i0 = 4;
+            if (i1 > 4) i1 = 4;
+        }
+    }
+
+    for (int sky = 0; sky < 16; ++sky) {
+        const float* s0 = &sunLin[i0][sky * 3];
+        const float* s1 = &sunLin[i1][sky * 3];
+        for (int block = 0; block < 16; ++block) {
+            const float* b = &blockLin[block * 3];
+            // ADDITIVE in linear space — this is the correct L>0 interpretation.
+            float r = EncodeSRGB(w1 * s1[0] + w0 * s0[0] + b[0]);
+            float g = EncodeSRGB(w1 * s1[1] + w0 * s0[1] + b[1]);
+            float bl = EncodeSRGB(w1 * s1[2] + w0 * s0[2] + b[2]);
+            auto pack8 = [](float v) -> uint32_t {
+                if (v < 0.f) v = 0.f;
+                if (v > 255.f) v = 255.f;
+                return (uint32_t)(int)(v + 0.5f);
+            };
+            colorTable_[sky * 16 + block] =
+                0xFF000000u | (pack8(r) << 16) | (pack8(g) << 8) | pack8(bl);
+        }
+    }
+    tableDirty_ = true; // signal mesher / consumers that baked colours changed
 }
 
 uint32_t LightMap::GetLightColor(uint16_t packed) const {
     int sky = LightPack::Sky(packed);
     int block = LightPack::Block(packed);
-    // NeoMCPE-style skyDarken: night dims sky nibble only, block (L>0) stays full.
-    // Outdoor night sky=15 → skyEff~4–6 so torch block=14 actually shows.
-    // Uniform vertex dayScale was dimming sky and block equally → torch invisible outdoors.
-    int darken = (int)((1.f - brightness_) * 11.f + 0.5f);
-    if (darken < 0) darken = 0;
-    if (darken > 15) darken = 15;
-    int skyEff = sky - darken;
-    if (skyEff < 0) skyEff = 0;
-    // Cave residual: no pure black
-    if (skyEff == 0 && block == 0)
-        skyEff = 1;
-    uint32_t uVar1 = colorTable_[(skyEff << 4) | block];
+    // Day/night is baked into colorTable_ via UpdateLightMap(brightness).
+    // Block channel (L>0) is never dimmed by time-of-day — only sky is.
+    // Cave residual: avoid pure black when both nibbles are 0.
+    if (sky == 0 && block == 0)
+        sky = 1;
+    uint32_t uVar1 = colorTable_[(sky << 4) | block];
+    // Face attenuation (kiloblocks GetLightColor scales; project face modes):
+    //   +X 0x0000 → 0x9c, +Y 0x0800 → full, +Z 0x1000 → 0xd8
+    //   -X 0x1800 → 199,  -Y 0x2000 → 0x94, -Z 0x2800 → 0xb3
     uint32_t mode = (uint32_t)(packed & LightPack::MODE_MASK);
     int scale;
-    if (mode == 0x2000) scale = 0x94;
-    else if (mode == 0x2800 || mode == 0x1000) scale = 0xd2;
-    else if (mode == 0x1800 || mode == 0) scale = 0xa4;
-    else return uVar1;
+    switch (mode) {
+        case 0x0000: scale = 0x9c; break;
+        case 0x0800: return uVar1;
+        case 0x1000: scale = 0xd8; break;
+        case 0x1800: scale = 199; break;
+        case 0x2000: scale = 0x94; break;
+        case 0x2800: scale = 0xb3; break;
+        default: return uVar1;
+    }
     uint32_t r = ((uVar1 >> 16) & 0xff) * scale >> 8;
     uint32_t g = ((uVar1 >> 8) & 0xff) * scale >> 8;
     uint32_t b = (uVar1 & 0xff) * scale >> 8;
