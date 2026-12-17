@@ -3941,13 +3941,35 @@ bool GridData::ResizeResidentWindow(int newSX, int newSY, int newSZ,
     newSZ = (newSZ + 15) & ~15;
     if (newSY > 256) newSY = 256;
 
-    // 1) Persist every column still in the current window (edits must not vanish)
-    if (storage_ && sizeX >= 16 && sizeZ >= 16) {
+    // 1) Persist columns that actually hold terrain/edits. Saving all-air strips
+    // that were only zeroed while waiting for ProcessStreaming writes empty EXP1
+    // objects; later LoadColumn "succeeds" and never regenerates → permanent void
+    // holes, especially after rapid draw-distance toggles.
+    if (storage_ && sizeX >= 16 && sizeZ >= 16 && sizeY > 0) {
         const int rxCount = sizeX / 16;
         const int rzCount = sizeZ / 16;
-        for (int rz = 0; rz < rzCount; ++rz)
-            for (int rx = 0; rx < rxCount; ++rx)
-                SaveColumn(rx, rz);
+        for (int rz = 0; rz < rzCount; ++rz) {
+            for (int rx = 0; rx < rxCount; ++rx) {
+                if (IsColumnModified(rx, rz)) {
+                    SaveColumn(rx, rz);
+                    continue;
+                }
+                bool anySolid = false;
+                const int wx = originX + rx * 16;
+                const int wz = originZ + rz * 16;
+                for (int lz = 0; lz < 16 && !anySolid; ++lz)
+                    for (int lx = 0; lx < 16 && !anySolid; ++lx)
+                        for (int ly = 0; ly < sizeY; ++ly) {
+                            int idx = CoordToIndex(wx + lx, originY + ly, wz + lz);
+                            if (idx >= 0 && cellTypes[(size_t)idx] != 0) {
+                                anySolid = true;
+                                break;
+                            }
+                        }
+                if (anySolid)
+                    SaveColumn(rx, rz);
+            }
+        }
     }
     pendingLoads_.clear();
     pendingSaves_.clear();
@@ -4005,6 +4027,24 @@ bool GridData::ResizeResidentWindow(int newSX, int newSY, int newSZ,
                     if (storage_)
                         SaveColumn(rx, rz);
                 }
+            } else if (streamGenFn_) {
+                // Loaded an all-air object previously saved from a pending strip —
+                // regenerate so draw-distance resize cannot leave permanent voids.
+                bool anySolid = false;
+                for (int lz = 0; lz < 16 && !anySolid; ++lz)
+                    for (int lx = 0; lx < 16 && !anySolid; ++lx)
+                        for (int ly = 0; ly < sizeY; ++ly) {
+                            int idx = CoordToIndex(wx + lx, originY + ly, wz + lz);
+                            if (idx >= 0 && cellTypes[(size_t)idx] != 0) {
+                                anySolid = true;
+                                break;
+                            }
+                        }
+                if (!anySolid) {
+                    streamGenFn_(streamGenUser_, *this, wx, wz, wx + 16, wz + 16);
+                    if (storage_)
+                        SaveColumn(rx, rz);
+                }
             }
             SyncHierarchyColumn(rx, rz);
             MarkColumnAndNeighborsDirty(wx, wz);
@@ -4057,12 +4097,10 @@ int GridData::FillMissingResidentColumns(bool saveToStorage) {
                     wz < logicalMinZ_ || wz >= logicalMaxZ_)
                     continue;
             }
-            // Already on disk and loadable → keep (edits / prior gen).
-            if (storage_ && LoadColumn(rx, rz, wx, wz)) {
-                SyncHierarchyColumn(rx, rz);
-                continue;
-            }
-            // Detect void column: no solid in the 16×16×sizeY slab.
+            // Prefer disk when present, but all-air objects (saved from a
+            // still-pending stream strip) must be regenerated.
+            if (storage_)
+                LoadColumn(rx, rz, wx, wz);
             bool anySolid = false;
             for (int lz = 0; lz < 16 && !anySolid; ++lz) {
                 for (int lx = 0; lx < 16 && !anySolid; ++lx) {
@@ -4076,7 +4114,10 @@ int GridData::FillMissingResidentColumns(bool saveToStorage) {
                     }
                 }
             }
-            if (anySolid) continue;
+            if (anySolid) {
+                SyncHierarchyColumn(rx, rz);
+                continue;
+            }
             streamGenFn_(streamGenUser_, *this, wx, wz, wx + 16, wz + 16);
             if (saveToStorage && storage_)
                 SaveColumn(rx, rz);
@@ -4134,15 +4175,28 @@ int GridData::ProcessStreaming(int budget) {
             ++done;
             continue;
         }
-        if (!LoadColumn(rx, rz, pc.worldX, pc.worldZ)) {
+        bool needGen = !LoadColumn(rx, rz, pc.worldX, pc.worldZ);
+        if (!needGen && streamGenFn_ && sizeY > 0) {
+            // Empty EXP1 object from interrupted stream / resize — treat as miss.
+            bool anySolid = false;
+            for (int lz = 0; lz < 16 && !anySolid; ++lz)
+                for (int lx = 0; lx < 16 && !anySolid; ++lx)
+                    for (int ly = 0; ly < sizeY; ++ly) {
+                        int idx = CoordToIndex(pc.worldX + lx, originY + ly, pc.worldZ + lz);
+                        if (idx >= 0 && cellTypes[(size_t)idx] != 0) {
+                            anySolid = true;
+                            break;
+                        }
+                    }
+            if (!anySolid) needGen = true;
+        }
+        if (needGen && streamGenFn_) {
             // kiloblocks FillRegions: missing object → generator, then persist
-            if (streamGenFn_) {
-                SetBatchFlag(1);
-                streamGenFn_(streamGenUser_, *this, pc.worldX, pc.worldZ,
-                             pc.worldX + 16, pc.worldZ + 16);
-                SetBatchFlag(0);
-                SaveColumn(rx, rz);
-            }
+            SetBatchFlag(1);
+            streamGenFn_(streamGenUser_, *this, pc.worldX, pc.worldZ,
+                         pc.worldX + 16, pc.worldZ + 16);
+            SetBatchFlag(0);
+            SaveColumn(rx, rz);
         }
         SyncHierarchyColumn(rx, rz);
         MarkColumnAndNeighborsDirty(pc.worldX, pc.worldZ);

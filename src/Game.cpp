@@ -1270,19 +1270,29 @@ void Game::SpawnPlayer() {
     };
 
     if (fromHeader) {
+        // Exact EXPS pose — including mid-air / flying. Do NOT snap just because
+        // there is no solid under the feet (that was teleporting flyers to the
+        // ground on every re-enter). Only rescue truly broken coordinates.
         px = header_.position[0];
         py = header_.position[1];
         pz = header_.position[2];
         pitch = header_.xRotation;
         yaw = header_.yRotation;
-        // Soft safety: if saved pose is outside logical Y or deep void, resnap.
-        int hx = (int)std::floor(px);
-        int hz = (int)std::floor(pz);
-        int hy = (int)std::floor(py);
-        if (hy < (int)grid_.worldMin.y - 2 || hy > (int)grid_.worldMax.y + 4 ||
-            !isSolid(hx, hy - 1, hz)) {
+        const float yMin = (float)grid_.worldMin.y - 64.f;
+        const float yMax = (float)grid_.worldMax.y + 64.f;
+        const bool yBroken = !(py > yMin && py < yMax) ||
+                             std::isnan(py) || std::isinf(py) ||
+                             std::isnan(px) || std::isnan(pz);
+        if (yBroken) {
+            int hx = (int)std::floor(px);
+            int hz = (int)std::floor(pz);
+            int hy = (int)std::floor(py);
+            if (std::isnan(px) || std::isinf(px)) hx = 0;
+            if (std::isnan(pz) || std::isinf(pz)) hz = 0;
             hy = snapToSurface(hx, hy, hz);
+            px = (float)hx + 0.5f;
             py = (float)hy;
+            pz = (float)hz + 0.5f;
         }
     } else {
         int x = 0, y = 64, z = 0;
@@ -2080,23 +2090,38 @@ void Game::SelectDrawDistance(DrawDistance d) {
     if ((int)d < 0) d = DrawDistance::Tiny;
     if (d >= DrawDistance::Count) d = DrawDistance::Far;
     drawDistancePending_ = d; // +0xd30
-    static const char* kDist[] = { "Tiny", "Short", "Normal", "Far" };
+    // Value strings from loc CSV (DrawDistanceTiny/…), not English literals —
+    // otherwise RU/PL/JA keep showing "Far", "Fancy" after the localized prefix.
+    static const char* kDistKey[] = {
+        "/DrawDistanceTiny/Tiny",
+        "/DrawDistanceShort/Short",
+        "/DrawDistanceNormal/Normal",
+        "/DrawDistanceFar/Far"
+    };
     int i = (int)d;
     if (i < 0) i = 0; if (i > 3) i = 3;
-    std::string text = Localization::Instance().Localize("/DrawDistance/Draw Distance: ")
-                     + kDist[i];
+    auto& loc = Localization::Instance();
+    std::string text = loc.Localize("/DrawDistance/Draw Distance: ")
+                     + loc.Localize(kDistKey[i]);
     if (UIPanel* p = FindPanelBySceneName(uiPanels_, "graphics_options_ui"))
         SetPanelElementText(p, "draw_distance", text.c_str());
 }
 
 // Game::SelectLeavesQuality @ 0x638a0 — pending +0xd34
+// Enum Off/Fast/Fancy → CSV HighPerformance/Performance/Quality
+// (RU низкое/среднее/высокое, EN High performance/Performance/Quality).
 void Game::SelectLeavesQuality(GridData::LeavesQuality q) {
     leavesQualityPending_ = q;
-    static const char* kLeaves[] = { "Off", "Fast", "Fancy" };
+    static const char* kLeavesKey[] = {
+        "/HighPerformance/Off",
+        "/Performance/Fast",
+        "/Quality/Fancy"
+    };
     int i = (int)q;
     if (i < 0) i = 0; if (i > 2) i = 2;
-    std::string text = Localization::Instance().Localize("/LeavesQuality/Leaves: ")
-                     + kLeaves[i];
+    auto& loc = Localization::Instance();
+    std::string text = loc.Localize("/LeavesQuality/Leaves: ")
+                     + loc.Localize(kLeavesKey[i]);
     if (UIPanel* p = FindPanelBySceneName(uiPanels_, "graphics_options_ui"))
         SetPanelElementText(p, "leaves_quality", text.c_str());
     // Apply to GridData immediately so NeedFace/layer change is visible without
@@ -2111,8 +2136,9 @@ void Game::SelectLeavesQuality(GridData::LeavesQuality q) {
 // Game::SelectClouds @ 0x63a20 — pending +0xd38
 void Game::SelectClouds(bool on) {
     cloudsPending_ = on;
-    std::string text = Localization::Instance().Localize("/Clouds/Clouds: ")
-                     + (on ? "On" : "Off");
+    auto& loc = Localization::Instance();
+    std::string text = loc.Localize("/Clouds/Clouds: ")
+                     + loc.Localize(on ? "/CloudsOn/On" : "/CloudsOff/Off");
     if (UIPanel* p = FindPanelBySceneName(uiPanels_, "graphics_options_ui"))
         SetPanelElementText(p, "clouds", text.c_str());
 }
@@ -2120,8 +2146,9 @@ void Game::SelectClouds(bool on) {
 // Game::SelectAnimatedWater @ 0x63d50 — pending +0xd39
 void Game::SelectAnimatedWater(bool on) {
     animatedWaterPending_ = on;
-    std::string text = Localization::Instance().Localize("/AnimatedWater/Animated water: ")
-                     + (on ? "On" : "Off");
+    auto& loc = Localization::Instance();
+    std::string text = loc.Localize("/AnimatedWater/Animated water: ")
+                     + loc.Localize(on ? "/AnimatedWaterOn/On" : "/AnimatedWaterOff/Off");
     if (UIPanel* p = FindPanelBySceneName(uiPanels_, "graphics_options_ui"))
         SetPanelElementText(p, "animated_water", text.c_str());
 }
@@ -2263,6 +2290,8 @@ void Game::ApplyGraphicsSettings() {
             if (vd < 1) vd = 1;
             grid_.SetViewDistanceCells(vd);
             grid_.InvalidateLighting();
+            // Repair any air columns left by prior empty EXP1 objects / interrupted stream
+            grid_.FillMissingResidentColumns(true);
             // Force mesh/light rebuild for the new window
             ++worldEpoch_;
         } else {
@@ -2277,6 +2306,7 @@ void Game::ApplyGraphicsSettings() {
                     drawDistance_ = drawDistancePending_;
                     grid_.SetViewDistanceCells((nx2 - 0x20) / 2);
                     grid_.InvalidateLighting();
+                    grid_.FillMissingResidentColumns(true);
                     ++worldEpoch_;
                     ok = true;
                     break;
