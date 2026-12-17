@@ -661,20 +661,20 @@ void EntityPlayer::FixedUpdate(float dt) {
         ApplyAxisVel(flyVelStrafe_, keyD, keyA,
                      ps.maximumSpeed, ps.acceleration, ps.deceleration, dt);
 
+        // When jump is held, W/S drive pure world-Y. Residual longitudinal velocity
+        // from before the press caused a visible forward/back slide and a lag
+        // before vertical motion dominated. Binary decelerates +0xb0, but on weak
+        // devices / with large accel the residual is very noticeable — zero the
+        // inactive axis when the jump mode edge is active so vertical is immediate.
         if (!keyJump) {
-            // +0xb0 longitudinal: binary pos=S, neg=W → store as forward with
-            // opposite input so integration uses +forward * flyVelForward_
+            // Jump released → vertical axis off immediately (no residual climb/sink)
+            flyVelUp_ = 0.f;
             ApplyAxisVel(flyVelForward_, keyW, keyS,
                          ps.maximumSpeed, ps.acceleration, ps.deceleration, dt);
-            // +0xac vertical: pure decelerate (pos=0, neg=0)
-            ApplyAxisVel(flyVelUp_, false, false,
-                         ps.maximumSpeed, ps.acceleration, ps.deceleration, dt);
         } else {
-            // +0xac vertical: pos=W, neg=S  (jump + forward/back)
+            // Jump held → W/S is pure world-Y; kill residual longitudinal slide
+            flyVelForward_ = 0.f;
             ApplyAxisVel(flyVelUp_, keyW, keyS,
-                         ps.maximumSpeed, ps.acceleration, ps.deceleration, dt);
-            // +0xb0 longitudinal: pure decelerate
-            ApplyAxisVel(flyVelForward_, false, false,
                          ps.maximumSpeed, ps.acceleration, ps.deceleration, dt);
         }
         velocity_.y = flyVelUp_;

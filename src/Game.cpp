@@ -847,13 +847,15 @@ void Game::InitSceneConnections() {
     // Original @ 0x66800 size 596 — connects UI message handlers to Game methods
 }
 
-void Game::Play(int slot) {
+void Game::Play(int slot, bool forceNew) {
     // Original @ 0x6c720 — load/create world, spawn player
     // Persist the world we are leaving (blocks + pose) before swapping slots.
+    // Use the slot we are LEAVING (activeSaveSlot_ before it is overwritten).
     if (state_ == GameState::Playing && activeSaveSlot_ >= 0 &&
         activeSaveSlot_ < kNumSaveSlots && activeSaveSlot_ != slot) {
         SaveWorld(activeSaveSlot_);
     }
+    forceNewWorld_ = forceNew;
     // Flush previous world's thumbnail to disk before switching slots.
     // MUST clear the RAM buffer afterward — otherwise UpdateGameListUI falls
     // back to the previous world's pixels under the NEW slot (screenshotSlot_
@@ -888,10 +890,10 @@ void Game::Play(int slot) {
     if (vd < 16) vd = 16;
     grid_.SetViewDistanceCells(vd);
 
-    // Try load existing EXP1 save first
+    // Try load existing EXP1 save first — unless Create forced a brand-new world.
     char savePath[512];
     GetSaveName(savePath, "save%02d.dat", slot);
-    FILE* probe = std::fopen(savePath, "rb");
+    FILE* probe = forceNewWorld_ ? nullptr : std::fopen(savePath, "rb");
     if (probe) {
         std::fclose(probe);
         // Restore EXPS header (pose, terrain, seed, time) before SpawnPlayer
@@ -997,8 +999,14 @@ void Game::Play(int slot) {
     // them in (kiloblocks FillRegions: LoadChunk miss → generator → SaveChunk).
     header_ = GameHeader();
     headerLoaded_ = false; // SpawnPlayer uses generator start, not a stale pose
+    header_.magic = 0;
     header_.position[0] = header_.position[1] = header_.position[2] = 0.f;
     header_.xRotation = header_.yRotation = 0.f;
+    header_.flags = 0;
+    // Drop previous world's open EXP1 handle so we never write columns into it.
+    grid_.CloseStorage();
+    // New world never inherits fly mode from the previous session.
+    SetFlying(false);
 
     // Pull latest More… slider values BEFORE reading size / Init generators.
     // Update* used to only refresh labels — members stayed at defaults.
@@ -1220,7 +1228,9 @@ void Game::SpawnPlayer() {
     // loading a save. Only brand-new worlds use generator start + surface scan.
     // headerLoaded_ is the only gate — never reuse a previous world's pose for a
     // brand-new Create (headerLoaded_ is forced false on the new-world path).
-    const bool fromHeader = headerLoaded_ && header_.magic == GameHeader::kMagic;
+    // Create/forceNew must never reuse EXPS pose even if a probe raced.
+    const bool fromHeader = !forceNewWorld_ && headerLoaded_ &&
+                            header_.magic == GameHeader::kMagic;
 
     float px = 0.f, py = 64.f, pz = 0.f;
     float yaw = 0.f, pitch = 0.f;
@@ -1547,6 +1557,15 @@ void Game::UpdateTestGroundLevel() {
 
 // Game::Create @ 0x6a850 — DSL "Game CreateElement"
 void Game::Create() {
+    // Persist the world we are leaving BEFORE changing activeSaveSlot_.
+    // Old code set activeSaveSlot_ first, so Play() skipped SaveWorld and the
+    // previous slot could be left dirty; Create then sometimes reopened the
+    // same path / residual header pose.
+    if (state_ == GameState::Playing && activeSaveSlot_ >= 0 &&
+        activeSaveSlot_ < kNumSaveSlots) {
+        SaveWorld(activeSaveSlot_);
+    }
+
     // 3rd-party: freeSlot_ from last EnterGameList scan, else first free 0..99
     int freeSlot = freeSlot_;
     if (freeSlot >= kNumSaveSlots) {
@@ -1560,12 +1579,19 @@ void Game::Create() {
         }
         if (freeSlot >= kNumSaveSlots) freeSlot = 0;
     }
-    activeSaveSlot_ = freeSlot;
     forceWorldSelect_ = false;
-    RemoveSaveFiles(activeSaveSlot_);
+    RemoveSaveFiles(freeSlot);
+    // Wipe header so SpawnPlayer cannot see a previous world's pose even for
+    // one frame, and force Play to skip fopen probe entirely.
+    header_ = GameHeader();
+    header_.magic = 0;
+    headerLoaded_ = false;
+    forceNewWorld_ = true;
+    activeSaveSlot_ = freeSlot;
     GAME_LOGI("Create slot=%d terrainSizeIndex=%d files=%s",
-              activeSaveSlot_, terrainSizeIndex_, Assets::FilesPath());
-    Play(activeSaveSlot_);
+              freeSlot, terrainSizeIndex_, Assets::FilesPath());
+    Play(freeSlot, /*forceNew=*/true);
+    forceNewWorld_ = false;
     // One thumb after first rendered frames — only for brand-new worlds
     createScreenshotFrames_ = 5;
     UpdateAndSaveGameHeader();
@@ -2811,27 +2837,37 @@ void Game::UpdateHUDUI() {
                 e.selected = (terrainType_ == TerrainType::Test);
         }
 
-        // Graphics option display text (mirrors Select* pending labels)
+        // Graphics option display text (mirrors Select* pending labels).
+        // MUST use the same loc keys as SelectDrawDistance/SelectLeavesQuality/…
+        // — this runs every UpdateHUDUI frame and previously overwrote Select*
+        // with English "Far"/"Fancy"/"On" literals after the localized prefix.
         if (p.sceneName.find("graphics") != std::string::npos) {
             auto setText = [&](const char* name, const std::string& t) {
                 if (UIElement* e = p.doc.Find(name)) e->text = t;
             };
-            static const char* kDist[] = { "Tiny", "Short", "Normal", "Far" };
+            auto& loc = Localization::Instance();
+            static const char* kDistKey[] = {
+                "/DrawDistanceTiny/Tiny", "/DrawDistanceShort/Short",
+                "/DrawDistanceNormal/Normal", "/DrawDistanceFar/Far"
+            };
             int dd = (int)drawDistancePending_;
             if (dd < 0) dd = 0; if (dd > 3) dd = 3;
             setText("draw_distance",
-                    Localization::Instance().Localize("/DrawDistance/Draw Distance: ") + kDist[dd]);
-            static const char* kLeaves[] = { "Off", "Fast", "Fancy" };
+                    loc.Localize("/DrawDistance/Draw Distance: ") + loc.Localize(kDistKey[dd]));
+            static const char* kLeavesKey[] = {
+                "/HighPerformance/Off", "/Performance/Fast", "/Quality/Fancy"
+            };
             int lq = (int)leavesQualityPending_;
             if (lq < 0) lq = 0; if (lq > 2) lq = 2;
             setText("leaves_quality",
-                    Localization::Instance().Localize("/LeavesQuality/Leaves: ") + kLeaves[lq]);
+                    loc.Localize("/LeavesQuality/Leaves: ") + loc.Localize(kLeavesKey[lq]));
             setText("clouds",
-                    Localization::Instance().Localize("/Clouds/Clouds: ") +
-                    (cloudsPending_ ? "On" : "Off"));
+                    loc.Localize("/Clouds/Clouds: ") +
+                    loc.Localize(cloudsPending_ ? "/CloudsOn/On" : "/CloudsOff/Off"));
             setText("animated_water",
-                    Localization::Instance().Localize("/AnimatedWater/Animated water: ") +
-                    (animatedWaterPending_ ? "On" : "Off"));
+                    loc.Localize("/AnimatedWater/Animated water: ") +
+                    loc.Localize(animatedWaterPending_ ? "/AnimatedWaterOn/On"
+                                                       : "/AnimatedWaterOff/Off"));
         }
     }
 }

@@ -105,7 +105,8 @@ public:
     void InitUI();
     void ApplySceneConfigs(); // push Globals/Camera/EntityPlayerSet into runtime systems
     void InitSceneConnections();
-    void Play(int slot);
+    // forceNew: Create path — never load an existing save (stale probe / race).
+    void Play(int slot, bool forceNew = false);
     // frameDt: real seconds since last Frame (capped). Physics uses fixed 0.02 substeps
     // (binary SimplePlayer::Update). Decouples movement from display refresh rate.
     void Update(float frameDt = 1.f / 60.f);
@@ -323,6 +324,7 @@ private:
     // Live EXPS header (binary header_) — position/rotation written on pause/save
     GameHeader header_;
     bool headerLoaded_ = false; // true after Play loaded EXPS from save%02d.dat
+    bool forceNewWorld_ = false; // Create() → Play: ignore probe, generator spawn only
     // Applied settings (binary +0x84 / +0x88 / +0x8c / +0x8d)
     DrawDistance drawDistance_ = DrawDistance::Normal;
     GridData::LeavesQuality leavesQualityApplied_ = GridData::LeavesQuality::Fancy;
