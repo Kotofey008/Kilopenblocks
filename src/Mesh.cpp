@@ -1001,18 +1001,21 @@ void RegionMesher::AddTorch(MeshBuffer& out, GridData& grid, int x, int y, int z
 }
 
 
-// AddLadder @ 0x8dc50 — full face on the support wall (binary face = state&7).
-// Geometry is the wall face of the *neighbouring* support cell, offset 1/128 into ladder cell.
-// UV upright from mat Uzp/Vzp, cropped if support is a slab.
+// AddLadder @ 0x8dc50 / kiloblocks GridData::AddLadder
+// state&7 = attach face. Support neighbour is OPPOSITE that face:
+//   face 0 → support at (x-1), plane at low-x of ladder cell (+1/128)
+//   face 3 → support at (x+1), plane at high-x
+//   face 2 → support at (z-1), plane at low-z
+//   face 5 → support at (z+1), plane at high-z
+// Y/UV crop to support BH when BMT0 height∈[1,15]; stairs get half-step crop.
 void RegionMesher::AddLadder(MeshBuffer& out, GridData& grid, int x, int y, int z,
                              const Material& mat, const LightMap* lights) {
-    // kiloblocks: draw kFacePos[face] at support-wall with 1/128 inset into ladder cell.
     int idx = grid.CoordToIndex(x, y, z);
     unsigned short st = (idx >= 0 && idx < (int)grid.cellStates.size()) ? grid.cellStates[idx] : 0;
     int face = st & 7; // binary 0=XP 1=YP 2=ZP 3=XN 4=YN 5=ZN
     if (face != 0 && face != 2 && face != 3 && face != 5) return;
 
-    // Full-face positions in 1/128 (kFacePos binary)
+    // kFacePos in 1/128 cell units (binary)
     static const short kFacePos[6][12] = {
         {128,128,0, 128,128,128, 128,0,128, 128,0,0},       // XP
         {0,128,0, 0,128,128, 128,128,128, 128,128,0},       // YP
@@ -1022,103 +1025,118 @@ void RegionMesher::AddLadder(MeshBuffer& out, GridData& grid, int x, int y, int 
         {0,128,0, 128,128,0, 128,0,0, 0,0,0}                // ZN
     };
 
-    // Binary/kiloblocks: face N means support is on that binary side of the
-    // *neighbour*; ladder plane sits on the near side of the ladder cell:
-    //   face 0 (XP of support at x-1) → plane at low-x of ladder cell
-    //   face 3 (XN of support at x+1) → plane at high-x
-    //   face 2 (ZP of support at z-1) → plane at low-z
-    //   face 5 (ZN of support at z+1) → plane at high-z
-    float ox = (float)x, oy = (float)y, oz = (float)z;
-    int lightOur = 2;
+    // Support cell — MUST match kiloblocks (face 0 → x-1), not inverted.
+    int nx = x, nz = z;
+    int lightOur = 0;
     switch (face) {
-        case 0: ox += 1.f/128.f;       lightOur = 0; break; // -X side of cell
-        case 3: ox += 1.f - 1.f/128.f; lightOur = 1; break; // +X side
-        case 2: oz += 1.f/128.f;       lightOur = 4; break; // -Z side
-        case 5: oz += 1.f - 1.f/128.f; lightOur = 5; break; // +Z side
+        case 0: nx = x - 1; lightOur = 0; break;
+        case 3: nx = x + 1; lightOur = 1; break;
+        case 2: nz = z - 1; lightOur = 4; break;
+        case 5: nz = z + 1; lightOur = 5; break;
+        default: return;
     }
     uint32_t col = FaceColor(lights, x, y, z, lightOur);
 
     float u0, v0, u1, v1;
+    // ZP tile UVs (mat Uzp/Vzp) — kiloblocks m.u[2]/v[2]
     Texture::TileUV((int)mat.raw[0x0e], (int)mat.raw[0x14], u0, v0, u1, v1);
 
-    // Optional crop if support is slab
-    int nx = x, nz = z;
-    if (face == 0) nx = x + 1;
-    else if (face == 3) nx = x - 1;
-    else if (face == 2) nz = z + 1;
-    else if (face == 5) nz = z - 1;
     int nidx = grid.CoordToIndex(nx, y, nz);
+    const Material* nm = (nidx >= 0) ? grid.GetMaterial((int)grid.cellTypes[nidx]) : nullptr;
+    unsigned short ns = (nidx >= 0 && nidx < (int)grid.cellStates.size())
+                            ? grid.cellStates[nidx] : 0;
+
     short local[12];
     const short* pos = kFacePos[face];
-    if (nidx >= 0) {
-        const Material* nm = grid.GetMaterial((int)grid.cellTypes[nidx]);
-        if (nm && nm->prop01() == 0) {
-            int ht = (int)nm->height();
-            if (ht > 0 && ht < 16) {
-                memcpy(local, pos, sizeof local);
-                unsigned short ns = grid.cellStates[nidx];
-                bool up = (ns & 4) != 0;
-                if (!up) {
-                    for (int i = 1; i < 12; i += 3)
-                        if (local[i] != 0) local[i] = (short)(ht * 8);
-                    float frac = ht / 16.f;
-                    v0 = v1 + (v0 - v1) * frac;
-                } else {
-                    for (int i = 1; i < 12; i += 3)
-                        if (local[i] == 0) local[i] = (short)((16 - ht) * 8);
-                    float frac = ht / 16.f;
-                    v1 = v0 + (v1 - v0) * frac;
-                }
-                pos = local;
+    bool cropped = false;
+
+    // Stairs support: crop to half-step like kiloblocks LadderRange (full
+    // kStairsPos multi-quad path is optional visual polish; height match is required).
+    if (nm && nm->prop01() == 6) {
+        memcpy(local, pos, sizeof local);
+        if (!(ns & 4)) {
+            // lower stairs — if not "full back" treat as half height
+            if ((ns & 3) != 0) {
+                for (int i = 1; i < 12; i += 3)
+                    if (local[i] != 0) local[i] = 64; // 8*8
+                float mid = v0 + (v1 - v0) * 0.5f;
+                // keep top at mid for lower half
+                v0 = mid;
+            }
+        } else {
+            if ((ns & 3) != 0) {
+                for (int i = 1; i < 12; i += 3)
+                    if (local[i] == 0) local[i] = 64;
+                float mid = v0 + (v1 - v0) * 0.5f;
+                v1 = mid;
+            } else {
+                // upper full — ladder sits only at top edge; hide (y0=1)
+                return;
             }
         }
+        pos = local;
+        cropped = true;
+    } else if (nm && nm->prop01() == 0) {
+        // Partial BH slab/block — kiloblocks: if (h-1u < 15u) crop Y + UV
+        int ht = (int)nm->height();
+        if (ht > 0 && ht < 16) {
+            memcpy(local, pos, sizeof local);
+            if (!(ns & 4)) {
+                for (int i = 1; i < 12; i += 3)
+                    if (local[i] != 0) local[i] = (short)(ht * 8);
+                // v0 moves toward v1 by ht/16 of the tile
+                float frac = (float)ht / 16.f;
+                v0 = v1 + (v0 - v1) * frac;
+            } else {
+                for (int i = 1; i < 12; i += 3)
+                    if (local[i] == 0) local[i] = (short)((16 - ht) * 8);
+                float frac = (float)ht / 16.f;
+                v1 = v0 + (v1 - v0) * frac;
+            }
+            pos = local;
+            cropped = true;
+        }
     }
+    // Support missing / wrong BMT: still draw full-height two-sided so the ladder
+    // is visible if an old save placed it illegally; placement now rejects those.
 
-    // Build plane in ladder cell: full Y, spanning the face tangent, at the wall.
     const float s = 1.f / 128.f;
-    // Local 1/128 coords of the plane (4 verts), then + (x,y,z) cell origin (not ox shift).
-    short plane[12];
-    memcpy(plane, pos, sizeof plane);
-    // Rebase so the face plane sits at 0 or 128 correctly inside the ladder cell:
-    // after origin shift was wrong with kFacePos; place explicitly:
+    float xbase = (float)x, ybase = (float)y, zbase = (float)z;
     float px0, pz0, px1, pz1;
-    float xbase = (float)x, zbase = (float)z;
     switch (face) {
-        case 0: // plane at x ≈ 0
-            px0 = xbase + 1.f/128.f; px1 = px0;
+        case 0:
+            px0 = xbase + 1.f / 128.f; px1 = px0;
             pz0 = zbase; pz1 = zbase + 1.f;
             break;
-        case 3: // plane at x ≈ 1
-            px0 = xbase + 1.f - 1.f/128.f; px1 = px0;
+        case 3:
+            px0 = xbase + 1.f - 1.f / 128.f; px1 = px0;
             pz0 = zbase; pz1 = zbase + 1.f;
             break;
-        case 2: // plane at z ≈ 0
-            pz0 = zbase + 1.f/128.f; pz1 = pz0;
+        case 2:
+            pz0 = zbase + 1.f / 128.f; pz1 = pz0;
             px0 = xbase; px1 = xbase + 1.f;
             break;
-        default: // face 5, plane at z ≈ 1
-            pz0 = zbase + 1.f - 1.f/128.f; pz1 = pz0;
+        default:
+            pz0 = zbase + 1.f - 1.f / 128.f; pz1 = pz0;
             px0 = xbase; px1 = xbase + 1.f;
             break;
     }
-    float yTop = oy + (pos[1] * s); // usually 1
-    float yBot = oy + (pos[7] * s); // usually 0 — use actual after slab crop
-    // Recompute y from possibly cropped pos
     float ymin = 1e9f, ymax = -1e9f;
     for (int i = 1; i < 12; i += 3) {
         float yy = pos[i] * s;
         if (yy < ymin) ymin = yy;
         if (yy > ymax) ymax = yy;
     }
-    yBot = oy + ymin;
-    yTop = oy + ymax;
+    float yBot = ybase + ymin;
+    float yTop = ybase + ymax;
+    (void)cropped;
 
+    // Solid/stairs support → single-sided (facing out); else two-sided.
+    bool solidSupport = nm && nm->col() && (nm->prop01() == 0 || nm->prop01() == 6);
     auto emit = [&](bool back) {
         PCT1Vertex v[4];
-        // corners: top-left, top-right, bot-right, bot-left in face space
         float cx[4], cy[4], cz[4];
         if (face == 0 || face == 3) {
-            // vary Z and Y; fixed X
             float xf = px0;
             cx[0]=xf; cy[0]=yTop; cz[0]=pz0;
             cx[1]=xf; cy[1]=yTop; cz[1]=pz1;
@@ -1131,9 +1149,9 @@ void RegionMesher::AddLadder(MeshBuffer& out, GridData& grid, int x, int y, int 
             cx[2]=px1; cy[2]=yBot; cz[2]=zf;
             cx[3]=px0; cy[3]=yBot; cz[3]=zf;
         }
-        int ord[4] = {0,1,2,3};
-        float us[4] = {u1,u0,u0,u1};
-        float vs[4] = {v0,v0,v1,v1};
+        int ord[4] = {0, 1, 2, 3};
+        float us[4] = {u1, u0, u0, u1};
+        float vs[4] = {v0, v0, v1, v1};
         if (back) {
             ord[0]=1; ord[1]=0; ord[2]=3; ord[3]=2;
             us[0]=u0; us[1]=u1; us[2]=u1; us[3]=u0;
@@ -1146,7 +1164,8 @@ void RegionMesher::AddLadder(MeshBuffer& out, GridData& grid, int x, int y, int 
         out.PushQuad(v);
     };
     emit(false);
-    emit(true);
+    if (!solidSupport)
+        emit(true);
 }
 
 

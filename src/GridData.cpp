@@ -579,24 +579,34 @@ bool GridData::IsLavaFluidCell(int x, int y, int z) const {
     return IsLavaFluidState(cellStates[idx]);
 }
 
-// OnLadder @ 0x7b090 — class-3 ladder cells overlapping body AABB.
+// OnLadder @ 0x7b090 / kiloblocks: body AABB vs ladder *selection* box (height
+// cropped to support BH/stairs). Full cell overlap was too loose — player
+// "climbed" empty air next to partial-height ladder meshes.
 bool GridData::OnLadder(const Vector& feet, const Vector& bodySize, const Vector& /*offset*/) const {
     const float halfW = bodySize.x * 0.5f;
     const float halfD = bodySize.z * 0.5f;
     const float h = bodySize.y > 0.f ? bodySize.y : 1.5f;
-    const int x0 = (int)std::floor(feet.x - halfW);
-    const int x1 = (int)std::floor(feet.x + halfW - 1e-6f);
-    const int y0 = (int)std::floor(feet.y);
-    const int y1 = (int)std::floor(feet.y + h - 1e-6f);
-    const int z0 = (int)std::floor(feet.z - halfD);
-    const int z1 = (int)std::floor(feet.z + halfD - 1e-6f);
+    const float px0 = feet.x - halfW, px1 = feet.x + halfW;
+    const float py0 = feet.y,         py1 = feet.y + h;
+    const float pz0 = feet.z - halfD, pz1 = feet.z + halfD;
+    const int x0 = (int)std::floor(px0);
+    const int x1 = (int)std::floor(px1 - 1e-6f);
+    const int y0 = (int)std::floor(py0);
+    const int y1 = (int)std::floor(py1 - 1e-6f);
+    const int z0 = (int)std::floor(pz0);
+    const int z1 = (int)std::floor(pz1 - 1e-6f);
     for (int y = y0; y <= y1; ++y)
     for (int x = x0; x <= x1; ++x)
     for (int z = z0; z <= z1; ++z) {
         int idx = CoordToIndex(x, y, z);
         if (idx < 0) continue;
         const Material* m = GetMaterial((int)cellTypes[idx]);
-        if (m && m->prop01() == 3)
+        if (!m || m->prop01() != 3) continue;
+        Vector bmn, bmx;
+        const_cast<GridData*>(this)->GetCellSelectionBox(idx, bmn, bmx);
+        if (bmn.x <= px1 && px0 <= bmx.x &&
+            bmn.y <= py1 && py0 <= bmx.y &&
+            bmn.z <= pz1 && pz0 <= bmx.z)
             return true;
     }
     return false;
@@ -761,20 +771,50 @@ int GridData::GetCellCollisionBoxArray(int cellIndex, CellAabb* out, int maxOut)
         }
         return n;
     }
-    // BMT 3 ladder — thin plane; Col often 0
+    // BMT 3 ladder — thin plane against support wall; Y range matches support
+    // height (kiloblocks LadderRange): partial BH slab / stairs half-step.
+    // Face → support neighbour is OPPOSITE the stored face bit (face 0 → x-1).
     if (cls == 3) {
         int face = st & 7;
-        float th = 3.f / 16.f;
+        float y0 = 0.f, y1 = 1.f;
+        int sx = cx, sz = cz;
+        bool haveSupport = false;
+        if (face == 0) { sx = cx - 1; haveSupport = true; }
+        else if (face == 3) { sx = cx + 1; haveSupport = true; }
+        else if (face == 2) { sz = cz - 1; haveSupport = true; }
+        else if (face == 5) { sz = cz + 1; haveSupport = true; }
+        if (haveSupport) {
+            int sidx = CoordToIndex(sx, cy, sz);
+            if (sidx >= 0 && sidx < (int)cellTypes.size()) {
+                const Material* sm = GetMaterial((int)cellTypes[sidx]);
+                unsigned short ss = cellStates[sidx];
+                if (sm && sm->prop01() == 0) {
+                    int ht = (int)sm->height();
+                    if (ht > 0 && ht < 16) {
+                        if (!(ss & 4)) y1 = (float)ht * (1.f / 16.f);
+                        else y0 = 1.f - (float)ht * (1.f / 16.f);
+                    }
+                } else if (sm && sm->prop01() == 6) {
+                    // Stairs: lower non-full back → half; upper → from 0.5
+                    if (!(ss & 4)) {
+                        if ((ss & 3) != 0) y1 = 0.5f;
+                    } else {
+                        y0 = ((ss & 3) != 0) ? 0.5f : 1.f;
+                    }
+                }
+            }
+        }
+        // kiloblocks selection: thin slab on the support side of the cell
         if (face == 0)
-            push(ox, oy, oz, ox + th, oy + 1.f, oz + 1.f);
+            push(ox, oy + y0, oz + 0.0625f, ox + 0.1f, oy + y1, oz + 0.9375f);
         else if (face == 3)
-            push(ox + 1.f - th, oy, oz, ox + 1.f, oy + 1.f, oz + 1.f);
+            push(ox + 0.975f, oy + y0, oz + 0.0625f, ox + 1.f, oy + y1, oz + 0.9375f);
         else if (face == 2)
-            push(ox, oy, oz, ox + 1.f, oy + 1.f, oz + th);
+            push(ox + 0.0625f, oy + y0, oz, ox + 0.9375f, oy + y1, oz + 0.1f);
         else if (face == 5)
-            push(ox, oy, oz + 1.f - th, ox + 1.f, oy + 1.f, oz + 1.f);
+            push(ox + 0.0625f, oy + y0, oz + 0.975f, ox + 0.9375f, oy + y1, oz + 1.f);
         else
-            push(ox, oy, oz, ox + th, oy + 1.f, oz + 1.f);
+            push(ox, oy + y0, oz + 0.0625f, ox + 0.1f, oy + y1, oz + 0.9375f);
         return n;
     }
 
@@ -1744,10 +1784,23 @@ bool GridData::IsPossibleToAdd(const GridDataTraceResult& tr, unsigned char bloc
     if (!GetAddingPosition(tr, blockType, idx, face, &placeType)) return false;
     if (idx < 0 || idx >= (int)cellTypes.size()) return false;
 
-    // Binary IsPossibleToAdd @ 0x99530: BMT==3 (ladder) rejects face YP(1) / YN(4).
+    // Binary / kiloblocks IsPossibleToAdd for BMT==3 (ladder):
+    //   • reject YP(1) / YN(4) — ladders only attach to side faces
+    //   • hit cell must be solid (Col≠0)
+    //   • support meshType must be BMT 0 (solid/slab) or BMT 6 (stairs)
+    //     — not fence/torch/door/plant/… (those made ladders float / mesh wrong)
     if (!materials.empty() && blockType < materials.size() &&
         materials[blockType].prop01() == 3) {
         if (tr.face == 1 || tr.face == 4)
+            return false;
+        int hitIdx = CoordToIndex(tr.cellX, tr.cellY, tr.cellZ);
+        if (hitIdx < 0 || hitIdx >= (int)cellTypes.size())
+            return false;
+        const Material* hm = GetMaterial((int)cellTypes[hitIdx]);
+        if (!hm || !hm->col())
+            return false;
+        uint8_t hbmt = hm->prop01();
+        if (hbmt != 0 && hbmt != 6)
             return false;
     }
 
