@@ -137,6 +137,9 @@ private:
     int operationTimeMs_ = 250; // EntityPlayerSet +0x1ac / scene OperationTime
     // Horizontal velocity for walk/swim/ladder (binary-style scalar along intent)
     float horizSpeed_ = 0.f;
+    // Coast direction while decelerating (inputMag==0 must not zero delta).
+    float lastMoveDirX_ = 0.f;
+    float lastMoveDirZ_ = 0.f;
     // EntityPlayer +0xa8 / +0xac / +0xb0 — fly-mode axis speeds (UpdateMovement mode 3)
     // Integrated as: delta = (right*strafe + up*vertical + forward*forward) * dt
     float flyVelForward_ = 0.f; // +0xa8

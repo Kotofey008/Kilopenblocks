@@ -687,8 +687,10 @@ bool GridData::CellHasCollision(int cellIndex) const {
     }
     uint8_t cls = m->prop01();
     // Binary: material[+0x06] Col gates solid physics. Col==0 → not solid
-    // (plants still have GetCellCollisionBoxArray AABBs for ray/break).
-    if (cls == 2) return false;
+    // (plants/torch/ladder still have GetCellCollisionBoxArray AABBs for ray/break).
+    // BMT 2 torch and BMT 3 ladder must never block Entity::Move or the player
+    // cannot enter the ladder cell → OnLadder never sticks / climb fails.
+    if (cls == 2 || cls == 3) return false;
     if (!m->col()) return false;
     return true;
 }

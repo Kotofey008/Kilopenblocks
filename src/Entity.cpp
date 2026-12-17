@@ -419,8 +419,11 @@ void EntityPlayer::Init() {
     Entity::Init();
     mode_ = Mode::Walk;
     horizSpeed_ = 0.f;
+    lastMoveDirX_ = lastMoveDirZ_ = 0.f;
     velocity_ = Vector(0, 0, 0);
     flyVelForward_ = flyVelUp_ = flyVelStrafe_ = 0.f;
+    jumpPressed_ = false;
+    moveForward_ = moveStrafe_ = 0.f;
 }
 
 void EntityPlayer::ApplyPlayerSetConfig(const SceneEntityPlayerSetConfig& cfg) {
@@ -484,7 +487,7 @@ void EntityPlayer::UpdateMode() {
         mode_ = Mode::Walk;
         return;
     }
-    // OnLadder(feet, size, offset) — binary; our OnLadder is stub → false
+    // OnLadder @ 0x7b090 — any BMT=3 cell overlapping body AABB (Col may be 0).
     if (grid_->OnLadder(position_, size_, Vector(0, 0, 0))) {
         mode_ = Mode::Ladder;
         return;
@@ -661,26 +664,31 @@ void EntityPlayer::FixedUpdate(float dt) {
         ApplyAxisVel(flyVelStrafe_, keyD, keyA,
                      ps.maximumSpeed, ps.acceleration, ps.deceleration, dt);
 
-        // When jump is held, W/S drive pure world-Y. Residual longitudinal velocity
-        // from before the press caused a visible forward/back slide and a lag
-        // before vertical motion dominated. Binary decelerates +0xb0, but on weak
-        // devices / with large accel the residual is very noticeable — zero the
-        // inactive axis when the jump mode edge is active so vertical is immediate.
+        // Binary @ 0x5ca88: inactive axis only *decelerates* (ApplyAxisVel pos=0,neg=0)
+        // with ParamSets[3] Accel/Decel/MaxSpeed from start.scene — never hard-zero
+        // the active axis, and never clear jump mid-substep (that killed vertical).
         if (!keyJump) {
-            // Jump released → vertical axis off immediately (no residual climb/sink)
-            flyVelUp_ = 0.f;
             ApplyAxisVel(flyVelForward_, keyW, keyS,
                          ps.maximumSpeed, ps.acceleration, ps.deceleration, dt);
+            ApplyAxisVel(flyVelUp_, false, false,
+                         ps.maximumSpeed, ps.acceleration, ps.deceleration, dt);
         } else {
-            // Jump held → W/S is pure world-Y; kill residual longitudinal slide
-            flyVelForward_ = 0.f;
             ApplyAxisVel(flyVelUp_, keyW, keyS,
+                         ps.maximumSpeed, ps.acceleration, ps.deceleration, dt);
+            ApplyAxisVel(flyVelForward_, false, false,
                          ps.maximumSpeed, ps.acceleration, ps.deceleration, dt);
         }
         velocity_.y = flyVelUp_;
     } else if (mode_ == Mode::Ladder) {
-        // SimplePlayer mode==2: bVar13 (jump/move-up) → vy = Jump, else 0
-        velocity_.y = jumpPressed_ ? ps.jump : 0.f;
+        // SimplePlayer mode 2 + ParamSets[2] (Gravity=0, MaxSpeed=2, Accel=9, Jump=5):
+        // climb with W/S toward ±MaximumSpeed; jump held also drives up. No gravity.
+        // Old code only set vy=Jump or 0 → no W/S climb and no scene accel curve.
+        const bool keyW = moveForward_ >  1e-4f;
+        const bool keyS = moveForward_ < -1e-4f;
+        const bool up = jumpPressed_ || keyW;
+        const bool down = keyS && !jumpPressed_;
+        ApplyAxisVel(velocity_.y, up, down,
+                     ps.maximumSpeed, ps.acceleration, ps.deceleration, dt);
     } else if (mode_ == Mode::Swim) {
         // SimplePlayer mode==1 @ 0xdc9b0
         // Standing on solid while submerged: impulse jump (ParamSet.Jump).
@@ -757,6 +765,11 @@ void EntityPlayer::FixedUpdate(float dt) {
 
         // Walk/swim/ladder horizontal — MaximumSpeed + Acceleration / Deceleration
         // SimplePlayer::Update @ 0xdc9b0: +0x1f0 along right, +0x1f8 along forward.
+        //
+        // BUG (fixed): on input release inputMag→0 zeroed *direction* while
+        // horizSpeed_ was still decaying → delta = 0*speed = no slide at all.
+        // Keep last non-zero direction while decelerating so Deceleration from
+        // start.scene actually produces a short coast.
         float yawRad = yaw_ * 3.14159265f / 180.f;
         float sinY = std::sin(yawRad), cosY = std::cos(yawRad);
         float ix = (-sinY) * moveForward_ + (-cosY) * moveStrafe_;
@@ -767,12 +780,16 @@ void EntityPlayer::FixedUpdate(float dt) {
         else if (ilen > 1e-6f) { ix /= ilen; iz /= ilen; }
 
         if (inputMag > 1e-4f) {
+            lastMoveDirX_ = ix;
+            lastMoveDirZ_ = iz;
             horizSpeed_ += ps.acceleration * dt;
             if (horizSpeed_ > ps.maximumSpeed)
                 horizSpeed_ = ps.maximumSpeed;
         } else {
             horizSpeed_ -= ps.deceleration * dt;
             if (horizSpeed_ < 0.f) horizSpeed_ = 0.f;
+            ix = lastMoveDirX_;
+            iz = lastMoveDirZ_;
         }
 
         delta.x = ix * horizSpeed_ * dt;
@@ -784,7 +801,10 @@ void EntityPlayer::FixedUpdate(float dt) {
     // ParamSet +0xc/+0x10 (binary defaults ≈0.501 / 0.0626). Push current set.
     SetStepSizes(ps.stepSize, ps.smallStepSize);
     Move(delta);
-    jumpPressed_ = false;
+    // DO NOT clear jumpPressed_ here. FixedUpdate runs multiple 0.02 substeps per
+    // display frame; clearing mid-frame made jump live only one substep → fly
+    // vertical (and hold-climb) collapsed to ~0.02s of accel then zero. Input is
+    // refreshed once per frame via SetMoveInput.
 
     // Advance action clock with this physics step (binary scene time; 0.02 → 20ms)
     actionClockMs_ += (int)(dt * 1000.f + 0.5f);
