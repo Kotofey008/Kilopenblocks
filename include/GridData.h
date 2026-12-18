@@ -179,8 +179,10 @@ public:
 
     // Binary IsUnderwater @ 0x7b350 — fluid at position. Partial recovery: water-type cell.
     bool IsUnderwater(const Vector& pos) const;
-    // Binary OnLadder @ 0x7b090 — not fully recovered; returns false until ladder mats wired.
-    bool OnLadder(const Vector& feet, const Vector& bodySize, const Vector& offset) const;
+    // Binary OnLadder @ 0x7b090 / kiloblocks: body AABB vs ladder selection box.
+    // outNormal = wall outward normal of the first ladder hit (climb-into-wall).
+    bool OnLadder(const Vector& feet, const Vector& bodySize, const Vector& offset,
+                  Vector* outNormal = nullptr) const;
     // Trace / interaction (binary-recovered)
     // FindFirstUsedCell @ 0x79dd0 — outFace from BoxLineSegIntersect against
     // GetCellCollisionBoxArray AABBs (not DDA step axis). Binary writes face

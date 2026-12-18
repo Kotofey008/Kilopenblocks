@@ -579,13 +579,16 @@ bool GridData::IsLavaFluidCell(int x, int y, int z) const {
     return IsLavaFluidState(cellStates[idx]);
 }
 
-// OnLadder @ 0x7b090 / kiloblocks: body AABB vs ladder *selection* box (height
-// cropped to support BH/stairs). Full cell overlap was too loose — player
-// "climbed" empty air next to partial-height ladder meshes.
-bool GridData::OnLadder(const Vector& feet, const Vector& bodySize, const Vector& /*offset*/) const {
+// OnLadder @ 0x7b090 / kiloblocks:
+//   • test only lower kLadderHeight (1.0) of the body, not full height
+//   • intersect ladder *selection* box (Y cropped to support BH/stairs)
+//   • return wall normal so movement can climb when pushing into the ladder
+bool GridData::OnLadder(const Vector& feet, const Vector& bodySize, const Vector& /*offset*/,
+                        Vector* outNormal) const {
+    const float kLadderHeight = 1.0f; // kiloblocks EntityPlayerSet
     const float halfW = bodySize.x * 0.5f;
     const float halfD = bodySize.z * 0.5f;
-    const float h = bodySize.y > 0.f ? bodySize.y : 1.5f;
+    const float h = kLadderHeight;
     const float px0 = feet.x - halfW, px1 = feet.x + halfW;
     const float py0 = feet.y,         py1 = feet.y + h;
     const float pz0 = feet.z - halfD, pz1 = feet.z + halfD;
@@ -602,12 +605,25 @@ bool GridData::OnLadder(const Vector& feet, const Vector& bodySize, const Vector
         if (idx < 0) continue;
         const Material* m = GetMaterial((int)cellTypes[idx]);
         if (!m || m->prop01() != 3) continue;
+        unsigned short st = (idx < (int)cellStates.size()) ? cellStates[idx] : 0;
+        int face = st & 7;
+        // kiloblocks normals: face0→+X, 2→+Z, 3→-X, 5→-Z
+        Vector nrm(0, 0, 0);
+        switch (face) {
+            case 0: nrm = Vector( 1.f, 0.f, 0.f); break;
+            case 2: nrm = Vector( 0.f, 0.f, 1.f); break;
+            case 3: nrm = Vector(-1.f, 0.f, 0.f); break;
+            case 5: nrm = Vector( 0.f, 0.f,-1.f); break;
+            default: continue;
+        }
         Vector bmn, bmx;
         const_cast<GridData*>(this)->GetCellSelectionBox(idx, bmn, bmx);
         if (bmn.x <= px1 && px0 <= bmx.x &&
             bmn.y <= py1 && py0 <= bmx.y &&
-            bmn.z <= pz1 && pz0 <= bmx.z)
+            bmn.z <= pz1 && pz0 <= bmx.z) {
+            if (outNormal) *outNormal = nrm;
             return true;
+        }
     }
     return false;
 }

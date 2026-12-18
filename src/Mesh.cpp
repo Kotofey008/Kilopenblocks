@@ -1131,18 +1131,44 @@ void RegionMesher::AddLadder(MeshBuffer& out, GridData& grid, int x, int y, int 
     float yTop = ybase + ymax;
     (void)cropped;
 
-    // Solid/stairs support → single-sided (facing out); else two-sided.
-    bool solidSupport = nm && nm->col() && (nm->prop01() == 0 || nm->prop01() == 6);
+    // ALWAYS two-sided. Solid layers render with GL_CULL_FACE enabled
+    // (GLApplication); single-sided ladders disappeared for some face
+    // orientations (adjacent corner faces especially) when the primary winding
+    // faced into the support. Opposite faces could still be visible from one
+    // side of a pillar; adjacent faces on an L-corner both vanished more often.
+    // kiloblocks uses single-sided only for solid support with correct winding;
+    // two-sided is correct, cheap, and matches torch/cross path robustness.
     auto emit = [&](bool back) {
         PCT1Vertex v[4];
         float cx[4], cy[4], cz[4];
-        if (face == 0 || face == 3) {
+        // Primary winding faces OUT of the support (into the ladder cell / player).
+        // face 0 (support -X): outward = +X → CCW when viewed from +X
+        // face 3 (support +X): outward = -X
+        // face 2 (support -Z): outward = +Z
+        // face 5 (support +Z): outward = -Z
+        if (face == 0) {
+            // viewed from +X: left=-Z, right=+Z? Standard: looking +X from -X side
+            // For view from inside ladder cell (+X of plane): order bottom-left etc.
+            // Use: (z0,yTop), (z1,yTop), (z1,yBot), (z0,yBot) — flip if back.
             float xf = px0;
             cx[0]=xf; cy[0]=yTop; cz[0]=pz0;
             cx[1]=xf; cy[1]=yTop; cz[1]=pz1;
             cx[2]=xf; cy[2]=yBot; cz[2]=pz1;
             cx[3]=xf; cy[3]=yBot; cz[3]=pz0;
-        } else {
+        } else if (face == 3) {
+            float xf = px0;
+            // opposite order so outward is -X
+            cx[0]=xf; cy[0]=yTop; cz[0]=pz1;
+            cx[1]=xf; cy[1]=yTop; cz[1]=pz0;
+            cx[2]=xf; cy[2]=yBot; cz[2]=pz0;
+            cx[3]=xf; cy[3]=yBot; cz[3]=pz1;
+        } else if (face == 2) {
+            float zf = pz0;
+            cx[0]=px1; cy[0]=yTop; cz[0]=zf;
+            cx[1]=px0; cy[1]=yTop; cz[1]=zf;
+            cx[2]=px0; cy[2]=yBot; cz[2]=zf;
+            cx[3]=px1; cy[3]=yBot; cz[3]=zf;
+        } else { // face 5
             float zf = pz0;
             cx[0]=px0; cy[0]=yTop; cz[0]=zf;
             cx[1]=px1; cy[1]=yTop; cz[1]=zf;
@@ -1164,8 +1190,7 @@ void RegionMesher::AddLadder(MeshBuffer& out, GridData& grid, int x, int y, int 
         out.PushQuad(v);
     };
     emit(false);
-    if (!solidSupport)
-        emit(true);
+    emit(true);
 }
 
 

@@ -487,11 +487,15 @@ void EntityPlayer::UpdateMode() {
         mode_ = Mode::Walk;
         return;
     }
-    // OnLadder @ 0x7b090 — any BMT=3 cell overlapping body AABB (Col may be 0).
-    if (grid_->OnLadder(position_, size_, Vector(0, 0, 0))) {
+    // OnLadder @ 0x7b090 / kiloblocks: lower 1m body vs ladder selection box + normal.
+    Vector ladderN(0, 0, 0);
+    if (grid_->OnLadder(position_, size_, Vector(0, 0, 0), &ladderN)) {
         mode_ = Mode::Ladder;
+        ladderNx_ = ladderN.x;
+        ladderNz_ = ladderN.z;
         return;
     }
+    ladderNx_ = ladderNz_ = 0.f;
     // Sample just above feet so shallow water engages Swim.
     Vector sample = position_;
     sample.y += 0.2f;
@@ -680,15 +684,15 @@ void EntityPlayer::FixedUpdate(float dt) {
         }
         velocity_.y = flyVelUp_;
     } else if (mode_ == Mode::Ladder) {
-        // SimplePlayer mode 2 + ParamSets[2] (Gravity=0, MaxSpeed=2, Accel=9, Jump=5):
-        // climb with W/S toward ±MaximumSpeed; jump held also drives up. No gravity.
-        // Old code only set vy=Jump or 0 → no W/S climb and no scene accel curve.
-        const bool keyW = moveForward_ >  1e-4f;
-        const bool keyS = moveForward_ < -1e-4f;
-        const bool up = jumpPressed_ || keyW;
-        const bool down = keyS && !jumpPressed_;
-        ApplyAxisVel(velocity_.y, up, down,
-                     ps.maximumSpeed, ps.acceleration, ps.deceleration, dt);
+        // kiloblocks MODE_LADDER (ParamSets[2]: MaxSpeed=2 Accel=9 Decel=18 Gravity=0):
+        //   velocity.y = moveUp ? maximumSpeed : 0
+        //   horizontal still accelerates on XZ
+        //   if Dot(ladderNormal, horizVel) < 0 (pushing into wall) → climb at |horiz|
+        // W alone does NOT climb unless the look/strafe result pushes into the ladder.
+        velocity_.y = jumpPressed_ ? ps.maximumSpeed : 0.f;
+        // Horizontal intent is integrated below via horizSpeed_/lastMoveDir; also
+        // compute world-space push for the climb boost after horiz is known.
+        // (climb boost applied after horizontal speed update — see below)
     } else if (mode_ == Mode::Swim) {
         // SimplePlayer mode==1 @ 0xdc9b0
         // Standing on solid while submerged: impulse jump (ParamSet.Jump).
@@ -795,6 +799,24 @@ void EntityPlayer::FixedUpdate(float dt) {
         delta.x = ix * horizSpeed_ * dt;
         delta.z = iz * horizSpeed_ * dt;
         delta.y = velocity_.y * dt;
+
+        // Ladder climb-into-wall (kiloblocks): if horizontal velocity pushes into
+        // the ladder normal, raise vertical speed to match |horiz| (capped).
+        if (mode_ == Mode::Ladder) {
+            float wx = ix * horizSpeed_;
+            float wz = iz * horizSpeed_;
+            float dot = ladderNx_ * wx + ladderNz_ * wz;
+            if (dot < 0.f) {
+                float speed = std::sqrt(wx * wx + wz * wz);
+                if (speed > ps.maximumSpeed) speed = ps.maximumSpeed;
+                if (velocity_.y < speed) {
+                    velocity_.y = speed;
+                    delta.y = velocity_.y * dt;
+                }
+            }
+            // No gravity on ladder — if not climbing and not jumping, stay put vertically
+            // (velocity_.y already 0 or maxSpeed from jump / push).
+        }
     }
 
     // Entity::Move / StepSlideMove reads step from EntitySet +0x138/+0x13c;
