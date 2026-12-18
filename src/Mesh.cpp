@@ -1050,32 +1050,39 @@ void RegionMesher::AddLadder(MeshBuffer& out, GridData& grid, int x, int y, int 
     const short* pos = kFacePos[face];
     bool cropped = false;
 
-    // Stairs support: crop to half-step like kiloblocks LadderRange (full
-    // kStairsPos multi-quad path is optional visual polish; height match is required).
+    // Stairs support (kiloblocks AddLadder + kStairsBackFace):
+    //   dir = (state+2)&3  — same decode as our BMT6 mesh
+    //   kStairsBackFace[dir] = {2,3,5,0} is the FULL-height rear face
+    //   side/front faces use stepped half geometry; back stays full 0..1
+    // Old bug: any (state&3)!=0 forced half crop on EVERY face, so a ladder on
+    // the full rear of stairs still rendered as BH=8.
     if (nm && nm->prop01() == 6) {
-        memcpy(local, pos, sizeof local);
-        if (!(ns & 4)) {
-            // lower stairs — if not "full back" treat as half height
-            if ((ns & 3) != 0) {
-                for (int i = 1; i < 12; i += 3)
-                    if (local[i] != 0) local[i] = 64; // 8*8
-                float mid = v0 + (v1 - v0) * 0.5f;
-                // keep top at mid for lower half
-                v0 = mid;
-            }
+        int dir = (int)((ns + 2) & 3);
+        static const int kStairsBackFace[4] = {2, 3, 5, 0};
+        const bool isBack = (face == kStairsBackFace[dir]);
+        const bool upper = (ns & 4) != 0;
+        if (isBack) {
+            // Full-height plane — no Y crop, full UV
+            cropped = false;
+        } else if (!upper) {
+            // Lower stairs, side/front: half height (step riser band)
+            memcpy(local, pos, sizeof local);
+            for (int i = 1; i < 12; i += 3)
+                if (local[i] != 0) local[i] = 64;
+            float mid = v0 + (v1 - v0) * 0.5f;
+            v0 = mid;
+            pos = local;
+            cropped = true;
         } else {
-            if ((ns & 3) != 0) {
-                for (int i = 1; i < 12; i += 3)
-                    if (local[i] == 0) local[i] = 64;
-                float mid = v0 + (v1 - v0) * 0.5f;
-                v1 = mid;
-            } else {
-                // upper full — ladder sits only at top edge; hide (y0=1)
-                return;
-            }
+            // Upper stairs, side/front: upper half
+            memcpy(local, pos, sizeof local);
+            for (int i = 1; i < 12; i += 3)
+                if (local[i] == 0) local[i] = 64;
+            float mid = v0 + (v1 - v0) * 0.5f;
+            v1 = mid;
+            pos = local;
+            cropped = true;
         }
-        pos = local;
-        cropped = true;
     } else if (nm && nm->prop01() == 0) {
         // Partial BH slab/block — kiloblocks: if (h-1u < 15u) crop Y + UV
         int ht = (int)nm->height();

@@ -746,16 +746,20 @@ int GridData::GetCellCollisionBoxArray(int cellIndex, CellAabb* out, int maxOut)
         ++n;
     };
 
-    // Col==0 classes that still need ray/break AABBs (plants, torch, ladder).
-    if (cls == 1 || cls == 4) {
+    // Col==0 does NOT disable ray / break / select — only Entity::Move collision
+    // (CellHasCollision). Plants and any mat with W/H still need a pick AABB.
+    if (cls == 1 || cls == 4 || (!m->col() && cls != 2 && cls != 3 && cls != 8)) {
         const float kHalf = 0.5f;
         const float kCenter = 8.f;
         const float kInv16 = 0.0625f;
         float w = (float)m->sizeW();
         float h = (float)m->sizeH();
+        if (w <= 0.f) w = 16.f;
+        if (h <= 0.f) h = 16.f;
         float minXZ = (kCenter - w * kHalf) * kInv16;
         float maxXZ = (w * kHalf + kCenter) * kInv16;
         float maxY = h * kInv16;
+        if (maxY <= 0.f) maxY = 1.f;
         out[0].mn = Vector(ox + minXZ, oy, oz + minXZ);
         out[0].mx = Vector(ox + maxXZ, oy + maxY, oz + maxXZ);
         return 1;
@@ -811,12 +815,17 @@ int GridData::GetCellCollisionBoxArray(int cellIndex, CellAabb* out, int maxOut)
                         else y0 = 1.f - (float)ht * (1.f / 16.f);
                     }
                 } else if (sm && sm->prop01() == 6) {
-                    // Stairs: lower non-full back → half; upper → from 0.5
-                    if (!(ss & 4)) {
-                        if ((ss & 3) != 0) y1 = 0.5f;
-                    } else {
-                        y0 = ((ss & 3) != 0) ? 0.5f : 1.f;
+                    // Match mesh: back face of stairs is full height; sides half.
+                    int dir = (int)((ss + 2) & 3);
+                    static const int kStairsBackFace[4] = {2, 3, 5, 0};
+                    const bool isBack = (face == kStairsBackFace[dir]);
+                    if (!isBack) {
+                        if (!(ss & 4))
+                            y1 = 0.5f;
+                        else
+                            y0 = 0.5f;
                     }
+                    // isBack → y0=0, y1=1 (full)
                 }
             }
         }
@@ -1831,29 +1840,44 @@ bool GridData::IsPossibleToAdd(const GridDataTraceResult& tr, unsigned char bloc
         if (!empty && !liquid && !slabMerge) return false;
     }
 
-    // Entity list walk @ 0x99630: virtual Intersects(cellX,cellY,cellZ) on each entity.
-    // With a single local player, reject if the destination cell AABB overlaps player AABB.
-    // Player AABB: feet at position, size = (w,h,d); cell is unit cube [x,x+1)×[y,y+1)×[z,z+1).
+    // Entity list walk @ 0x99630 — reject only when the *placed solid* would
+    // intersect the player body. Kiloblocks IsPossibleToAdd has no full-cell
+    // player test; our old unit-cube test blocked Col=0 / non-solid BMT (torch,
+    // flower, ladder, …) whenever the player stood in the destination cell even
+    // though those blocks do not collide with the player.
     if (playerPos && playerSize) {
-        int lx = idx % sizeX;
-        int ly = (idx / sizeX) % sizeY;
-        int lz = idx / (sizeX * sizeY);
-        float bx0 = (float)(originX + lx);
-        float by0 = (float)(originY + ly);
-        float bz0 = (float)(originZ + lz);
-        float bx1 = bx0 + 1.f, by1 = by0 + 1.f, bz1 = bz0 + 1.f;
-        float hw = playerSize->x * 0.5f;
-        float hd = playerSize->z * 0.5f;
-        float px0 = playerPos->x - hw;
-        float px1 = playerPos->x + hw;
-        float py0 = playerPos->y;
-        float py1 = playerPos->y + playerSize->y;
-        float pz0 = playerPos->z - hd;
-        float pz1 = playerPos->z + hd;
-        bool overlap = !(px1 <= bx0 || px0 >= bx1 ||
-                         py1 <= by0 || py0 >= by1 ||
-                         pz1 <= bz0 || pz0 >= bz1);
-        if (overlap) return false;
+        const Material* pm = (placeType < materials.size()) ? &materials[placeType] : nullptr;
+        const bool solidPlace = pm && pm->col()
+            && pm->prop01() != 1 && pm->prop01() != 2 && pm->prop01() != 3
+            && pm->prop01() != 4 && pm->prop01() != 8;
+        if (solidPlace) {
+            int lx = idx % sizeX;
+            int ly = (idx / sizeX) % sizeY;
+            int lz = idx / (sizeX * sizeY);
+            float bx0 = (float)(originX + lx);
+            float by0 = (float)(originY + ly);
+            float bz0 = (float)(originZ + lz);
+            float bx1 = bx0 + 1.f, by1 = by0 + 1.f, bz1 = bz0 + 1.f;
+            // Partial BMT0: shrink Y to actual height so standing over a slab
+            // still allows placing a slab under the player.
+            if (pm->prop01() == 0) {
+                int ht = (int)pm->height();
+                if (ht > 0 && ht < 16)
+                    by1 = by0 + (float)ht * (1.f / 16.f);
+            }
+            float hw = playerSize->x * 0.5f;
+            float hd = playerSize->z * 0.5f;
+            float px0 = playerPos->x - hw;
+            float px1 = playerPos->x + hw;
+            float py0 = playerPos->y;
+            float py1 = playerPos->y + playerSize->y;
+            float pz0 = playerPos->z - hd;
+            float pz1 = playerPos->z + hd;
+            bool overlap = !(px1 <= bx0 || px0 >= bx1 ||
+                             py1 <= by0 || py0 >= by1 ||
+                             pz1 <= bz0 || pz0 >= bz1);
+            if (overlap) return false;
+        }
     }
     return true;
 }
