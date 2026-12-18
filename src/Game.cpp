@@ -2532,7 +2532,10 @@ void Game::SelectPaletteItem(int index) {
 }
 
 void Game::SelectPalettePage(int page, int) {
-    // Binary 0x64e30: -2 = next, -1 = prev; wrap by material sel count / 9
+    // Binary / kiloblocks SelectPalettePage: change visible page (offset) ONLY.
+    // Do NOT rewrite paletteItem_ to page*9+slot — that forced the same grid cell
+    // on the new page to become the selected material after close, even when the
+    // user only flipped pages and never tapped a block.
     int pageCount = 7; // menu_mtl_set_0..6 default
     int maxSel = grid_.MaxSelIndex();
     if (maxSel > 0) {
@@ -2548,9 +2551,8 @@ void Game::SelectPalettePage(int page, int) {
         if (palettePage_ < 0) palettePage_ = 0;
     }
     if (palettePage_ >= pageCount) palettePage_ = 0;
-    int slot = paletteItem_ % 9;
-    if (slot < 0) slot = 0;
-    paletteItem_ = palettePage_ * 9 + slot;
+    // paletteItem_ stays the last explicitly SelectPaletteItem material (absolute).
+    // UpdatePaletteUI highlights a slot only if that item is on the current page.
     UpdatePaletteUI();
 }
 

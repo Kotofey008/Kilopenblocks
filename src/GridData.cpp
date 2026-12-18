@@ -1840,16 +1840,15 @@ bool GridData::IsPossibleToAdd(const GridDataTraceResult& tr, unsigned char bloc
         if (!empty && !liquid && !slabMerge) return false;
     }
 
-    // Entity list walk @ 0x99630 — reject only when the *placed solid* would
-    // intersect the player body. Kiloblocks IsPossibleToAdd has no full-cell
-    // player test; our old unit-cube test blocked Col=0 / non-solid BMT (torch,
-    // flower, ladder, …) whenever the player stood in the destination cell even
-    // though those blocks do not collide with the player.
+    // Entity list walk @ 0x99630 — reject only when a *full-cell-ish solid*
+    // would intersect the player. Col=0 is never blocked (no body collision).
+    // BMT 5/6/7/9/10 (fence/stairs/door/gate/trapdoor) are thin / partial
+    // volumes: a unit-cube test still false-rejected them when the player stood
+    // in the destination cell (old behaviour for those types). Only BMT0 with
+    // Col uses the volume test; partial BH still shrinks Y.
     if (playerPos && playerSize) {
         const Material* pm = (placeType < materials.size()) ? &materials[placeType] : nullptr;
-        const bool solidPlace = pm && pm->col()
-            && pm->prop01() != 1 && pm->prop01() != 2 && pm->prop01() != 3
-            && pm->prop01() != 4 && pm->prop01() != 8;
+        const bool solidPlace = pm && pm->col() && pm->prop01() == 0;
         if (solidPlace) {
             int lx = idx % sizeX;
             int ly = (idx / sizeX) % sizeY;
