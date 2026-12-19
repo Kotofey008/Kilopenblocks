@@ -523,9 +523,11 @@ void GetRotationVectors(Vector& outRight, Vector& outUp, Vector& outForward,
     float cy = std::cos(yr), sy = std::sin(yr);
     float cp = std::cos(pr), sp = std::sin(pr);
 
-    // Look = −back (binary third vector). yaw=0,pitch=0 → (0,0,−1).
+    // Look XZ = −back so yaw=0 faces −Z (original EXPS / kiloblocks).
+    // Pitch Y uses +sin(pitch): positive pitch looks UP. Touch path already does
+    // ldy = −GetLookDeltaY(); with −sin, finger-down inverted the camera.
     outForward.x =  sy * cp;
-    outForward.y = -sp;
+    outForward.y =  sp;
     outForward.z = -cy * cp;
 
     // right = normalize(cross(look, worldUp))? Binary: right = Cross(up, back).
@@ -776,14 +778,18 @@ void EntityPlayer::FixedUpdate(float dt) {
         // Walk/swim/ladder horizontal — MaximumSpeed + Acceleration / Deceleration
         // SimplePlayer::Update @ 0xdc9b0: +0x1f0 along right, +0x1f8 along forward.
         //
+        // Must use the same yaw→basis as fly/camera (GetRotationVectors). The old
+        // hardcoded (−sin,cos) assumed look = +Z at yaw=0; after the −Z EXPS fix
+        // that formula moved opposite to the camera (W only in walk inverted).
+        //
         // BUG (fixed): on input release inputMag→0 zeroed *direction* while
         // horizSpeed_ was still decaying → delta = 0*speed = no slide at all.
         // Keep last non-zero direction while decelerating so Deceleration from
         // start.scene actually produces a short coast.
-        float yawRad = yaw_ * 3.14159265f / 180.f;
-        float sinY = std::sin(yawRad), cosY = std::cos(yawRad);
-        float ix = (-sinY) * moveForward_ + (-cosY) * moveStrafe_;
-        float iz = ( cosY) * moveForward_ + (-sinY) * moveStrafe_;
+        Vector rightW, upW, forwardW;
+        GetRotationVectors(rightW, upW, forwardW, yaw_, /*pitch=*/0.f);
+        float ix = forwardW.x * moveForward_ + rightW.x * moveStrafe_;
+        float iz = forwardW.z * moveForward_ + rightW.z * moveStrafe_;
         float ilen = std::sqrt(ix * ix + iz * iz);
         float inputMag = ilen;
         if (ilen > 1.f) { ix /= ilen; iz /= ilen; inputMag = 1.f; }

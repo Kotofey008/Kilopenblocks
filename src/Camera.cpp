@@ -37,16 +37,15 @@ void Camera::SetProjection(Projection p) { projection_ = p; }
 
 void Camera::RebuildBasisFromAngles() {
     // Y-up FPS: yaw around Y, pitch around X.
-    // Match binary GetRotationVectors: third vector is BACK; look = −back.
-    // (yaw=0, pitch=0) → look along −Z (original EXPS / kiloblocks convention).
-    // Positive pitch looks DOWN.
+    // XZ matches binary −back (yaw=0 → −Z). Pitch Y is +sin so positive pitch
+    // looks UP — required by Game::Update (ldy = −GetLookDeltaY()).
     float yr = yaw_ * kDeg2Rad;
     float pr = pitch_ * kDeg2Rad;
     float cy = std::cos(yr), sy = std::sin(yr);
     float cp = std::cos(pr), sp = std::sin(pr);
 
     forward_.x =  sy * cp;
-    forward_.y = -sp;
+    forward_.y =  sp;
     forward_.z = -cy * cp;
 
     // right: yaw=0 → (+1,0,0), matches kiloblocks Cross(up, back)

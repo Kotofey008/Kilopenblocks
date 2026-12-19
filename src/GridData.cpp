@@ -1799,6 +1799,17 @@ bool GridData::GetAddingPosition(const GridDataTraceResult& tr, unsigned char bl
         case 5: z--; break; // ZN
         default: break;
     }
+    // Resident window can extend past the logical world (e.g. 128³ + Far DD).
+    // CoordToIndex succeeds there, but placement must stay inside EXPS min/max.
+    if (logicalMaxX_ > logicalMinX_) {
+        if (x < logicalMinX_ || x >= logicalMaxX_ ||
+            z < logicalMinZ_ || z >= logicalMaxZ_)
+            return false;
+    }
+    if (logicalMaxY_ > logicalMinY_) {
+        if (y < logicalMinY_ || y >= logicalMaxY_)
+            return false;
+    }
     outCellIndex = CoordToIndex(x, y, z);
     return outCellIndex >= 0;
 }
