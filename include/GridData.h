@@ -197,7 +197,8 @@ public:
                            int& outCellIndex, unsigned char& outFace,
                            unsigned char* outType = nullptr);
     bool IsPossibleToAdd(const GridDataTraceResult& tr, unsigned char blockType, int flags,
-                         const Vector* playerPos = nullptr, const Vector* playerSize = nullptr);
+                         const Vector* playerPos = nullptr, const Vector* playerSize = nullptr,
+                         const Vector* playerLook = nullptr);
     // FullHeightBlockVariant @ 0x98f20 — BMT0 + height!=0x10 → find UV-matching height==0x10 type
     bool FullHeightBlockVariant(unsigned char partialType, unsigned char* outFullType) const;
     // SAU (+0x05): ConfigureState place-mode gate (binary).

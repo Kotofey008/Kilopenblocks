@@ -953,7 +953,8 @@ void EntityPlayer::AddOrDeleteBlock(bool deleteMode, unsigned char placeType, bo
     unsigned char writeType = placeType;
     if (!grid_->GetAddingPosition(hitTrace_, placeType, addIdx, outFace, &writeType))
         return;
-    if (!grid_->IsPossibleToAdd(hitTrace_, placeType, 0, &position_, &size_))
+    Vector lookDir = GetLookDirection();
+    if (!grid_->IsPossibleToAdd(hitTrace_, placeType, 0, &position_, &size_, &lookDir))
         return;
 
     Vector look = GetLookDirection();

@@ -1804,7 +1804,8 @@ bool GridData::GetAddingPosition(const GridDataTraceResult& tr, unsigned char bl
 }
 
 bool GridData::IsPossibleToAdd(const GridDataTraceResult& tr, unsigned char blockType, int /*flags*/,
-                               const Vector* playerPos, const Vector* playerSize) {
+                               const Vector* playerPos, const Vector* playerSize,
+                               const Vector* playerLook) {
     int idx = -1; unsigned char face = 0; unsigned char placeType = blockType;
     if (!GetAddingPosition(tr, blockType, idx, face, &placeType)) return false;
     if (idx < 0 || idx >= (int)cellTypes.size()) return false;
@@ -1840,30 +1841,51 @@ bool GridData::IsPossibleToAdd(const GridDataTraceResult& tr, unsigned char bloc
         if (!empty && !liquid && !slabMerge) return false;
     }
 
-    // Entity list walk @ 0x99630 — reject only when a *full-cell-ish solid*
-    // would intersect the player. Col=0 is never blocked (no body collision).
-    // BMT 5/6/7/9/10 (fence/stairs/door/gate/trapdoor) are thin / partial
-    // volumes: a unit-cube test still false-rejected them when the player stood
-    // in the destination cell (old behaviour for those types). Only BMT0 with
-    // Col uses the volume test; partial BH still shrinks Y.
+    // Entity list walk @ 0x99630 — reject when the *actual collision AABBs* of
+    // the would-be block intersect the player body.
+    // History:
+    //   • full unit-cube → false reject for thin BMT 5/6/7/9/10 (player in cell
+    //     but not on the post/door panel)
+    //   • Col/BMT0-only skip → those BMT placed into the player; next Move /
+    //     FindSupportY treated the new solid as ground and teleported feet up
+    // Fix: provisional ConfigureState + GetCellCollisionBoxArray on a temporary
+    // cell write (no SetCell side-effects). Col=0 → no body boxes → never reject.
     if (playerPos && playerSize) {
         const Material* pm = (placeType < materials.size()) ? &materials[placeType] : nullptr;
-        const bool solidPlace = pm && pm->col() && pm->prop01() == 0;
-        if (solidPlace) {
-            int lx = idx % sizeX;
-            int ly = (idx / sizeX) % sizeY;
-            int lz = idx / (sizeX * sizeY);
-            float bx0 = (float)(originX + lx);
-            float by0 = (float)(originY + ly);
-            float bz0 = (float)(originZ + lz);
-            float bx1 = bx0 + 1.f, by1 = by0 + 1.f, bz1 = bz0 + 1.f;
-            // Partial BMT0: shrink Y to actual height so standing over a slab
-            // still allows placing a slab under the player.
-            if (pm->prop01() == 0) {
-                int ht = (int)pm->height();
-                if (ht > 0 && ht < 16)
-                    by1 = by0 + (float)ht * (1.f / 16.f);
+        if (pm && pm->col()) {
+            Vector look(0, 0, 1);
+            if (playerLook) {
+                look = *playerLook;
+            } else {
+                // Same face→look fallback as PlaceBlock when playerLook absent.
+                switch (tr.face) {
+                    case 0: look = Vector( 1.f, 0, 0); break;
+                    case 3: look = Vector(-1.f, 0, 0); break;
+                    case 2: look = Vector( 0, 0, 1.f); break;
+                    case 5: look = Vector( 0, 0,-1.f); break;
+                    case 1: look = Vector( 0, 1.f, 0); break;
+                    case 4: look = Vector( 0,-1.f, 0); break;
+                    default: break;
+                }
             }
+            unsigned short st = 0;
+            if (placeType == blockType)
+                st = ConfigureState(tr, placeType, look);
+            // else slab-merge → full block, state 0
+
+            unsigned char savedT = cellTypes[idx];
+            unsigned short savedS = (idx < (int)cellStates.size()) ? cellStates[idx] : 0;
+            cellTypes[idx] = placeType;
+            if (idx < (int)cellStates.size())
+                cellStates[idx] = st;
+
+            CellAabb boxes[16];
+            int n = GetCellCollisionBoxArray(idx, boxes, 16);
+
+            cellTypes[idx] = savedT;
+            if (idx < (int)cellStates.size())
+                cellStates[idx] = savedS;
+
             float hw = playerSize->x * 0.5f;
             float hd = playerSize->z * 0.5f;
             float px0 = playerPos->x - hw;
@@ -1872,10 +1894,12 @@ bool GridData::IsPossibleToAdd(const GridDataTraceResult& tr, unsigned char bloc
             float py1 = playerPos->y + playerSize->y;
             float pz0 = playerPos->z - hd;
             float pz1 = playerPos->z + hd;
-            bool overlap = !(px1 <= bx0 || px0 >= bx1 ||
-                             py1 <= by0 || py0 >= by1 ||
-                             pz1 <= bz0 || pz0 >= bz1);
-            if (overlap) return false;
+            for (int i = 0; i < n; ++i) {
+                bool overlap = !(px1 <= boxes[i].mn.x || px0 >= boxes[i].mx.x ||
+                                 py1 <= boxes[i].mn.y || py0 >= boxes[i].mx.y ||
+                                 pz1 <= boxes[i].mn.z || pz0 >= boxes[i].mx.z);
+                if (overlap) return false;
+            }
         }
     }
     return true;
@@ -2128,7 +2152,7 @@ unsigned short GridData::ConfigureState(const GridDataTraceResult& tr,
 bool GridData::PlaceBlock(const GridDataTraceResult& tr, unsigned char blockType,
                           const Vector* playerPos, const Vector* playerSize,
                           const Vector* playerLook) {
-    if (!IsPossibleToAdd(tr, blockType, 0, playerPos, playerSize)) return false;
+    if (!IsPossibleToAdd(tr, blockType, 0, playerPos, playerSize, playerLook)) return false;
     int idx = -1; unsigned char face = 0; unsigned char placeType = blockType;
     GetAddingPosition(tr, blockType, idx, face, &placeType);
     int lx = idx % sizeX;
