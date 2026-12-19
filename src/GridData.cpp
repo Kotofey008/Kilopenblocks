@@ -2033,10 +2033,38 @@ static int BinaryGetDirectionMarker(const GridDataTraceResult& tr,
         return (tr.face == 1) ? 4 : 1;
     }
     if (bmt == 7) {
-        // Stairs: binary uses look vs hit cell corner + face equality on 0/2/3/5.
-        // Full look/hit branch recovered in pdg; equality path uses result face.
-        (void)lookDir;
-        return tr.face;
+        // kiloblocks GetDirectionMarker for MESH_DOOR:
+        //   half-cell hit XZ + viewDir pick a cardinal u∈{0,2,3,5}, then
+        //   return the face-pair used for hinge side (bit4 in ConfigureState).
+        // Returning bare tr.face made markerMatch almost never true for one
+        // hinge side → doors only ever opened one way.
+        const float hx = tr.hitPos.x;
+        const float hz = tr.hitPos.z;
+        const float cx = (float)tr.cellX;
+        const float cz = (float)tr.cellZ;
+        const bool lowZ = hz < cz + 0.5f;
+        const bool lowX = hx < cx + 0.5f;
+        const float vx = lookDir.x, vz = lookDir.z;
+        int u = lowZ ? 5 : 2;
+        float mn = vx;
+        if (vz < vx) {
+            u = lowX ? 3 : 0;
+            mn = vz;
+        }
+        if (-vx < mn) {
+            u = lowZ ? 5 : 2;
+            mn = -vx;
+        }
+        if (-vz < mn)
+            u = lowX ? 3 : 0;
+        // Face-pair: which side of the hit face the cursor prefers
+        switch (u) {
+            case 0: return (tr.face == 0) ? 3 : 0;
+            case 3: return (tr.face == 3) ? 0 : 3;
+            case 2: return (tr.face == 2) ? 5 : 2;
+            case 5: return (tr.face == 5) ? 2 : 5;
+            default: return u;
+        }
     }
     return -1;
 }
@@ -2094,56 +2122,65 @@ unsigned short GridData::ConfigureState(const GridDataTraceResult& tr,
     } else {
         // UVR≠0 OR BMT∈{6,7,10}: encode horizontal facing from player look
         float lx = lookDir.x, lz = lookDir.z;
-        // BinaryLookFacingXZ matches EXPS file encoding for raw state.
-        // Mesh for stairs/trapdoor decodes with (st+2)&3; UVR table uses st&3 as in
-        // binary — but player look→visual is 180° off for those paths, so write
-        // (look+2)&3 for BMT6/10 and UVR≠0 so placement matches what the player sees
-        // in correct EXPS worlds (world files stay as-is).
-        state = BinaryLookFacingXZ(lx, lz);
-        if (bmt == 6 || bmt == 10 || (bmt == 0 && uvr != 0))
-            state = (unsigned short)((state + 2) & 3);
-        // Equality of marker to the chosen cardinal (decompile bVar7)
-        bool markerMatch = false;
-        // marker from BinaryGetDirectionMarker for door is tr.face in PROJECT
-        // enum (0=+X 1=-X 2=+Y 3=-Y 4=+Z 5=-Z). Binary expect faces:
-        // state0→ZN(5), state1→ZP(2), state2→XN(3), state3→XP(0) in binary.
-        // Convert project hit face → binary for compare.
-        static const int kOurToBin[6] = {0, 3, 1, 4, 2, 5};
-        int markerBin = (marker >= 0 && marker < 6) ? kOurToBin[marker] : marker;
-        // Also accept project-space expect derived from look state:
-        // state 0→our -Z(5), 1→our -X(1), 2→our +Z(4), 3→our +X(0)
-        int expectOur = 5;
-        if (state == 1) expectOur = 1;
-        else if (state == 2) expectOur = 4;
-        else if (state == 3) expectOur = 0;
-        markerMatch = (marker == expectOur);
 
         if (bmt == 7) {
-            // Hinge / left-right: bit4 when cursor on the "preferred" side of face
-            if (markerMatch)
-                state = (unsigned short)(state | 4);
-            // Additionally: if hit is on Y faces, use hit XZ vs cell center as L/R
-            if (marker == 2 || marker == 3) {
-                float hx = tr.hitPos.x - (float)tr.cellX - 0.5f;
-                float hz = tr.hitPos.z - (float)tr.cellZ - 0.5f;
-                // Sideways offset along face tangent selects hinge (bit4)
-                unsigned short facing = (unsigned short)(state & 3);
-                float side = (facing == 0 || facing == 2) ? hx : hz;
-                if (side > 0.f) state = (unsigned short)(state | 4);
-                else state = (unsigned short)(state & ~4);
+            // kiloblocks ConfigureState door branch (rotate path):
+            //   st = argmin{lx,lz,-lx,-lz} → {1,2,3,0}
+            //   hinge (bit4) iff marker equals the face code tied to that pick:
+            //     st1→marker==2, st2→3, st3→5, st0→0
+            // Special materials 0x90/0x91 (if present) use face→state 8..11.
+            unsigned short st = 1;
+            bool hinge = false;
+            float mn = lx;
+            if (lz < lx) {
+                hinge = (marker == 3);
+                st = 2;
+                mn = lz;
+            } else {
+                hinge = (marker == 2);
             }
-        } else if (bmt == 10) {
-            if (marker == 1)
+            if (-lx < mn) {
+                hinge = (marker == 5);
+                st = 3;
+                mn = -lx;
+            }
+            if (-lz < mn) {
+                hinge = (marker == 0);
+                st = 0;
+            }
+            // Face-placed door variants (kiloblocks 0x90/0x91) if type matches
+            if (blockType == 0x90 || blockType == 0x91) {
+                switch (face) {
+                    case 2: st = 9; break;
+                    case 0: st = 8; break;
+                    case 3: st = 10; break;
+                    case 5: st = 11; break;
+                    default: break;
+                }
+            } else if (hinge) {
+                st = (unsigned short)(st | 4);
+            }
+            state = st;
+        } else {
+            // BinaryLookFacingXZ matches EXPS file encoding for raw state.
+            // Mesh for stairs/trapdoor decodes with (st+2)&3; UVR table uses st&3
+            // as in binary — write (look+2)&3 for BMT6/10 and UVR≠0.
+            state = BinaryLookFacingXZ(lx, lz);
+            if (bmt == 6 || bmt == 10 || (bmt == 0 && uvr != 0))
+                state = (unsigned short)((state + 2) & 3);
+
+            if (bmt == 10) {
+                if (marker == 1)
+                    state = (unsigned short)(state | 4);
+            } else if (bmt == 6) {
+                if (marker == 1)
+                    state = (unsigned short)(state | 4);
+            }
+            // UVR-only BMT0 (furnace/log): state lower bits = facing
+            if (bmt == 0 && marker == 1 && mat.height() <= 0x0f && mat.height() != 0 &&
+                FullHeightBlockVariant(blockType, nullptr)) {
                 state = (unsigned short)(state | 4);
-        } else if (bmt == 6) {
-            // stairs: marker path continues to bit4 when marker==1 after face encode
-            if (marker == 1)
-                state = (unsigned short)(state | 4);
-        }
-        // UVR-only BMT0 (furnace/log): state lower bits = facing; no forced bit4 here
-        if (bmt == 0 && marker == 1 && mat.height() <= 0x0f && mat.height() != 0 &&
-            FullHeightBlockVariant(blockType, nullptr)) {
-            state = (unsigned short)(state | 4);
+            }
         }
     }
     return state;
