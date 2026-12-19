@@ -2157,8 +2157,13 @@ unsigned short GridData::ConfigureState(const GridDataTraceResult& tr,
                     case 5: st = 11; break;
                     default: break;
                 }
-            } else if (hinge) {
-                st = (unsigned short)(st | 4);
+            } else {
+                // EXPS / mesh kDoorFaceBin: raw kiloblocks look→st puts the panel on the
+                // FAR face from the player. Rotate facing 180° so the closed panel sits
+                // on the near face (toward the player), keeping hinge bit from marker.
+                st = (unsigned short)((st + 2) & 3);
+                if (hinge)
+                    st = (unsigned short)(st | 4);
             }
             state = st;
         } else {
