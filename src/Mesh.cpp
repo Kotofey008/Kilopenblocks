@@ -1892,86 +1892,119 @@ void DrawCursor(GridData& grid, int cellIndex, int /*unusedHitFlags*/, int /*fac
 #endif
 }
 
-// Open-side indicator: a short strip on the hit-face of the existing cursor
-// frame (any of the 6 faces). ASCII intent:
-//   ┌───┐
-//   │   │
-//   │  ─┤   ← small dash on the open edge, perpendicular into the face
-//   │   │
-//   └───┘
-// hingeRight picks which of the two "side" edges of that face gets the strip.
-void DrawDoorHingeIndicator(GridData& grid, int cellIndex, int face, bool hingeRight,
+// Open-side indicator on the hit face of the existing cursor frame.
+//
+// Bug history: mapping (st&4) → fixed "right edge of face" in world axes made the
+// strip track the wrong edge when the player yawed ±90°/180° — it pointed near/far
+// or opposite instead of the true swing side. The strip must follow the door's
+// open direction from kDoorFaceBin[closed] → kDoorFaceBin[open], projected onto
+// the looked-at face.
+void DrawDoorHingeIndicator(GridData& grid, int cellIndex, int face, unsigned short doorState,
                             uint32_t color) {
     if (cellIndex < 0 || face < 0 || face > 5) return;
 
+    static const int kDoorFaceBin[16] = {2, 3, 5, 0, 2, 3, 5, 0, 3, 5, 0, 2, 0, 2, 3, 5};
+    const int cfg = doorState & 0xf;
+    const int closedBin = kDoorFaceBin[cfg];
+    const int openBin = kDoorFaceBin[(cfg | 8) & 0xf];
+
+    // Horizontal open direction = from closed panel face toward open panel face.
+    auto binAxis = [](int b, float& x, float& z) {
+        switch (b) {
+            case 0: x =  1.f; z =  0.f; break; // XP
+            case 3: x = -1.f; z =  0.f; break; // XN
+            case 2: x =  0.f; z =  1.f; break; // ZP
+            case 5: x =  0.f; z = -1.f; break; // ZN
+            default: x = 0.f; z = 0.f; break;
+        }
+    };
+    float cx0, cz0, ox0, oz0;
+    binAxis(closedBin, cx0, cz0);
+    binAxis(openBin, ox0, oz0);
+    // Swing side in XZ (open face − closed face); fall back to open normal.
+    float odx = ox0 - cx0, odz = oz0 - cz0;
+    if (odx * odx + odz * odz < 1e-6f) {
+        odx = ox0;
+        odz = oz0;
+    }
+    float olen = std::sqrt(odx * odx + odz * odz);
+    if (olen > 1e-6f) {
+        odx /= olen;
+        odz /= olen;
+    }
+
     Vector mn, mx;
     grid.GetCellSelectionBox(cellIndex, mn, mx);
-    const float eps = 0.012f;
+    // Match DrawCursor eps so the strip sits on the same wire frame (no levitation).
+    const float eps = 0.01f;
     mn.x -= eps; mn.y -= eps; mn.z -= eps;
     mx.x += eps; mx.y += eps; mx.z += eps;
 
-    // Face center and two side-edge midpoints in the face plane.
-    // Strip: from chosen edge midpoint toward face center (perpendicular to edge).
-    float ex, ey, ez;   // edge midpoint (start of strip)
-    float cx, cy, cz;   // face center (direction target)
-    const float mxmid = 0.5f * (mn.x + mx.x);
-    const float mymid = 0.5f * (mn.y + mx.y);
-    const float mzmid = 0.5f * (mn.z + mx.z);
+    const float midx = 0.5f * (mn.x + mx.x);
+    const float midy = 0.5f * (mn.y + mx.y);
+    const float midz = 0.5f * (mn.z + mx.z);
+
+    // On the hit face, choose the edge whose outward direction best matches openDir.
+    // Then draw a short inward dash from that edge midpoint toward the face center.
+    float ex = midx, ey = midy, ez = midz;
+    float fx = midx, fy = midy, fz = midz; // face center
 
     switch (face) {
-        case 0: // XP plane x=mx; sides are ±Z (right from outside = −Z)
-            cx = mx.x; cy = mymid; cz = mzmid;
-            ex = mx.x; ey = mymid;
-            ez = hingeRight ? mn.z : mx.z;
+        case 0: // XP: edges ±Z; pick by odz
+            fx = mx.x; fy = midy; fz = midz;
+            ex = mx.x; ey = midy;
+            ez = (odz >= 0.f) ? mx.z : mn.z;
             break;
-        case 3: // XN plane x=mn; right from outside = +Z
-            cx = mn.x; cy = mymid; cz = mzmid;
-            ex = mn.x; ey = mymid;
-            ez = hingeRight ? mx.z : mn.z;
+        case 3: // XN
+            fx = mn.x; fy = midy; fz = midz;
+            ex = mn.x; ey = midy;
+            ez = (odz >= 0.f) ? mx.z : mn.z;
             break;
-        case 2: // ZP plane z=mx; right from outside = +X
-            cx = mxmid; cy = mymid; cz = mx.z;
-            ez = mx.z; ey = mymid;
-            ex = hingeRight ? mx.x : mn.x;
+        case 2: // ZP: edges ±X; pick by odx
+            fx = midx; fy = midy; fz = mx.z;
+            ez = mx.z; ey = midy;
+            ex = (odx >= 0.f) ? mx.x : mn.x;
             break;
-        case 5: // ZN plane z=mn; right from outside = −X
-            cx = mxmid; cy = mymid; cz = mn.z;
-            ez = mn.z; ey = mymid;
-            ex = hingeRight ? mn.x : mx.x;
+        case 5: // ZN
+            fx = midx; fy = midy; fz = mn.z;
+            ez = mn.z; ey = midy;
+            ex = (odx >= 0.f) ? mx.x : mn.x;
             break;
-        case 1: // YP plane y=mx; "right" = +X, alternate edge = −X
-            cx = mxmid; cy = mx.y; cz = mzmid;
-            ey = mx.y; ez = mzmid;
-            ex = hingeRight ? mx.x : mn.x;
+        case 1: // YP: use dominant horizontal open axis
+            fx = midx; fy = mx.y; fz = midz;
+            ey = mx.y;
+            if (std::fabs(odx) >= std::fabs(odz)) {
+                ex = (odx >= 0.f) ? mx.x : mn.x;
+                ez = midz;
+            } else {
+                ex = midx;
+                ez = (odz >= 0.f) ? mx.z : mn.z;
+            }
             break;
-        default: // face 4 YN plane y=mn
-            cx = mxmid; cy = mn.y; cz = mzmid;
-            ey = mn.y; ez = mzmid;
-            ex = hingeRight ? mx.x : mn.x;
+        default: // YN
+            fx = midx; fy = mn.y; fz = midz;
+            ey = mn.y;
+            if (std::fabs(odx) >= std::fabs(odz)) {
+                ex = (odx >= 0.f) ? mx.x : mn.x;
+                ez = midz;
+            } else {
+                ex = midx;
+                ez = (odz >= 0.f) ? mx.z : mn.z;
+            }
             break;
     }
 
-    float dx = cx - ex, dy = cy - ey, dz = cz - ez;
+    float dx = fx - ex, dy = fy - ey, dz = fz - ez;
     float len = std::sqrt(dx * dx + dy * dy + dz * dz);
     if (len < 1e-5f) return;
     dx /= len; dy /= len; dz /= len;
 
-    // Short inward strip (~22% of face half-size, capped)
-    const float stripLen = 0.18f;
+    const float stripLen = 0.16f;
     float ix = ex + dx * stripLen;
     float iy = ey + dy * stripLen;
     float iz = ez + dz * stripLen;
 
-    // Slight outward nudge along face normal so lines sit on the wire, not z-fight
-    const float out = 0.015f;
-    switch (face) {
-        case 0: ex += out; ix += out; break;
-        case 3: ex -= out; ix -= out; break;
-        case 2: ez += out; iz += out; break;
-        case 5: ez -= out; iz -= out; break;
-        case 1: ey += out; iy += out; break;
-        default: ey -= out; iy -= out; break;
-    }
+    // No extra outward offset — same plane as the cursor wire (eps already applied).
 
     PCT1Vertex v[2];
     auto set = [&](int i, float x, float y, float z) {

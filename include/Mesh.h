@@ -115,6 +115,6 @@ void DrawPrimitive(unsigned int mode, const PCT1Vertex* verts, const uint16_t* i
 // (jumptable); >=6 or -1 draws full box only. color is AABBGGRR packed (GLES).
 void DrawCursor(GridData& grid, int cellIndex, int unusedHitFlags, int face, uint32_t color);
 // Short open-side strip on the looked-at face of the existing cursor frame (any face).
-// hingeRight picks which side edge of that face gets the inward dash.
-void DrawDoorHingeIndicator(GridData& grid, int cellIndex, int face, bool hingeRight,
+// Position is derived from doorState open direction (not fixed world "right edge").
+void DrawDoorHingeIndicator(GridData& grid, int cellIndex, int face, unsigned short doorState,
                             uint32_t color);

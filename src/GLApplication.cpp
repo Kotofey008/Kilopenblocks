@@ -619,10 +619,8 @@ void GLApplication::RenderWorld() {
                 if (EntityPlayer* lp = game_.GetPlayerSet().GetLocalPlayer())
                     look = lp->GetLookDirection();
                 unsigned short st = game_.GetGrid().ConfigureState(hit, sel, look);
-                // bit4 = hinge; map to "right edge of looked-at face" for the strip
-                bool hingeRight = (st & 4) != 0;
-                DrawDoorHingeIndicator(game_.GetGrid(), hit.cellIndex, hit.face,
-                                       hingeRight, col);
+                // Strip follows openDir from door state (stable under player yaw).
+                DrawDoorHingeIndicator(game_.GetGrid(), hit.cellIndex, hit.face, st, col);
             }
         }
     }
