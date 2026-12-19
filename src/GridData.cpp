@@ -4018,48 +4018,28 @@ bool GridData::LoadWorld(const char* path) {
     worldMin = Vector((float)logicalMinX_, (float)logicalMinY_, (float)logicalMinZ_);
     worldMax = Vector((float)logicalMaxX_, (float)logicalMaxY_, (float)logicalMaxZ_);
 
-    int rsx = sizeX > 0 ? sizeX : 128;
+    // Draw-distance hint from Play (sizeX/Z before this call).
+    int ddSX = sizeX > 0 ? sizeX : 128;
+    int ddSZ = sizeZ > 0 ? sizeZ : 128;
     int rsy = sizeY;
-    int rsz = sizeZ > 0 ? sizeZ : 128;
-    if (rsx > 192) rsx = 128;
-    if (rsz > 192) rsz = 128;
-    if (rsx < 16) rsx = 128;
-    if (rsz < 16) rsz = 128;
+    if (rsy < 16) rsy = 128;
 
-    // streaming only when logical footprint exceeds resident window
+    // Logical bounds must be set before PlaceResidentWindow.
+    logicalMinX_ = minX;
+    logicalMinY_ = 0;
+    logicalMinZ_ = minZ;
+    logicalMaxX_ = maxX;
+    logicalMaxY_ = sizeY;
+    logicalMaxZ_ = maxZ;
+    worldMin = Vector((float)minX, 0.f, (float)minZ);
+    worldMax = Vector((float)maxX, (float)sizeY, (float)maxZ);
+
+    int rsx = 0, rsz = 0, ox = 0, oz = 0;
+    PlaceResidentWindow(ddSX, ddSZ, posX, posZ, rsx, rsz, ox, oz);
     streamingWorld_ = ((maxX - minX) > rsx) || ((maxZ - minZ) > rsz);
-
-    // Resident origin:
-    //  - World LARGER than window → player-centred, clamped inside logical AABB.
-    //  - World FITS in window (≤) → pin so the FULL logical volume is covered.
-    // Old code only clamped the "larger" case. For 128³ + Short/Far DD the window
-    // followed the player and left part of the world unloaded; after a world
-    // switch the edge appeared to move with the load-time pose.
-    int centerX = (int)std::floor(posX);
-    int centerZ = (int)std::floor(posZ);
-    int ox = (centerX - rsx / 2) & ~15;
-    int oz = (centerZ - rsz / 2) & ~15;
-    const int worldW = maxX - minX;
-    const int worldD = maxZ - minZ;
-    if (worldW > 0 && worldW <= rsx) {
-        if (ox > minX) ox = minX & ~15;
-        if (ox + rsx < maxX) ox = (maxX - rsx) & ~15;
-        if (worldW == rsx) ox = minX & ~15;
-    } else if (worldW > rsx) {
-        if (ox < minX) ox = minX & ~15;
-        if (ox + rsx > maxX) ox = (maxX - rsx) & ~15;
-    }
-    if (worldD > 0 && worldD <= rsz) {
-        if (oz > minZ) oz = minZ & ~15;
-        if (oz + rsz < maxZ) oz = (maxZ - rsz) & ~15;
-        if (worldD == rsz) oz = minZ & ~15;
-    } else if (worldD > rsz) {
-        if (oz < minZ) oz = minZ & ~15;
-        if (oz + rsz > maxZ) oz = (maxZ - rsz) & ~15;
-    }
     AllocateResident(rsx, rsy, rsz, ox, oy, oz);
 
-    // Re-apply logical bounds — AllocateResident overwrites them from resident box.
+    // Re-apply logical (AllocateResident only touches origin/size arrays).
     logicalMinX_ = minX;
     logicalMinY_ = 0;
     logicalMinZ_ = minZ;
@@ -4091,6 +4071,92 @@ void GridData::SetLogicalWorldBounds(int minX, int minY, int minZ, int maxX, int
     logicalMaxZ_ = maxZ;
     worldMin = Vector((float)minX, (float)minY, (float)minZ);
     worldMax = Vector((float)maxX, (float)maxY, (float)maxZ);
+}
+
+// ---------------------------------------------------------------------------
+// PlaceResidentWindow — single source of truth for size + origin.
+//
+// kiloblocks Game::ApplyGraphicsSettings / GridData::Restore / SetView:
+//   resident = min(DD_table, worldExtent)
+//   origin   = centre on focus, then clamp into [worldMin, worldMax - size]
+//   when size >= worldExtent → origin = worldMin (no sliding, grid == world)
+//
+// The old bug was: resident := DD always, streaming only if world > DD, and
+// origin player-centred without covering the full world. Result for 128³:
+// half the real world left RAM; the other half of the window stuck past EXPS
+// max and became placeable "outside" terrain.
+// ---------------------------------------------------------------------------
+void GridData::PlaceResidentWindow(int ddSX, int ddSZ, float focusX, float focusZ,
+                                   int& outSX, int& outSZ, int& outOX, int& outOZ) const {
+    int sx = ddSX;
+    int sz = ddSZ;
+    if (sx < 16) sx = 16;
+    if (sz < 16) sz = 16;
+    if (sx > 192) sx = 192;
+    if (sz > 192) sz = 192;
+    sx = (sx + 15) & ~15;
+    sz = (sz + 15) & ~15;
+
+    const int worldW = (logicalMaxX_ > logicalMinX_) ? (logicalMaxX_ - logicalMinX_) : 0;
+    const int worldD = (logicalMaxZ_ > logicalMinZ_) ? (logicalMaxZ_ - logicalMinZ_) : 0;
+
+    // Never larger than the logical world (kiloblocks min(s.x, maxX-minX)).
+    if (worldW > 0 && sx > worldW) sx = worldW;
+    if (worldD > 0 && sz > worldD) sz = worldD;
+    // Keep region alignment without growing past the world again.
+    if (sx >= 16) sx &= ~15; else sx = 16;
+    if (sz >= 16) sz &= ~15; else sz = 16;
+    if (worldW > 0 && sx > worldW) sx = worldW;
+    if (worldD > 0 && sz > worldD) sz = worldD;
+    if (sx < 16) sx = 16;
+    if (sz < 16) sz = 16;
+
+    int ox = ((int)std::floor(focusX) - sx / 2) & ~15;
+    int oz = ((int)std::floor(focusZ) - sz / 2) & ~15;
+
+    if (worldW > 0) {
+        if (worldW <= sx) {
+            // Full world in RAM — origin fixed at logical min (window does not move).
+            ox = logicalMinX_;
+        } else {
+            if (ox < logicalMinX_) ox = logicalMinX_ & ~15;
+            if (ox + sx > logicalMaxX_) ox = (logicalMaxX_ - sx) & ~15;
+        }
+    }
+    if (worldD > 0) {
+        if (worldD <= sz) {
+            oz = logicalMinZ_;
+        } else {
+            if (oz < logicalMinZ_) oz = logicalMinZ_ & ~15;
+            if (oz + sz > logicalMaxZ_) oz = (logicalMaxZ_ - sz) & ~15;
+        }
+    }
+
+    outSX = sx;
+    outSZ = sz;
+    outOX = ox;
+    outOZ = oz;
+}
+
+bool GridData::IsResidentWindowValid() const {
+    if (logicalMaxX_ <= logicalMinX_ || logicalMaxZ_ <= logicalMinZ_)
+        return true; // bounds not set yet
+    const int worldW = logicalMaxX_ - logicalMinX_;
+    const int worldD = logicalMaxZ_ - logicalMinZ_;
+    // Window larger than world ⇒ phantom exterior (old root bug).
+    if (sizeX > worldW || sizeZ > worldD)
+        return false;
+    // Window sticks past EXPS min/max ⇒ missing real columns + editable void.
+    if (originX < logicalMinX_ || originZ < logicalMinZ_)
+        return false;
+    if (originX + sizeX > logicalMaxX_ || originZ + sizeZ > logicalMaxZ_)
+        return false;
+    // When the world fits exactly, origin must be pinned (no player-centre drift).
+    if (sizeX == worldW && originX != logicalMinX_)
+        return false;
+    if (sizeZ == worldD && originZ != logicalMinZ_)
+        return false;
+    return true;
 }
 
 void GridData::AllocateResident(int sx, int sy, int sz, int ox, int oy, int oz) {
@@ -4175,32 +4241,11 @@ bool GridData::ResizeResidentWindow(int newSX, int newSY, int newSZ,
         sy = logicalMaxY_ - logicalMinY_;
     if (sy < 16) sy = newSY;
 
-    int newOx = ((int)focusX - newSX / 2) & ~15;
-    int newOz = ((int)focusZ - newSZ / 2) & ~15;
-    // Same coverage rule as LoadWorld: when logical ≤ window, pin so the whole
-    // world stays loaded; when logical > window, clamp inside the AABB.
-    if (logicalMaxX_ > logicalMinX_) {
-        const int worldW = logicalMaxX_ - logicalMinX_;
-        if (worldW <= newSX) {
-            if (newOx > logicalMinX_) newOx = logicalMinX_ & ~15;
-            if (newOx + newSX < logicalMaxX_) newOx = (logicalMaxX_ - newSX) & ~15;
-            if (worldW == newSX) newOx = logicalMinX_ & ~15;
-        } else {
-            if (newOx < logicalMinX_) newOx = logicalMinX_ & ~15;
-            if (newOx + newSX > logicalMaxX_) newOx = (logicalMaxX_ - newSX) & ~15;
-        }
-    }
-    if (logicalMaxZ_ > logicalMinZ_) {
-        const int worldD = logicalMaxZ_ - logicalMinZ_;
-        if (worldD <= newSZ) {
-            if (newOz > logicalMinZ_) newOz = logicalMinZ_ & ~15;
-            if (newOz + newSZ < logicalMaxZ_) newOz = (logicalMaxZ_ - newSZ) & ~15;
-            if (worldD == newSZ) newOz = logicalMinZ_ & ~15;
-        } else {
-            if (newOz < logicalMinZ_) newOz = logicalMinZ_ & ~15;
-            if (newOz + newSZ > logicalMaxZ_) newOz = (logicalMaxZ_ - newSZ) & ~15;
-        }
-    }
+    // Single placement path (min(DD, world) + clamped origin).
+    int placedSX = 0, placedSZ = 0, newOx = 0, newOz = 0;
+    PlaceResidentWindow(newSX, newSZ, focusX, focusZ, placedSX, placedSZ, newOx, newOz);
+    newSX = placedSX;
+    newSZ = placedSZ;
     const int newOy = (logicalMaxY_ > logicalMinY_) ? logicalMinY_ : oy;
 
     AllocateResident(newSX, sy, newSZ, newOx, newOy, newOz);
@@ -4419,15 +4464,16 @@ bool GridData::SetView(float worldX, float worldZ) {
     int rsx = sizeX, rsy = sizeY, rsz = sizeZ;
     if (rsx < 16 || rsz < 16) return false;
 
-    int newOx = ((int)worldX - rsx / 2) & ~15;
-    int newOz = ((int)worldZ - rsz / 2) & ~15;
-    if (logicalMaxX_ > logicalMinX_ + rsx) {
-        if (newOx < logicalMinX_) newOx = logicalMinX_ & ~15;
-        if (newOx + rsx > logicalMaxX_) newOx = (logicalMaxX_ - rsx) & ~15;
-    }
-    if (logicalMaxZ_ > logicalMinZ_ + rsz) {
-        if (newOz < logicalMinZ_) newOz = logicalMinZ_ & ~15;
-        if (newOz + rsz > logicalMaxZ_) newOz = (logicalMaxZ_ - rsz) & ~15;
+    // Same clamp as PlaceResidentWindow (size fixed; only origin recentres).
+    // When worldExtent <= size (should not stream), Place pins origin = min and
+    // newOx stays equal to originX → early return below.
+    int placedSX = 0, placedSZ = 0, newOx = 0, newOz = 0;
+    PlaceResidentWindow(rsx, rsz, worldX, worldZ, placedSX, placedSZ, newOx, newOz);
+    // Size must not change mid-stream; only origin moves.
+    if (placedSX != rsx || placedSZ != rsz) {
+        // Defensive: streaming with mismatched size means placement rules
+        // changed — refuse rather than corrupt the linear buffers.
+        return false;
     }
     if (newOx == originX && newOz == originZ) return false;
 

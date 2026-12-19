@@ -505,7 +505,20 @@ public:
     bool IsStreamingWorld() const { return streamingWorld_; }
     void SetStreamingWorld(bool v) { streamingWorld_ = v; }
 
-    // Allocate only a resident window (draw-distance size)
+    // Core placement (kiloblocks model):
+    //   resident = min(drawDistanceTable, logicalWorldExtent)
+    //   origin  = player-centred, then clamped so
+    //             [origin, origin+size) ⊆ [logicalMin, logicalMax)
+    //   when size == worldExtent → origin = logicalMin (window does not slide)
+    // Call AFTER SetLogicalWorldBounds. Does not allocate — only computes.
+    void PlaceResidentWindow(int ddSX, int ddSZ, float focusX, float focusZ,
+                             int& outSX, int& outSZ, int& outOX, int& outOZ) const;
+
+    // True iff resident window lies inside the logical world and does not exceed it.
+    // False ⇒ the old bug (window sticks past EXPS min/max or is larger than world).
+    bool IsResidentWindowValid() const;
+
+    // Allocate only a resident window (already-placed size + origin)
     void AllocateResident(int sx, int sy, int sz, int ox, int oy, int oz);
 
     // Draw-distance change: reallocate resident window around focus; keep logical

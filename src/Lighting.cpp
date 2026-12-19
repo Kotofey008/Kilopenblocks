@@ -803,14 +803,17 @@ void LightMap::AddLight(int x, int y, int z, uint16_t packed) {
 uint16_t LightMap::GetLight(int x, int y, int z) const {
     int i = Index(x, y, z);
     if (i < 0) {
-        if (y >= oy_ + sizeY_) return LightPack::Make(15, 0);
-        return 0;
+        // Outside the resident grid = outside the lit world volume.
+        // Binary / kiloblocks: edge faces sample full sky (0x0f), NOT zero —
+        // zero made every outward face on the world border pitch-black.
+        return LightPack::Make(15, 0);
     }
     uint16_t v = data_[(size_t)i];
     return LightPack::Make(LightPack::Sky(v), LightPack::Block(v), LightPack::Mode(v));
 }
 
 uint16_t LightMap::GetFaceLight(int x, int y, int z, int face) const {
+    // ourFace: 0=+X 1=-X 2=+Y 3=-Y 4=+Z 5=-Z (RegionMesher convention)
     int nx = x, ny = y, nz = z;
     uint16_t mode = LightPack::MODE_DEFAULT;
     switch (face) {
@@ -822,6 +825,8 @@ uint16_t LightMap::GetFaceLight(int x, int y, int z, int face) const {
         case 5: nz--; mode = LightPack::MODE_2800;    break;
         default: break;
     }
+    // Neighbour outside the grid → full sky with the face mode tag (kiloblocks
+    // GetLight at AtXP/AtXN/… returns 0x0f / 0x180f / …).
     return (uint16_t)((GetLight(nx, ny, nz) & ~LightPack::MODE_MASK) | mode);
 }
 

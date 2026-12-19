@@ -1071,20 +1071,23 @@ void Game::Play(int slot, bool forceNew) {
     int ymax = worldY;
     grid_.SetLogicalWorldBounds(-half, ymin, -half, half, ymax, half);
 
-    int ox = (-resX / 2) & ~15;
-    int oz = (-resZ / 2) & ~15;
-    grid_.AllocateResident(resX, worldY, resZ, ox, ymin, oz);
+    // min(DD, world) + origin pin via single helper (kiloblocks model).
+    int winX = 0, winZ = 0, ox = 0, oz = 0;
+    grid_.PlaceResidentWindow(resX, resZ, 0.f, 0.f, winX, winZ, ox, oz);
+    grid_.AllocateResident(winX, worldY, winZ, ox, ymin, oz);
     // Keep worldMin/Max as logical for terrain height sampling
     grid_.worldMin = Vector((float)(-half), (float)ymin, (float)(-half));
     grid_.worldMax = Vector((float)half, (float)ymax, (float)half);
-    // CRITICAL: without this SetView never runs and the world stays at
-    // draw-distance size even when the slider asked for 512/1024/…
-    if (worldXZ > resX || worldXZ > resZ)
+    // Stream only when the logical world does not fit in the resident window.
+    if (worldXZ > winX || worldXZ > winZ)
         grid_.SetStreamingWorld(true);
+    else
+        grid_.SetStreamingWorld(false);
 
-    GAME_LOGI("Play NEW slot=%d logicalXZ=%d Y=%d window=%dx%dx%d@(%d,%d) stream=%d path=%s",
-              slot, worldXZ, worldY, resX, worldY, resZ, ox, oz,
-              grid_.IsStreamingWorld() ? 1 : 0, savePath);
+    GAME_LOGI("Play NEW slot=%d logicalXZ=%d Y=%d window=%dx%dx%d@(%d,%d) stream=%d valid=%d path=%s",
+              slot, worldXZ, worldY, winX, worldY, winZ, ox, oz,
+              grid_.IsStreamingWorld() ? 1 : 0,
+              grid_.IsResidentWindowValid() ? 1 : 0, savePath);
 
     int64_t seed = (int64_t)slot * 0x1234ABCDLL + (int64_t)tidx * 0x9E3779B1LL;
     worldSeed_ = seed;
