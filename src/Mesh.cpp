@@ -1894,11 +1894,11 @@ void DrawCursor(GridData& grid, int cellIndex, int /*unusedHitFlags*/, int /*fac
 
 // Open-side indicator on the hit face of the existing cursor frame.
 //
-// Bug history: mapping (st&4) → fixed "right edge of face" in world axes made the
-// strip track the wrong edge when the player yawed ±90°/180° — it pointed near/far
-// or opposite instead of the true swing side. The strip must follow the door's
-// open direction from kDoorFaceBin[closed] → kDoorFaceBin[open], projected onto
-// the looked-at face.
+// openDir must be the *tangent* swing direction (perpendicular to the closed
+// panel), NOT (openNormal - closedNormal). The difference of face normals is a
+// diagonal (±X and ±Z); when the player faces along X the strip then sits on the
+// near/far edge of the hit face (toward/away from the player) instead of left/right.
+// Table: closed X-face → open is always a Z-face (±Z); closed Z-face → open ±X.
 void DrawDoorHingeIndicator(GridData& grid, int cellIndex, int face, unsigned short doorState,
                             uint32_t color) {
     if (cellIndex < 0 || face < 0 || face > 5) return;
@@ -1908,34 +1908,20 @@ void DrawDoorHingeIndicator(GridData& grid, int cellIndex, int face, unsigned sh
     const int closedBin = kDoorFaceBin[cfg];
     const int openBin = kDoorFaceBin[(cfg | 8) & 0xf];
 
-    // Horizontal open direction = from closed panel face toward open panel face.
-    auto binAxis = [](int b, float& x, float& z) {
-        switch (b) {
-            case 0: x =  1.f; z =  0.f; break; // XP
-            case 3: x = -1.f; z =  0.f; break; // XN
-            case 2: x =  0.f; z =  1.f; break; // ZP
-            case 5: x =  0.f; z = -1.f; break; // ZN
-            default: x = 0.f; z = 0.f; break;
-        }
-    };
-    float cx0, cz0, ox0, oz0;
-    binAxis(closedBin, cx0, cz0);
-    binAxis(openBin, ox0, oz0);
-    // Swing side in XZ (open face − closed face); fall back to open normal.
-    float odx = ox0 - cx0, odz = oz0 - cz0;
-    if (odx * odx + odz * odz < 1e-6f) {
-        odx = ox0;
-        odz = oz0;
+    // Pure horizontal swing tangent (left/right along the wall).
+    float odx = 0.f, odz = 0.f;
+    if (closedBin == 0 || closedBin == 3) {
+        // Panel on ±X → opens onto a Z face
+        odz = (openBin == 2) ? 1.f : (openBin == 5) ? -1.f : 0.f;
+    } else if (closedBin == 2 || closedBin == 5) {
+        // Panel on ±Z → opens onto an X face
+        odx = (openBin == 0) ? 1.f : (openBin == 3) ? -1.f : 0.f;
     }
-    float olen = std::sqrt(odx * odx + odz * odz);
-    if (olen > 1e-6f) {
-        odx /= olen;
-        odz /= olen;
-    }
+    if (odx == 0.f && odz == 0.f) return;
 
     Vector mn, mx;
     grid.GetCellSelectionBox(cellIndex, mn, mx);
-    // Match DrawCursor eps so the strip sits on the same wire frame (no levitation).
+    // Same eps as DrawCursor — strip on the wire, no extra outward bias.
     const float eps = 0.01f;
     mn.x -= eps; mn.y -= eps; mn.z -= eps;
     mx.x += eps; mx.y += eps; mx.z += eps;
@@ -1944,56 +1930,73 @@ void DrawDoorHingeIndicator(GridData& grid, int cellIndex, int face, unsigned sh
     const float midy = 0.5f * (mn.y + mx.y);
     const float midz = 0.5f * (mn.z + mx.z);
 
-    // On the hit face, choose the edge whose outward direction best matches openDir.
-    // Then draw a short inward dash from that edge midpoint toward the face center.
-    float ex = midx, ey = midy, ez = midz;
-    float fx = midx, fy = midy, fz = midz; // face center
+    // Candidate edge midpoints on the hit face (vertical edges for side faces;
+    // horizontal X/Z edges for top/bottom). Score by dot with openDir.
+    struct Edge { float x, y, z; };
+    Edge edges[4];
+    int nEdges = 0;
+    float fx = midx, fy = midy, fz = midz;
 
     switch (face) {
-        case 0: // XP: edges ±Z; pick by odz
+        case 0: // XP: vertical edges at ±Z
             fx = mx.x; fy = midy; fz = midz;
-            ex = mx.x; ey = midy;
-            ez = (odz >= 0.f) ? mx.z : mn.z;
+            edges[0] = {mx.x, midy, mn.z};
+            edges[1] = {mx.x, midy, mx.z};
+            nEdges = 2;
             break;
         case 3: // XN
             fx = mn.x; fy = midy; fz = midz;
-            ex = mn.x; ey = midy;
-            ez = (odz >= 0.f) ? mx.z : mn.z;
+            edges[0] = {mn.x, midy, mn.z};
+            edges[1] = {mn.x, midy, mx.z};
+            nEdges = 2;
             break;
-        case 2: // ZP: edges ±X; pick by odx
+        case 2: // ZP: vertical edges at ±X
             fx = midx; fy = midy; fz = mx.z;
-            ez = mx.z; ey = midy;
-            ex = (odx >= 0.f) ? mx.x : mn.x;
+            edges[0] = {mn.x, midy, mx.z};
+            edges[1] = {mx.x, midy, mx.z};
+            nEdges = 2;
             break;
         case 5: // ZN
             fx = midx; fy = midy; fz = mn.z;
-            ez = mn.z; ey = midy;
-            ex = (odx >= 0.f) ? mx.x : mn.x;
+            edges[0] = {mn.x, midy, mn.z};
+            edges[1] = {mx.x, midy, mn.z};
+            nEdges = 2;
             break;
-        case 1: // YP: use dominant horizontal open axis
+        case 1: // YP: four horizontal outline mid-edges
             fx = midx; fy = mx.y; fz = midz;
-            ey = mx.y;
-            if (std::fabs(odx) >= std::fabs(odz)) {
-                ex = (odx >= 0.f) ? mx.x : mn.x;
-                ez = midz;
-            } else {
-                ex = midx;
-                ez = (odz >= 0.f) ? mx.z : mn.z;
-            }
+            edges[0] = {mn.x, mx.y, midz};
+            edges[1] = {mx.x, mx.y, midz};
+            edges[2] = {midx, mx.y, mn.z};
+            edges[3] = {midx, mx.y, mx.z};
+            nEdges = 4;
             break;
         default: // YN
             fx = midx; fy = mn.y; fz = midz;
-            ey = mn.y;
-            if (std::fabs(odx) >= std::fabs(odz)) {
-                ex = (odx >= 0.f) ? mx.x : mn.x;
-                ez = midz;
-            } else {
-                ex = midx;
-                ez = (odz >= 0.f) ? mx.z : mn.z;
-            }
+            edges[0] = {mn.x, mn.y, midz};
+            edges[1] = {mx.x, mn.y, midz};
+            edges[2] = {midx, mn.y, mn.z};
+            edges[3] = {midx, mn.y, mx.z};
+            nEdges = 4;
             break;
     }
 
+    int best = 0;
+    float bestScore = -1e30f;
+    for (int i = 0; i < nEdges; ++i) {
+        float sx = edges[i].x - fx;
+        float sy = edges[i].y - fy;
+        float sz = edges[i].z - fz;
+        // openDir is XZ-only; ignore sy
+        float score = sx * odx + sz * odz;
+        if (score > bestScore) {
+            bestScore = score;
+            best = i;
+        }
+    }
+    // Degenerate: openDir lies along face normal (should not happen with pure tangent).
+    if (bestScore < 1e-6f && bestScore > -1e-6f) return;
+
+    float ex = edges[best].x, ey = edges[best].y, ez = edges[best].z;
     float dx = fx - ex, dy = fy - ey, dz = fz - ez;
     float len = std::sqrt(dx * dx + dy * dy + dz * dz);
     if (len < 1e-5f) return;
@@ -2003,8 +2006,6 @@ void DrawDoorHingeIndicator(GridData& grid, int cellIndex, int face, unsigned sh
     float ix = ex + dx * stripLen;
     float iy = ey + dy * stripLen;
     float iz = ez + dz * stripLen;
-
-    // No extra outward offset — same plane as the cursor wire (eps already applied).
 
     PCT1Vertex v[2];
     auto set = [&](int i, float x, float y, float z) {
