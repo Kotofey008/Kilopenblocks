@@ -503,11 +503,16 @@ void EntityPlayer::UpdateMode() {
 }
 
 // ---------------------------------------------------------------------------
-// GetRotationVectors @ 0xb7190 (501 B) — CONFIRMED structure
+// GetRotationVectors @ 0xb7190 (501 B)
 //
-// Args: (Vector& right, Vector& up, Vector& forward, float yawDeg, float pitchDeg)
-// Converts degrees→radians via ×π / 180 (constants at 0x107e00 / 0x107dfc),
-// then builds Y-up FPS basis. Forward at (yaw=0,pitch=0) = +Z.
+// Binary / kiloblocks signature: (right, up, back, xRot=pitch, yRot=yaw).
+// Third vector is BACK (camera −Z / behind the player):
+//   back = (−sin(yaw)·cos(pitch), sin(pitch), cos(yaw)·cos(pitch))
+//   at (0,0) → (0,0,+1). Look direction = −back; positive pitch looks DOWN.
+//
+// We expose LOOK direction as outForward (= −back) so movement and the view
+// matrix share one vector. Old code used +back as "forward" → original saves
+// appeared 180° rotated (yaw=0 looked +Z here, −Z in the original).
 // ---------------------------------------------------------------------------
 void GetRotationVectors(Vector& outRight, Vector& outUp, Vector& outForward,
                         float yawDegrees, float pitchDegrees) {
@@ -518,14 +523,14 @@ void GetRotationVectors(Vector& outRight, Vector& outUp, Vector& outForward,
     float cy = std::cos(yr), sy = std::sin(yr);
     float cp = std::cos(pr), sp = std::sin(pr);
 
-    // Forward
-    outForward.x = -sy * cp;
-    outForward.y =  sp;
-    outForward.z =  cy * cp;
+    // Look = −back (binary third vector). yaw=0,pitch=0 → (0,0,−1).
+    outForward.x =  sy * cp;
+    outForward.y = -sp;
+    outForward.z = -cy * cp;
 
-    // CONFIRMED (0xb7190 / recovered notes): right = normalize(cross(forward, worldUp))
-    // At (yaw=0,pitch=0): forward=+Z, right=(-1,0,0), up=(0,1,0).
-    // Do NOT flip this — wrong cross order inverts up and flips the view vertically.
+    // right = normalize(cross(look, worldUp))? Binary: right = Cross(up, back).
+    // With look=−back and the planar formula below, yaw=0 → right=(+1,0,0),
+    // matching kiloblocks Cross(up, back)=(1,0,0).
     outRight.x = -outForward.z;
     outRight.y = 0.f;
     outRight.z =  outForward.x;
@@ -534,12 +539,13 @@ void GetRotationVectors(Vector& outRight, Vector& outUp, Vector& outForward,
         outRight.x /= rlen;
         outRight.z /= rlen;
     } else {
+        // Looking straight up/down — stable right from yaw
         outRight.x = cy;
         outRight.y = 0.f;
         outRight.z = sy;
     }
 
-    // up = cross(right, forward)
+    // up = cross(right, look)
     outUp.x = outRight.y * outForward.z - outRight.z * outForward.y;
     outUp.y = outRight.z * outForward.x - outRight.x * outForward.z;
     outUp.z = outRight.x * outForward.y - outRight.y * outForward.x;

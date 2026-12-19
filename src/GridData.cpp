@@ -4018,16 +4018,31 @@ bool GridData::LoadWorld(const char* path) {
     // streaming only when logical footprint exceeds resident window
     streamingWorld_ = ((maxX - minX) > rsx) || ((maxZ - minZ) > rsz);
 
+    // Resident origin:
+    //  - World LARGER than window → player-centred, clamped inside logical AABB.
+    //  - World FITS in window (≤) → pin so the FULL logical volume is covered.
+    // Old code only clamped the "larger" case. For 128³ + Short/Far DD the window
+    // followed the player and left part of the world unloaded; after a world
+    // switch the edge appeared to move with the load-time pose.
     int centerX = (int)std::floor(posX);
     int centerZ = (int)std::floor(posZ);
     int ox = (centerX - rsx / 2) & ~15;
     int oz = (centerZ - rsz / 2) & ~15;
-    // Clamp window into logical AABB so we never park on out-of-world air.
-    if ((maxX - minX) > rsx) {
+    const int worldW = maxX - minX;
+    const int worldD = maxZ - minZ;
+    if (worldW > 0 && worldW <= rsx) {
+        if (ox > minX) ox = minX & ~15;
+        if (ox + rsx < maxX) ox = (maxX - rsx) & ~15;
+        if (worldW == rsx) ox = minX & ~15;
+    } else if (worldW > rsx) {
         if (ox < minX) ox = minX & ~15;
         if (ox + rsx > maxX) ox = (maxX - rsx) & ~15;
     }
-    if ((maxZ - minZ) > rsz) {
+    if (worldD > 0 && worldD <= rsz) {
+        if (oz > minZ) oz = minZ & ~15;
+        if (oz + rsz < maxZ) oz = (maxZ - rsz) & ~15;
+        if (worldD == rsz) oz = minZ & ~15;
+    } else if (worldD > rsz) {
         if (oz < minZ) oz = minZ & ~15;
         if (oz + rsz > maxZ) oz = (maxZ - rsz) & ~15;
     }
@@ -4151,13 +4166,29 @@ bool GridData::ResizeResidentWindow(int newSX, int newSY, int newSZ,
 
     int newOx = ((int)focusX - newSX / 2) & ~15;
     int newOz = ((int)focusZ - newSZ / 2) & ~15;
-    if (logicalMaxX_ > logicalMinX_ + newSX) {
-        if (newOx < logicalMinX_) newOx = logicalMinX_ & ~15;
-        if (newOx + newSX > logicalMaxX_) newOx = (logicalMaxX_ - newSX) & ~15;
+    // Same coverage rule as LoadWorld: when logical ≤ window, pin so the whole
+    // world stays loaded; when logical > window, clamp inside the AABB.
+    if (logicalMaxX_ > logicalMinX_) {
+        const int worldW = logicalMaxX_ - logicalMinX_;
+        if (worldW <= newSX) {
+            if (newOx > logicalMinX_) newOx = logicalMinX_ & ~15;
+            if (newOx + newSX < logicalMaxX_) newOx = (logicalMaxX_ - newSX) & ~15;
+            if (worldW == newSX) newOx = logicalMinX_ & ~15;
+        } else {
+            if (newOx < logicalMinX_) newOx = logicalMinX_ & ~15;
+            if (newOx + newSX > logicalMaxX_) newOx = (logicalMaxX_ - newSX) & ~15;
+        }
     }
-    if (logicalMaxZ_ > logicalMinZ_ + newSZ) {
-        if (newOz < logicalMinZ_) newOz = logicalMinZ_ & ~15;
-        if (newOz + newSZ > logicalMaxZ_) newOz = (logicalMaxZ_ - newSZ) & ~15;
+    if (logicalMaxZ_ > logicalMinZ_) {
+        const int worldD = logicalMaxZ_ - logicalMinZ_;
+        if (worldD <= newSZ) {
+            if (newOz > logicalMinZ_) newOz = logicalMinZ_ & ~15;
+            if (newOz + newSZ < logicalMaxZ_) newOz = (logicalMaxZ_ - newSZ) & ~15;
+            if (worldD == newSZ) newOz = logicalMinZ_ & ~15;
+        } else {
+            if (newOz < logicalMinZ_) newOz = logicalMinZ_ & ~15;
+            if (newOz + newSZ > logicalMaxZ_) newOz = (logicalMaxZ_ - newSZ) & ~15;
+        }
     }
     const int newOy = (logicalMaxY_ > logicalMinY_) ? logicalMinY_ : oy;
 

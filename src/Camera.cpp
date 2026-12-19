@@ -37,17 +37,19 @@ void Camera::SetProjection(Projection p) { projection_ = p; }
 
 void Camera::RebuildBasisFromAngles() {
     // Y-up FPS: yaw around Y, pitch around X.
-    // (yaw=0, pitch=0) → look along +Z (matches movement forward).
+    // Match binary GetRotationVectors: third vector is BACK; look = −back.
+    // (yaw=0, pitch=0) → look along −Z (original EXPS / kiloblocks convention).
+    // Positive pitch looks DOWN.
     float yr = yaw_ * kDeg2Rad;
     float pr = pitch_ * kDeg2Rad;
     float cy = std::cos(yr), sy = std::sin(yr);
     float cp = std::cos(pr), sp = std::sin(pr);
 
-    forward_.x = -sy * cp;
-    forward_.y =  sp;
-    forward_.z =  cy * cp;
+    forward_.x =  sy * cp;
+    forward_.y = -sp;
+    forward_.z = -cy * cp;
 
-    // right = normalize(cross(forward, worldUp))
+    // right: yaw=0 → (+1,0,0), matches kiloblocks Cross(up, back)
     right_.x = -forward_.z;
     right_.y = 0.f;
     right_.z =  forward_.x;
@@ -62,7 +64,7 @@ void Camera::RebuildBasisFromAngles() {
         right_.z = sy;
     }
 
-    // up = cross(right, forward)
+    // up = cross(right, look)
     up_.x = right_.y * forward_.z - right_.z * forward_.y;
     up_.y = right_.z * forward_.x - right_.x * forward_.z;
     up_.z = right_.x * forward_.y - right_.y * forward_.x;
