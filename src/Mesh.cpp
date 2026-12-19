@@ -1892,14 +1892,17 @@ void DrawCursor(GridData& grid, int cellIndex, int /*unusedHitFlags*/, int /*fac
 #endif
 }
 
-// Small open-side indicator on the hit selection frame (not a phantom door mesh).
-// face = project face enum 0=XP 1=YP 2=ZP 3=XN 4=YN 5=ZN of the looked-at block.
-// hingeRight selects which vertical edge of that face gets a short mid-height bar.
+// Open-side indicator: a short strip on the hit-face of the existing cursor
+// frame (any of the 6 faces). ASCII intent:
+//   ┌───┐
+//   │   │
+//   │  ─┤   ← small dash on the open edge, perpendicular into the face
+//   │   │
+//   └───┘
+// hingeRight picks which of the two "side" edges of that face gets the strip.
 void DrawDoorHingeIndicator(GridData& grid, int cellIndex, int face, bool hingeRight,
                             uint32_t color) {
-    if (cellIndex < 0) return;
-    // Only meaningful on side faces (doors attach to vertical faces).
-    if (face != 0 && face != 2 && face != 3 && face != 5) return;
+    if (cellIndex < 0 || face < 0 || face > 5) return;
 
     Vector mn, mx;
     grid.GetCellSelectionBox(cellIndex, mn, mx);
@@ -1907,69 +1910,84 @@ void DrawDoorHingeIndicator(GridData& grid, int cellIndex, int face, bool hingeR
     mn.x -= eps; mn.y -= eps; mn.z -= eps;
     mx.x += eps; mx.y += eps; mx.z += eps;
 
-    // Face rectangle in world; pick left/right vertical edge from outside view.
-    // "Right" = +tangent when looking at the face from outside (into the face).
-    float ax0, ay0, az0, ax1, ay1, az1;
-    const float y0 = mn.y + (mx.y - mn.y) * 0.35f;
-    const float y1 = mn.y + (mx.y - mn.y) * 0.65f;
+    // Face center and two side-edge midpoints in the face plane.
+    // Strip: from chosen edge midpoint toward face center (perpendicular to edge).
+    float ex, ey, ez;   // edge midpoint (start of strip)
+    float cx, cy, cz;   // face center (direction target)
+    const float mxmid = 0.5f * (mn.x + mx.x);
+    const float mymid = 0.5f * (mn.y + mx.y);
+    const float mzmid = 0.5f * (mn.z + mx.z);
+
     switch (face) {
-        case 0: // XP, outside looks −X; right = −Z, left = +Z
-            ax0 = ax1 = mx.x;
-            if (hingeRight) { az0 = az1 = mn.z; }
-            else            { az0 = az1 = mx.z; }
-            ay0 = y0; ay1 = y1;
+        case 0: // XP plane x=mx; sides are ±Z (right from outside = −Z)
+            cx = mx.x; cy = mymid; cz = mzmid;
+            ex = mx.x; ey = mymid;
+            ez = hingeRight ? mn.z : mx.z;
             break;
-        case 3: // XN, outside looks +X; right = +Z, left = −Z
-            ax0 = ax1 = mn.x;
-            if (hingeRight) { az0 = az1 = mx.z; }
-            else            { az0 = az1 = mn.z; }
-            ay0 = y0; ay1 = y1;
+        case 3: // XN plane x=mn; right from outside = +Z
+            cx = mn.x; cy = mymid; cz = mzmid;
+            ex = mn.x; ey = mymid;
+            ez = hingeRight ? mx.z : mn.z;
             break;
-        case 2: // ZP, outside looks −Z; right = +X, left = −X
-            az0 = az1 = mx.z;
-            if (hingeRight) { ax0 = ax1 = mx.x; }
-            else            { ax0 = ax1 = mn.x; }
-            ay0 = y0; ay1 = y1;
+        case 2: // ZP plane z=mx; right from outside = +X
+            cx = mxmid; cy = mymid; cz = mx.z;
+            ez = mx.z; ey = mymid;
+            ex = hingeRight ? mx.x : mn.x;
             break;
-        default: // face 5 ZN, outside looks +Z; right = −X, left = +X
-            az0 = az1 = mn.z;
-            if (hingeRight) { ax0 = ax1 = mn.x; }
-            else            { ax0 = ax1 = mx.x; }
-            ay0 = y0; ay1 = y1;
+        case 5: // ZN plane z=mn; right from outside = −X
+            cx = mxmid; cy = mymid; cz = mn.z;
+            ez = mn.z; ey = mymid;
+            ex = hingeRight ? mn.x : mx.x;
+            break;
+        case 1: // YP plane y=mx; "right" = +X, alternate edge = −X
+            cx = mxmid; cy = mx.y; cz = mzmid;
+            ey = mx.y; ez = mzmid;
+            ex = hingeRight ? mx.x : mn.x;
+            break;
+        default: // face 4 YN plane y=mn
+            cx = mxmid; cy = mn.y; cz = mzmid;
+            ey = mn.y; ez = mzmid;
+            ex = hingeRight ? mx.x : mn.x;
             break;
     }
 
-    // Tiny outward offset so the strip sits on the wire frame, not inside the face
-    const float out = 0.02f;
+    float dx = cx - ex, dy = cy - ey, dz = cz - ez;
+    float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (len < 1e-5f) return;
+    dx /= len; dy /= len; dz /= len;
+
+    // Short inward strip (~22% of face half-size, capped)
+    const float stripLen = 0.18f;
+    float ix = ex + dx * stripLen;
+    float iy = ey + dy * stripLen;
+    float iz = ez + dz * stripLen;
+
+    // Slight outward nudge along face normal so lines sit on the wire, not z-fight
+    const float out = 0.015f;
     switch (face) {
-        case 0: ax0 += out; ax1 += out; break;
-        case 3: ax0 -= out; ax1 -= out; break;
-        case 2: az0 += out; az1 += out; break;
-        default: az0 -= out; az1 -= out; break;
+        case 0: ex += out; ix += out; break;
+        case 3: ex -= out; ix -= out; break;
+        case 2: ez += out; iz += out; break;
+        case 5: ez -= out; iz -= out; break;
+        case 1: ey += out; iy += out; break;
+        default: ey -= out; iy -= out; break;
     }
 
-    // 4 verts: a thin vertical bar (two parallel edges) so it reads as a "strip"
-    PCT1Vertex v[4];
+    PCT1Vertex v[2];
     auto set = [&](int i, float x, float y, float z) {
         v[i].x = x; v[i].y = y; v[i].z = z;
         v[i].color = color;
         v[i].u = 0.f; v[i].v = 0.f;
     };
-    float tx = 0.f, tz = 0.f;
-    const float half = 0.025f;
-    if (face == 0 || face == 3) { tz = half; }
-    else { tx = half; }
-    set(0, ax0 - tx, ay0, az0 - tz);
-    set(1, ax0 + tx, ay0, az0 + tz);
-    set(2, ax1 + tx, ay1, az1 + tz);
-    set(3, ax1 - tx, ay1, az1 - tz);
-    static const uint16_t idx[8] = {0,1, 1,2, 2,3, 3,0};
+    set(0, ex, ey, ez);
+    set(1, ix, iy, iz);
+    static const uint16_t idx[2] = {0, 1};
 #if defined(__ANDROID__)
 #ifndef GL_LINES
 #define GL_LINES 0x0001
 #endif
     glDisable(GL_TEXTURE_2D);
-    DrawPrimitive(GL_LINES, v, idx, 8, 0);
+    DrawPrimitive(GL_LINES, v, idx, 2, 0);
     glEnable(GL_TEXTURE_2D);
 #else
     (void)v; (void)idx;

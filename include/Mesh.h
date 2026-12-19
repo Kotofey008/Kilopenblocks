@@ -114,7 +114,7 @@ void DrawPrimitive(unsigned int mode, const PCT1Vertex* verts, const uint16_t* i
 // then DrawPrimitive lines. face arg: binary 0..5 draws optional face emphasis
 // (jumptable); >=6 or -1 draws full box only. color is AABBGGRR packed (GLES).
 void DrawCursor(GridData& grid, int cellIndex, int unusedHitFlags, int face, uint32_t color);
-// Small hinge/open-side strip on the existing hit-box frame of the looked-at face.
-// hingeRight: true → strip on the "right" vertical edge of that face (from outside).
+// Short open-side strip on the looked-at face of the existing cursor frame (any face).
+// hingeRight picks which side edge of that face gets the inward dash.
 void DrawDoorHingeIndicator(GridData& grid, int cellIndex, int face, bool hingeRight,
                             uint32_t color);
