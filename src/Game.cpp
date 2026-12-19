@@ -110,21 +110,64 @@ bool LoadDDS(const char* path, ScreenshotImage& image) {
     FILE* f = std::fopen(path, "rb");
     if (!f) return false;
     uint32_t header[32];
-    bool ok = std::fread(header, 4, 32, f) == 32 && header[0] == 0x20534444u && header[22] == 32;
-    if (ok) {
-        int h = (int)header[3], w = (int)header[4];
-        ok = w > 0 && h > 0 && w <= 4096 && h <= 4096;
+    if (std::fread(header, 4, 32, f) != 32 || header[0] != 0x20534444u) {
+        std::fclose(f);
+        return false;
+    }
+    const int h = (int)header[3];
+    const int w = (int)header[4];
+    if (w <= 0 || h <= 0 || w > 4096 || h > 4096) {
+        std::fclose(f);
+        return false;
+    }
+    const uint32_t bitCount = header[22];
+    // Original Exploration Lite thumbs are often RGB565 (16 bpp). Our captures
+    // are A8R8G8B8 (32 bpp). Accept both so saveNN.dds from the original loads.
+    const bool is32 = (bitCount == 32);
+    const bool is16 = (bitCount == 16);
+    if (!is32 && !is16) {
+        std::fclose(f);
+        return false;
+    }
+    image.width = w;
+    image.height = h;
+    image.pixels.resize((size_t)w * (size_t)h);
+    bool ok = false;
+    if (is32) {
+        ok = std::fread(image.pixels.data(), 4, image.pixels.size(), f) == image.pixels.size();
+        if (ok && header[26] == 0) {
+            for (auto& px : image.pixels) px |= 0xff000000u;
+        }
+    } else {
+        // RGB565 (or similar 16-bit RGB) → expand to A8R8G8B8 for GL/UI.
+        const size_t n = (size_t)w * (size_t)h;
+        std::vector<uint16_t> packed(n);
+        ok = std::fread(packed.data(), 2, n, f) == n;
         if (ok) {
-            image.width = w;
-            image.height = h;
-            image.pixels.resize((size_t)w * (size_t)h);
-            ok = std::fread(image.pixels.data(), 4, image.pixels.size(), f) == image.pixels.size();
-            if (ok && header[26] == 0) {
-                for (auto& px : image.pixels) px |= 0xff000000u;
+            const uint32_t rMask = header[23] ? header[23] : 0xF800u;
+            const uint32_t gMask = header[24] ? header[24] : 0x07E0u;
+            const uint32_t bMask = header[25] ? header[25] : 0x001Fu;
+            auto expand = [](uint32_t v, uint32_t mask) -> uint32_t {
+                if (!mask) return 0;
+                uint32_t shift = 0;
+                while (((mask >> shift) & 1u) == 0u) ++shift;
+                uint32_t bits = 0;
+                uint32_t m = mask >> shift;
+                while (m & 1u) { ++bits; m >>= 1; }
+                if (bits == 0) return 0;
+                const uint32_t val = (v & mask) >> shift;
+                return (val * 255u) / ((1u << bits) - 1u);
+            };
+            for (size_t i = 0; i < n; ++i) {
+                const uint32_t p = packed[i];
+                const uint32_t r = expand(p, rMask);
+                const uint32_t g = expand(p, gMask);
+                const uint32_t b = expand(p, bMask);
+                image.pixels[i] = 0xff000000u | (r << 16) | (g << 8) | b;
             }
-            if (!ok) image.Clear();
         }
     }
+    if (!ok) image.Clear();
     std::fclose(f);
     return ok && image.width > 0;
 }
@@ -3378,19 +3421,33 @@ void Game::UpdateAndSaveGameHeader() {
     if (hdr.creationTime == 0)
         hdr.creationTime = (int)std::time(nullptr);
     hdr.modificationTime = (int)std::time(nullptr);
-    hdr.sizeY = grid_.sizeY > 0 ? grid_.sizeY : 128;
-    if (grid_.IsStreamingWorld()) {
-        hdr.minX = grid_.LogicalMinX();
-        hdr.minZ = grid_.LogicalMinZ();
-        hdr.maxX = grid_.LogicalMaxX();
-        hdr.maxZ = grid_.LogicalMaxZ();
-        int sy = grid_.LogicalMaxY() - grid_.LogicalMinY();
-        if (sy > 0) hdr.sizeY = sy;
-    } else {
-        hdr.minX = grid_.originX;
-        hdr.minZ = grid_.originZ;
-        hdr.maxX = grid_.originX + grid_.sizeX;
-        hdr.maxZ = grid_.originZ + grid_.sizeZ;
+    // EXPS min/max/sizeY must describe the LOGICAL world, never the resident
+    // draw-distance window. For small worlds (e.g. 128) with Far DD (192)
+    // streamingWorld_ is false — the old branch wrote origin+sizeX and inflated
+    // 128×128×128 saves to 192×128×192, which then triggered out-of-bounds
+    // generation and "chunks outside the world" after world switches.
+    {
+        const int lminX = grid_.LogicalMinX();
+        const int lminZ = grid_.LogicalMinZ();
+        const int lmaxX = grid_.LogicalMaxX();
+        const int lmaxZ = grid_.LogicalMaxZ();
+        const int lminY = grid_.LogicalMinY();
+        const int lmaxY = grid_.LogicalMaxY();
+        if (lmaxX > lminX && lmaxZ > lminZ) {
+            hdr.minX = lminX;
+            hdr.minZ = lminZ;
+            hdr.maxX = lmaxX;
+            hdr.maxZ = lmaxZ;
+            const int sy = lmaxY - lminY;
+            hdr.sizeY = (sy > 0) ? sy : (grid_.sizeY > 0 ? grid_.sizeY : 128);
+        } else {
+            // Brand-new / not yet bounded: fall back to resident box.
+            hdr.minX = grid_.originX;
+            hdr.minZ = grid_.originZ;
+            hdr.maxX = grid_.originX + grid_.sizeX;
+            hdr.maxZ = grid_.originZ + grid_.sizeZ;
+            hdr.sizeY = grid_.sizeY > 0 ? grid_.sizeY : 128;
+        }
     }
     hdr.terrainType = (int)terrainType_;
     // Persist generator sliders so reload/stream matches create (EXPS fields).
