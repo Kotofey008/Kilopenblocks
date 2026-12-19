@@ -1892,103 +1892,84 @@ void DrawCursor(GridData& grid, int cellIndex, int /*unusedHitFlags*/, int /*fac
 #endif
 }
 
-// Door place-preview: panel outline on the closed face + a short strip on the
-// hinge side showing which way the door will swing when opened (bit4 + open).
-void DrawDoorPlacePreview(GridData& grid, int placeCellIndex, unsigned short doorState,
-                          uint32_t color) {
-    if (placeCellIndex < 0) return;
-    int wx = 0, wy = 0, wz = 0;
-    // Decode cell index → world (same as IndexToWorld in GridData.cpp)
-    {
-        int sx = grid.sizeX, sy = grid.sizeY;
-        if (sx <= 0 || sy <= 0) return;
-        int lx = placeCellIndex % sx;
-        int tt = placeCellIndex / sx;
-        int ly = tt % sy;
-        int lz = tt / sy;
-        wx = grid.originX + lx;
-        wy = grid.originY + ly;
-        wz = grid.originZ + lz;
-    }
-    static const int kDoorFaceBin[16] = {2,3,5,0, 2,3,5,0, 3,5,0,2, 0,2,3,5};
-    const int cfg = doorState & 0xf;
-    const int panelBin = kDoorFaceBin[cfg]; // closed uses low nibble without forcing open
-    const float ox = (float)wx, oy = (float)wy, oz = (float)wz;
-    const float th = 3.f / 16.f;
-    float x0 = ox, y0 = oy, z0 = oz, x1 = ox + 1.f, y1 = oy + 1.f, z1 = oz + 1.f;
-    switch (panelBin) {
-        case 0: x0 = ox + 1.f - th; x1 = ox + 1.f; break;
-        case 3: x0 = ox; x1 = ox + th; break;
-        case 2: z0 = oz + 1.f - th; z1 = oz + 1.f; break;
-        case 5: z0 = oz; z1 = oz + th; break;
-        default: break;
-    }
-    // Expand slightly so lines sit outside the surface
-    const float e = 0.012f;
-    x0 -= e; y0 -= e; z0 -= e;
-    x1 += e; y1 += e; z1 += e;
+// Small open-side indicator on the hit selection frame (not a phantom door mesh).
+// face = project face enum 0=XP 1=YP 2=ZP 3=XN 4=YN 5=ZN of the looked-at block.
+// hingeRight selects which vertical edge of that face gets a short mid-height bar.
+void DrawDoorHingeIndicator(GridData& grid, int cellIndex, int face, bool hingeRight,
+                            uint32_t color) {
+    if (cellIndex < 0) return;
+    // Only meaningful on side faces (doors attach to vertical faces).
+    if (face != 0 && face != 2 && face != 3 && face != 5) return;
 
-    PCT1Vertex v[16];
+    Vector mn, mx;
+    grid.GetCellSelectionBox(cellIndex, mn, mx);
+    const float eps = 0.012f;
+    mn.x -= eps; mn.y -= eps; mn.z -= eps;
+    mx.x += eps; mx.y += eps; mx.z += eps;
+
+    // Face rectangle in world; pick left/right vertical edge from outside view.
+    // "Right" = +tangent when looking at the face from outside (into the face).
+    float ax0, ay0, az0, ax1, ay1, az1;
+    const float y0 = mn.y + (mx.y - mn.y) * 0.35f;
+    const float y1 = mn.y + (mx.y - mn.y) * 0.65f;
+    switch (face) {
+        case 0: // XP, outside looks −X; right = −Z, left = +Z
+            ax0 = ax1 = mx.x;
+            if (hingeRight) { az0 = az1 = mn.z; }
+            else            { az0 = az1 = mx.z; }
+            ay0 = y0; ay1 = y1;
+            break;
+        case 3: // XN, outside looks +X; right = +Z, left = −Z
+            ax0 = ax1 = mn.x;
+            if (hingeRight) { az0 = az1 = mx.z; }
+            else            { az0 = az1 = mn.z; }
+            ay0 = y0; ay1 = y1;
+            break;
+        case 2: // ZP, outside looks −Z; right = +X, left = −X
+            az0 = az1 = mx.z;
+            if (hingeRight) { ax0 = ax1 = mx.x; }
+            else            { ax0 = ax1 = mn.x; }
+            ay0 = y0; ay1 = y1;
+            break;
+        default: // face 5 ZN, outside looks +Z; right = −X, left = +X
+            az0 = az1 = mn.z;
+            if (hingeRight) { ax0 = ax1 = mn.x; }
+            else            { ax0 = ax1 = mx.x; }
+            ay0 = y0; ay1 = y1;
+            break;
+    }
+
+    // Tiny outward offset so the strip sits on the wire frame, not inside the face
+    const float out = 0.02f;
+    switch (face) {
+        case 0: ax0 += out; ax1 += out; break;
+        case 3: ax0 -= out; ax1 -= out; break;
+        case 2: az0 += out; az1 += out; break;
+        default: az0 -= out; az1 -= out; break;
+    }
+
+    // 4 verts: a thin vertical bar (two parallel edges) so it reads as a "strip"
+    PCT1Vertex v[4];
     auto set = [&](int i, float x, float y, float z) {
         v[i].x = x; v[i].y = y; v[i].z = z;
         v[i].color = color;
         v[i].u = 0.f; v[i].v = 0.f;
     };
-    // Panel AABB corners 0..7
-    set(0, x0, y0, z0); set(1, x1, y0, z0); set(2, x1, y1, z0); set(3, x0, y1, z0);
-    set(4, x0, y0, z1); set(5, x1, y0, z1); set(6, x1, y1, z1); set(7, x0, y1, z1);
-
-    // Open-direction strip: from panel toward open face (cfg|8), along the floor
-    // of the place cell — a short perpendicular “hinge indicator”.
-    int openBin = kDoorFaceBin[(cfg | 8) & 0xf];
-    float cx = 0.5f * (x0 + x1), cz = 0.5f * (z0 + z1);
-    float ox0 = cx, oz0 = cz, ox1 = cx, oz1 = cz;
-    const float strip = 0.35f;
-    // From closed panel inward along open swing
-    auto faceCenter = [&](int bin, float& fx, float& fz) {
-        switch (bin) {
-            case 0: fx = ox + 1.f; fz = oz + 0.5f; break;
-            case 3: fx = ox;       fz = oz + 0.5f; break;
-            case 2: fx = ox + 0.5f; fz = oz + 1.f; break;
-            case 5: fx = ox + 0.5f; fz = oz;       break;
-            default: fx = ox + 0.5f; fz = oz + 0.5f; break;
-        }
-    };
-    float cfx, cfz, ofx, ofz;
-    faceCenter(panelBin, cfx, cfz);
-    faceCenter(openBin, ofx, ofz);
-    float dx = ofx - cfx, dz = ofz - cfz;
-    float len = std::sqrt(dx * dx + dz * dz);
-    if (len > 1e-4f) { dx /= len; dz /= len; }
-    // Start at panel mid-edge, extend strip into swing direction
-    ox0 = cfx; oz0 = cfz;
-    ox1 = cfx + dx * strip; oz1 = cfz + dz * strip;
-    // Strip as a thin vertical “bar” outline at y mid-low
-    float sy0 = oy + 0.05f, sy1 = oy + 0.25f;
-    float hw = 0.03f;
-    // Perpendicular to strip for width
-    float px = -dz * hw, pz = dx * hw;
-    set(8,  ox0 + px, sy0, oz0 + pz);
-    set(9,  ox0 - px, sy0, oz0 - pz);
-    set(10, ox1 - px, sy0, oz1 - pz);
-    set(11, ox1 + px, sy0, oz1 + pz);
-    set(12, ox0 + px, sy1, oz0 + pz);
-    set(13, ox0 - px, sy1, oz0 - pz);
-    set(14, ox1 - px, sy1, oz1 - pz);
-    set(15, ox1 + px, sy1, oz1 + pz);
-
-    static const uint16_t idx[] = {
-        // panel box 12 edges
-        0,1, 1,2, 2,3, 3,0, 4,5, 5,6, 6,7, 7,4, 0,4, 1,5, 2,6, 3,7,
-        // strip box
-        8,9, 9,10, 10,11, 11,8, 12,13, 13,14, 14,15, 15,12, 8,12, 9,13, 10,14, 11,15
-    };
+    float tx = 0.f, tz = 0.f;
+    const float half = 0.025f;
+    if (face == 0 || face == 3) { tz = half; }
+    else { tx = half; }
+    set(0, ax0 - tx, ay0, az0 - tz);
+    set(1, ax0 + tx, ay0, az0 + tz);
+    set(2, ax1 + tx, ay1, az1 + tz);
+    set(3, ax1 - tx, ay1, az1 - tz);
+    static const uint16_t idx[8] = {0,1, 1,2, 2,3, 3,0};
 #if defined(__ANDROID__)
 #ifndef GL_LINES
 #define GL_LINES 0x0001
 #endif
     glDisable(GL_TEXTURE_2D);
-    DrawPrimitive(GL_LINES, v, idx, (int)(sizeof(idx) / sizeof(idx[0])), 0);
+    DrawPrimitive(GL_LINES, v, idx, 8, 0);
     glEnable(GL_TEXTURE_2D);
 #else
     (void)v; (void)idx;

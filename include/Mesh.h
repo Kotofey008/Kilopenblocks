@@ -114,6 +114,7 @@ void DrawPrimitive(unsigned int mode, const PCT1Vertex* verts, const uint16_t* i
 // then DrawPrimitive lines. face arg: binary 0..5 draws optional face emphasis
 // (jumptable); >=6 or -1 draws full box only. color is AABBGGRR packed (GLES).
 void DrawCursor(GridData& grid, int cellIndex, int unusedHitFlags, int face, uint32_t color);
-// Door place preview: thin panel wire + open-direction strip (hinge side indicator).
-void DrawDoorPlacePreview(GridData& grid, int placeCellIndex, unsigned short doorState,
-                          uint32_t color);
+// Small hinge/open-side strip on the existing hit-box frame of the looked-at face.
+// hingeRight: true → strip on the "right" vertical edge of that face (from outside).
+void DrawDoorHingeIndicator(GridData& grid, int cellIndex, int face, bool hingeRight,
+                            uint32_t color);

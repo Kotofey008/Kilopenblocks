@@ -611,21 +611,18 @@ void GLApplication::RenderWorld() {
         if (hit.cellIndex >= 0) {
             uint32_t col = game_.GetPlayerSet().GetCursorColor();
             DrawCursor(game_.GetGrid(), hit.cellIndex, 0, hit.face, col);
-            // Door place preview: panel on near face + open-direction strip
+            // Door: small hinge/open strip on the *existing* hit-box frame only
             unsigned char sel = game_.GetSelectedBlockType();
             const Material* sm = game_.GetGrid().GetMaterial((int)sel);
             if (sm && sm->prop01() == 7 && sel != 0) {
-                int addIdx = -1;
-                unsigned char face = 0;
-                unsigned char placeType = sel;
-                if (game_.GetGrid().GetAddingPosition(hit, sel, addIdx, face, &placeType)
-                    && addIdx >= 0) {
-                    Vector look(0, 0, 1);
-                    if (EntityPlayer* lp = game_.GetPlayerSet().GetLocalPlayer())
-                        look = lp->GetLookDirection();
-                    unsigned short st = game_.GetGrid().ConfigureState(hit, placeType, look);
-                    DrawDoorPlacePreview(game_.GetGrid(), addIdx, st, col);
-                }
+                Vector look(0, 0, 1);
+                if (EntityPlayer* lp = game_.GetPlayerSet().GetLocalPlayer())
+                    look = lp->GetLookDirection();
+                unsigned short st = game_.GetGrid().ConfigureState(hit, sel, look);
+                // bit4 = hinge; map to "right edge of looked-at face" for the strip
+                bool hingeRight = (st & 4) != 0;
+                DrawDoorHingeIndicator(game_.GetGrid(), hit.cellIndex, hit.face,
+                                       hingeRight, col);
             }
         }
     }
