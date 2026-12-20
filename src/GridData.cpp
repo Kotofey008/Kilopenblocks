@@ -2539,10 +2539,11 @@ const uint8_t kSlope149060[16] = {255, 255, 255, 255, 0, 0, 0, 0,
 const uint8_t kSlope149070[16] = {135, 0, 225, 255, 30, 0, 120, 255,
                                   255, 0, 0, 255, 0, 0, 0, 0};
 
-inline uint8_t SideFlowHoriz(const Material& m, uint16_t st, int rotOpen,
+// kiloblocks GridDataFlow::SideFlow — type selects flags byte:
+//   FLOW_LIGHT (0) → lightFlags (FTL), FLOW_WATER (1) → flowFlags (FTW)
+inline uint8_t SideFlowHoriz(const Material& m, uint16_t st, uint8_t f, int rotOpen,
                              const uint8_t* stairs, const uint8_t* door,
                              const uint8_t* roof, const uint8_t* slope) {
-    const uint8_t f = m.flowFlags(); // FTW — water for all axes
     if (f & 1) {
         if (!(f & 8)) return 0xff;
         switch (m.prop01()) { // BMT / meshType
@@ -2563,8 +2564,7 @@ inline uint8_t SideFlowHoriz(const Material& m, uint16_t st, int rotOpen,
     return ((st & 3) == rotOpen) ? (uint8_t)0xff : (uint8_t)0;
 }
 
-inline uint8_t SideFlowYP(const Material& m, uint16_t st) {
-    const uint8_t f = m.flowFlags();
+inline uint8_t SideFlowYP(const Material& m, uint16_t st, uint8_t f) {
     if (!(f & 1)) return (f & 2) ? 0xff : 0;
     if (!(f & 8)) return 0xff;
     switch (m.prop01()) {
@@ -2578,8 +2578,7 @@ inline uint8_t SideFlowYP(const Material& m, uint16_t st) {
     }
 }
 
-inline uint8_t SideFlowYN(const Material& m, uint16_t st) {
-    const uint8_t f = m.flowFlags();
+inline uint8_t SideFlowYN(const Material& m, uint16_t st, uint8_t f) {
     if (!(f & 1)) return (f & 2) ? 0xff : 0;
     if (!(f & 8)) return 0xff;
     switch (m.prop01()) {
@@ -2592,6 +2591,26 @@ inline uint8_t SideFlowYN(const Material& m, uint16_t st) {
     default: return 0xff;
     }
 }
+
+inline int FlowDispatch(const Material& mat, uint16_t st, uint8_t flags,
+                        GridData::FlowType flow) {
+    switch (flow) {
+    case GridData::FlowXP:
+        return (int)SideFlowHoriz(mat, st, flags, 3, kStairsXP, kDoorXP, kRoofXP, kSlope149070);
+    case GridData::FlowXN:
+        return (int)SideFlowHoriz(mat, st, flags, 1, kStairsXN, kDoorXN, kRoofXN, kSlope149040);
+    case GridData::FlowZP:
+        return (int)SideFlowHoriz(mat, st, flags, 0, kStairsZP, kDoorZP, kRoofZP, kSlope149050);
+    case GridData::FlowZN:
+        return (int)SideFlowHoriz(mat, st, flags, 2, kStairsZN, kDoorZN, kRoofZN, kSlope149020);
+    case GridData::FlowYP:
+        return (int)SideFlowYP(mat, st, flags);
+    case GridData::FlowYN:
+        return (int)SideFlowYN(mat, st, flags);
+    default:
+        return 0;
+    }
+}
 } // namespace
 
 int GridData::IsFlowAllowed(int cellIndex, FlowType flow) const {
@@ -2600,26 +2619,26 @@ int GridData::IsFlowAllowed(int cellIndex, FlowType flow) const {
     unsigned short st = (cellIndex < (int)cellStates.size()) ? cellStates[cellIndex] : 0;
     if (!materials.empty() && t < materials.size()) {
         const Material& mat = materials[t];
-        switch (flow) {
-        case FlowXP:
-            return (int)SideFlowHoriz(mat, st, 3, kStairsXP, kDoorXP, kRoofXP, kSlope149070);
-        case FlowXN:
-            return (int)SideFlowHoriz(mat, st, 1, kStairsXN, kDoorXN, kRoofXN, kSlope149040);
-        case FlowZP:
-            return (int)SideFlowHoriz(mat, st, 0, kStairsZP, kDoorZP, kRoofZP, kSlope149050);
-        case FlowZN:
-            return (int)SideFlowHoriz(mat, st, 2, kStairsZN, kDoorZN, kRoofZN, kSlope149020);
-        case FlowYP:
-            return (int)SideFlowYP(mat, st);
-        case FlowYN:
-            return (int)SideFlowYN(mat, st);
-        default:
-            return 0;
-        }
+        return FlowDispatch(mat, st, mat.flowFlags(), flow); // FTW — liquids
     }
-    // No materials: air / leaves / glass / plants pass
     if (t == 0 || t == 11) return 0xff;
     if (t == 10 || t == 20 || t == 17 || t == 18) return 0xff;
+    if (t == 12 || t == 13 || t == 14) return 0xff;
+    return 0;
+}
+
+int GridData::IsLightFlowAllowed(int cellIndex, FlowType flow) const {
+    if (cellIndex < 0 || cellIndex >= (int)cellTypes.size()) return 0;
+    unsigned char t = cellTypes[cellIndex];
+    unsigned short st = (cellIndex < (int)cellStates.size()) ? cellStates[cellIndex] : 0;
+    if (t == 0) return 0xff; // air / pure liquid cell — light always through
+    if (!materials.empty() && t < materials.size()) {
+        const Material& mat = materials[t];
+        // lightFlags==0 → fully opaque (all faces closed) — matches kiloblocks
+        return FlowDispatch(mat, st, mat.lightFlags(), flow); // FTL
+    }
+    // No materials table: conservative pass for known non-solids
+    if (t == 11 || t == 10 || t == 20 || t == 17 || t == 18) return 0xff;
     if (t == 12 || t == 13 || t == 14) return 0xff;
     return 0;
 }

@@ -21,42 +21,39 @@ int LightRules::SignedL(const Material* m) {
 }
 
 int LightRules::Opacity(const GridData& grid, unsigned char type, unsigned short state) {
-    // World liquids are type 0 + state (same as binary/kiloblocks).
-    // Water absorbs (op 2); lava is a light source — no absorption penalty here
-    // (emission is applied in EmissionAt). Waterlogged solids still use mat path.
+    // BFS absorption step. Opaque cells use op>=15 and are skipped entirely.
+    // Driven by FTL lightFlags + Material L (not MBI/col binary wall).
     if (type == 0) {
         if ((state & GridData::STATE_BIT_2000) != 0) return 2; // water
-        // pure lava or air
-        return 0;
+        return 0; // air / pure lava (lava emits separately)
     }
     const Material* m = grid.GetMaterial((int)type);
     if (!m) return 15;
-    int L = SignedL(m);
-    uint8_t mbi = m->prop02();
-    uint8_t cls = m->prop01(); // BMT
-    // kiloblocks lightFlags (blocks.txt FTL → Material +0x1b):
-    //   bit0 = light passes  bit1 = source  bit2 = face emits  bit3 = partial
-    // Binary uses IsFlowAllowed(*, FLOW_LIGHT) with lightFlags; our LightMap is a
-    // scalar BFS, so FTL must drive opacity. Old code ignored FTL and returned 15
-    // for every Col=1 cell → slabs/stairs/doors/fences cast solid column shadows.
     uint8_t lf = m->lightFlags(); // FTL
-    // bit0 = light passes: treat as air for falloff (BFS subtracts 1 per cell).
-    // Returning 1 here made every FTL-pass cell cost 2 effective levels
-    // (neighbor step + soft op) → L=15 died by ~radius 7–8.
-    if ((lf & 1) != 0)
-        return 0;
-    if (L > 0) return 0; // emitters do not occlude
+    int L = SignedL(m);
+    uint8_t cls = m->prop01();
+
+    // Decorative non-solids never wall light even if flags missing.
+    if (cls == 1 || cls == 2 || cls == 3 || cls == 4)
+        return (L < 0) ? LightPack::Clamp15(-L) : 0;
+
+    if (lf == 0)
+        return 15; // fully opaque solid
+    if (L > 0)
+        return 0; // emitters
     if (L < 0) {
-        // Negative L = absorb (leaves/water in materials table)
         int absL = -L;
         if (absL < 1) absL = 1;
         if (absL > 15) absL = 15;
         return absL;
     }
-    if (cls == 1 || cls == 2 || cls == 3 || cls == 4) return 0;
-    if (!m->col()) return 0;
-    if (mbi == 1 || mbi == 2) return 0;
-    return 15;
+    // lightFlags != 0, L == 0: directional occlusion via IsLightFlowAllowed;
+    // BFS only applies mild attenuation for partial geometry.
+    if ((lf & 8) != 0)
+        return 1;
+    if ((lf & 1) != 0)
+        return 0;
+    return 1;
 }
 
 int LightRules::OpacityAt(const GridData& grid, int wx, int wy, int wz) {
@@ -78,15 +75,36 @@ int LightRules::EmissionAt(const GridData& grid, int wx, int wy, int wz) {
     int cidx = grid.CoordToIndex(wx, wy, wz);
     if (cidx < 0) return 0;
     unsigned short st = (cidx < (int)grid.cellStates.size()) ? grid.cellStates[cidx] : 0;
-    // kiloblocks GridDataLight: lava state → value 0xff (block light 15)
-    // Applies to pure lava (type 0) and lavalogged solids alike.
     if (GridData::IsLavaFluidState(st))
         return 15;
     return Emission(grid, grid.cellTypes[cidx]);
 }
 
 bool LightRules::BlocksSkyHeight(const GridData& grid, unsigned char type, unsigned short state) {
-    return Opacity(grid, type, state) >= 15;
+    // Fallback without cell index: opaque FTL only.
+    if (type == 0) return false;
+    const Material* m = grid.GetMaterial((int)type);
+    if (!m) return true;
+    if (m->lightFlags() == 0) return true;
+    (void)state;
+    return false;
+}
+
+bool LightRules::BlocksSkyAt(const GridData& grid, int cellIndex) {
+    // kiloblocks UpdateSunRays stop:
+    //   type != 0 && (!IsFlowAllowedYN(FLOW_LIGHT) || !IsFlowAllowedYP(FLOW_LIGHT))
+    if (cellIndex < 0 || cellIndex >= (int)grid.cellTypes.size()) return false;
+    if (grid.cellTypes[cellIndex] == 0) return false;
+    int yn = grid.IsLightFlowAllowed(cellIndex, GridData::FlowYN);
+    int yp = grid.IsLightFlowAllowed(cellIndex, GridData::FlowYP);
+    return (yn == 0) || (yp == 0);
+}
+
+bool LightRules::LightCanCross(const GridData& grid, int fromIdx, int toIdx,
+                               GridData::FlowType outF, GridData::FlowType inF) {
+    if (fromIdx < 0 || toIdx < 0) return false;
+    return (grid.IsLightFlowAllowed(fromIdx, outF) &
+            grid.IsLightFlowAllowed(toIdx, inF)) != 0;
 }
 
 // =============================================================================
@@ -315,10 +333,8 @@ void LightMap::RecalcHeightColumn(GridData& grid, int lx, int lz) {
     while (y > 0) {
         int wx = lx + ox_, wy = (y - 1) + oy_, wz = lz + oz_;
         int cidx = grid.CoordToIndex(wx, wy, wz);
-        unsigned char t = (cidx >= 0) ? grid.cellTypes[cidx] : 0;
-        unsigned short st = (cidx >= 0 && cidx < (int)grid.cellStates.size())
-                                ? grid.cellStates[cidx] : 0;
-        if (LightRules::BlocksSkyHeight(grid, t, st))
+        // Directional vertical light flow (slabs/stairs/doors) — not Opacity>=15.
+        if (cidx >= 0 && LightRules::BlocksSkyAt(grid, cidx))
             break;
         --y;
     }
@@ -468,6 +484,15 @@ int LightMap::RunUpdate(GridData& grid, const LightUpdateBox& box, int cellBudge
             int x = (idx % sizeX_) + ox_;
             int y = ((idx / sizeX_) % sizeY_) + oy_;
             int z = (idx / (sizeX_ * sizeY_)) + oz_;
+            static const GridData::FlowType kOutF[6] = {
+                GridData::FlowXP, GridData::FlowXN, GridData::FlowYP,
+                GridData::FlowYN, GridData::FlowZP, GridData::FlowZN
+            };
+            static const GridData::FlowType kInF[6] = {
+                GridData::FlowXN, GridData::FlowXP, GridData::FlowYN,
+                GridData::FlowYP, GridData::FlowZN, GridData::FlowZP
+            };
+            int fromIdx = grid.CoordToIndex(x, y, z);
             for (int d = 0; d < 6; ++d) {
                 int nx = x + dx[d], ny = y + dy[d], nz = z + dz[d];
                 // Allow one cell past box so light reaches tunnel just outside AABB
@@ -476,6 +501,9 @@ int LightMap::RunUpdate(GridData& grid, const LightUpdateBox& box, int cellBudge
                 if (nz < box.z0 - 1 || nz > box.z1 + 1) continue;
                 int ni = Index(nx, ny, nz);
                 if (ni < 0) continue;
+                int toIdx = grid.CoordToIndex(nx, ny, nz);
+                if (!LightRules::LightCanCross(grid, fromIdx, toIdx, kOutF[d], kInF[d]))
+                    continue;
                 int op = LightRules::OpacityAt(grid, nx, ny, nz);
                 if (op >= 15) continue;
                 int step = (op <= 0) ? 1 : op;
@@ -558,6 +586,15 @@ int LightMap::RunUpdate(GridData& grid, const LightUpdateBox& box, int cellBudge
         int x = (idx % sizeX_) + ox_;
         int y = ((idx / sizeX_) % sizeY_) + oy_;
         int z = (idx / (sizeX_ * sizeY_)) + oz_;
+        static const GridData::FlowType kOutF[6] = {
+            GridData::FlowXP, GridData::FlowXN, GridData::FlowYP,
+            GridData::FlowYN, GridData::FlowZP, GridData::FlowZN
+        };
+        static const GridData::FlowType kInF[6] = {
+            GridData::FlowXN, GridData::FlowXP, GridData::FlowYN,
+            GridData::FlowYP, GridData::FlowZN, GridData::FlowZP
+        };
+        int fromIdx = grid.CoordToIndex(x, y, z);
         for (int d = 0; d < 6; ++d) {
             int nx = x + dx[d], ny = y + dy[d], nz = z + dz[d];
             if (nx < box.x0 - 1 || nx > box.x1 + 1) continue;
@@ -565,9 +602,13 @@ int LightMap::RunUpdate(GridData& grid, const LightUpdateBox& box, int cellBudge
             if (nz < box.z0 - 1 || nz > box.z1 + 1) continue;
             int ni = Index(nx, ny, nz);
             if (ni < 0) continue;
+            int toIdx = grid.CoordToIndex(nx, ny, nz);
+            if (!LightRules::LightCanCross(grid, fromIdx, toIdx, kOutF[d], kInF[d]))
+                continue;
             int op = LightRules::OpacityAt(grid, nx, ny, nz);
             if (op >= 15) continue;
-            int nl = LightPack::SaturateSub(level, 1);
+            int step = (op <= 0) ? 1 : op;
+            int nl = LightPack::SaturateSub(level, step);
             int cur = LightPack::Block(data_[(size_t)ni]);
             if (nl > cur) {
                 SetBlock(nx, ny, nz, nl);

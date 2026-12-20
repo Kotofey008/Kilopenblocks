@@ -281,10 +281,12 @@ public:
     enum FlowType : int {
         FlowXP = 0, FlowXN = 1, FlowYP = 2, FlowYN = 3, FlowZP = 4, FlowZN = 5
     };
-    // IsFlowAllowed* @ 0x851a0 / 0x852c0 / 0x85380 / 0x854a0 / 0x85cb0 / 0x86370
-    // Returns 0 (blocked) or 0x0f (allowed) per recovered arithmetic; other values rare.
-    // permByte = materials[type].bytes[0x1b + flowType]; without full table, uses type heuristics.
+    // IsFlowAllowed* @ 0x851a0… — water/liquid uses FTW (flowFlags).
+    // Returns 0 (blocked) or open mask (0xff / partial nibble); callers use bitwise &.
     int IsFlowAllowed(int cellIndex, FlowType flow) const;
+    // kiloblocks FLOW_LIGHT path: same geometry tables as water, but flags = FTL (lightFlags).
+    // lightFlags==0 → opaque (no light through any face). Used by sky height + light BFS.
+    int IsLightFlowAllowed(int cellIndex, FlowType flow) const;
 
     static int MinWaterHeight(unsigned char matProp01, unsigned char matProp03, unsigned short state);
     static int MaxWaterHeight(unsigned char matProp01, unsigned char matProp03, unsigned short state);

@@ -44,11 +44,19 @@ namespace LightPack {
 
 namespace LightRules {
     int SignedL(const Material* m);
+    // Soft absorption for BFS step (0=air-like, 1..14 absorb, 15=opaque wall).
+    // Driven by FTL lightFlags + Material L, not the old MBI/col binary.
     int Opacity(const GridData& grid, unsigned char type, unsigned short state);
     int OpacityAt(const GridData& grid, int wx, int wy, int wz);
     int Emission(const GridData& grid, unsigned char type);
     int EmissionAt(const GridData& grid, int wx, int wy, int wz);
+    // Column sky occluder: true when vertical light cannot pass the cell
+    // (kiloblocks sunTop stop via !IsFlowAllowedYN/YP FLOW_LIGHT).
     bool BlocksSkyHeight(const GridData& grid, unsigned char type, unsigned short state);
+    bool BlocksSkyAt(const GridData& grid, int cellIndex);
+    // Face coupling for sky/block BFS (mutual light flow on the shared face).
+    bool LightCanCross(const GridData& grid, int fromIdx, int toIdx,
+                       GridData::FlowType outF, GridData::FlowType inF);
 }
 
 // NeoMCPE LightLayer adapted
