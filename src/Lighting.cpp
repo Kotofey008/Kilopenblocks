@@ -460,11 +460,13 @@ int LightMap::RunUpdate(GridData& grid, const LightUpdateBox& box, int cellBudge
                     int old = LightPack::Sky(data_[(size_t)i]);
                     int next;
                     if (op >= 15)
-                        next = 0;
+                        next = 0; // opaque cell itself
                     else if (IsSkyLit(x, y, z))
-                        next = 15;
+                        next = 15; // direct sun shaft
                     else
-                        next = old; // will be raised/lowered by BFS
+                        // Under/ beside occluders: start dark; BFS fills from
+                        // openings with −1/step — enclosure darkens recursively.
+                        next = 0;
                     if (next != old) {
                         SetSky(x, y, z, next);
                         grid.MarkRegionDirty(x, y, z);
@@ -654,41 +656,86 @@ int LightMap::ProcessLightQueue(GridData& grid, int maxCells) {
 // Immediate full-column sky (init only)
 // =============================================================================
 void LightMap::PropagateSky(GridData& grid, int lx0, int lx1, int ly0, int ly1, int lz0, int lz1) {
-    (void)ly0; (void)ly1;
+    // kiloblocks-style sky:
+    //  1) Direct sun only in open columns above first vertical occluder (heightmap).
+    //  2) Opaque cells store sky=0 but do NOT wipe the rest of the column.
+    //  3) Full BFS: each air step sky = max(neighbors)−1 (via SaturateSub level,1).
+    //     Surrounded cells only receive light along air paths → recursively darker
+    //     (cave / room enclosure), matching original "4-side" darkening cascade.
+    if (ly0 < 0) ly0 = 0;
+    if (ly1 > sizeY_) ly1 = sizeY_;
     if (lx0 < 0) lx0 = 0;
     if (lz0 < 0) lz0 = 0;
     if (lx1 > sizeX_) lx1 = sizeX_;
     if (lz1 > sizeZ_) lz1 = sizeZ_;
-    if (lx0 >= lx1 || lz0 >= lz1) return;
+    if (lx0 >= lx1 || lz0 >= lz1 || ly0 >= ly1) return;
 
+    static const int dx[6] = {1,-1,0,0,0,0};
+    static const int dy[6] = {0,0,1,-1,0,0};
+    static const int dz[6] = {0,0,0,0,1,-1};
+    static const GridData::FlowType kOutF[6] = {
+        GridData::FlowXP, GridData::FlowXN, GridData::FlowYP,
+        GridData::FlowYN, GridData::FlowZP, GridData::FlowZN
+    };
+    static const GridData::FlowType kInF[6] = {
+        GridData::FlowXN, GridData::FlowXP, GridData::FlowYN,
+        GridData::FlowYP, GridData::FlowZN, GridData::FlowZP
+    };
+
+    // --- Phase 1: heightmap + direct sun seed (no column wipe) ---
+    std::queue<int> q;
     for (int z = lz0; z < lz1; ++z) {
         for (int x = lx0; x < lx1; ++x) {
             RecalcHeightColumn(grid, x, z);
-            int br = 15;
-            for (int y = sizeY_ - 1; y >= 0; --y) {
+            for (int y = ly0; y < ly1; ++y) {
                 int idx = x + sizeX_ * (y + sizeY_ * z);
                 int wx = x + ox_, wy = y + oy_, wz = z + oz_;
-                int op = LightRules::OpacityAt(grid, wx, wy, wz);
-                if (op < 0) op = 0;
                 int blk = LightPack::Block(data_[(size_t)idx]);
-                if (op >= 15) {
-                    for (int yy = y; yy >= 0; --yy) {
-                        int i2 = x + sizeX_ * (yy + sizeY_ * z);
-                        int b2 = LightPack::Block(data_[(size_t)i2]);
-                        data_[(size_t)i2] = LightPack::Make(0, b2);
-                    }
-                    break;
-                }
-                br = LightPack::SaturateSub(br, op);
-                data_[(size_t)idx] = LightPack::Make(br, blk);
-                if (br == 0) {
-                    for (int yy = y - 1; yy >= 0; --yy) {
-                        int i2 = x + sizeX_ * (yy + sizeY_ * z);
-                        int b2 = LightPack::Block(data_[(size_t)i2]);
-                        data_[(size_t)i2] = LightPack::Make(0, b2);
-                    }
-                    break;
-                }
+                int op = LightRules::OpacityAt(grid, wx, wy, wz);
+                int sky;
+                if (op >= 15)
+                    sky = 0; // solid cell
+                else if (IsSkyLit(wx, wy, wz))
+                    sky = 15; // open to sky
+                else
+                    sky = 0; // under/behind occluder — BFS fills from sides
+                data_[(size_t)idx] = LightPack::Make(sky, blk);
+                if (sky > 0)
+                    q.push(idx);
+            }
+        }
+    }
+
+    // --- Phase 2: unbounded BFS (init / column rebuild must finish) ---
+    while (!q.empty()) {
+        int idx = q.front();
+        q.pop();
+        int level = LightPack::Sky(data_[(size_t)idx]);
+        if (level <= 1) continue;
+        int x = (idx % sizeX_) + ox_;
+        int y = ((idx / sizeX_) % sizeY_) + oy_;
+        int z = (idx / (sizeX_ * sizeY_)) + oz_;
+        int fromIdx = grid.CoordToIndex(x, y, z);
+        for (int d = 0; d < 6; ++d) {
+            int nx = x + dx[d], ny = y + dy[d], nz = z + dz[d];
+            int ni = Index(nx, ny, nz);
+            if (ni < 0) continue;
+            // stay inside requested local window (world → local already in Index)
+            int lx = nx - ox_, ly = ny - oy_, lz = nz - oz_;
+            if (lx < lx0 || lx >= lx1 || ly < ly0 || ly >= ly1 || lz < lz0 || lz >= lz1)
+                continue;
+            int toIdx = grid.CoordToIndex(nx, ny, nz);
+            if (!LightRules::LightCanCross(grid, fromIdx, toIdx, kOutF[d], kInF[d]))
+                continue;
+            int op = LightRules::OpacityAt(grid, nx, ny, nz);
+            if (op >= 15) continue;
+            int step = (op <= 0) ? 1 : op;
+            int nl = LightPack::SaturateSub(level, step);
+            int cur = LightPack::Sky(data_[(size_t)ni]);
+            if (nl > cur) {
+                int blk = LightPack::Block(data_[(size_t)ni]);
+                data_[(size_t)ni] = LightPack::Make(nl, blk);
+                q.push(ni);
             }
         }
     }
