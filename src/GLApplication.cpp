@@ -471,14 +471,14 @@ void GLApplication::RenderWorld() {
             }
         }
 
-        // --- Sun / Moon (textured billboards, camera-facing) ---
+        // --- Sun / Moon: sky-frame quads (not camera billboards); binary GL_ONE/ONE ---
         MeshBuffer sunM, moonM;
         skyBox_.BuildSunMoonMeshes(eye, right, up, 120.f, sunM, moonM);
         glEnable(GL_TEXTURE_2D);
         glTexEnvf(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
         glColor4f(1.f, 1.f, 1.f, 1.f);
         glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glBlendFunc(GL_ONE, GL_ONE);
         if (sunM.IndexCount() > 0) {
             skyBox_.SunTexture().Bind();
             DrawPrimitive(0x0004, sunM.Vertices().data(), sunM.Indices().data(), sunM.IndexCount(), 0);

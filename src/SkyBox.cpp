@@ -180,64 +180,65 @@ void SkyBox::UpdateSkyMesh() {
     }
 }
 
-void SkyBox::BuildSunMoonMeshes(const Vector& eye, const Vector& right, const Vector& up,
-                                float dist, MeshBuffer& sunMesh, MeshBuffer& moonMesh) {
-    auto billboard = [&](MeshBuffer& mb, Vector dir, float scale) {
-        mb.Clear();
-        float len = std::sqrt(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
-        if (len < 1e-4f) return;
-        dir.x /= len; dir.y /= len; dir.z /= len;
-        if (dir.y < -0.02f) return;
-        float d = dist > 1.f ? dist : 120.f;
-        Vector c(eye.x + dir.x * d, eye.y + dir.y * d, eye.z + dir.z * d);
-        float h = scale * skyObjectScale_ * 0.5f;
+void SkyBox::BuildSunMoonMeshes(const Vector& eye, const Vector& /*right*/, const Vector& /*up*/,
+                                float /*dist*/, MeshBuffer& sunMesh, MeshBuffer& moonMesh) {
+    // Binary / kiloblocks: sun and moon are NOT camera billboards.
+    // Local sky frame: sun quad in XY at z = −16, moon at z = +16.
+    // Whole frame is rotated about X by angle = 2π·t + π/2, then translated to eye.
+    // Face normal stays in the orbital YZ plane — the disc does not yaw toward the camera.
+    sunMesh.Clear();
+    moonMesh.Clear();
 
-        // Screen-aligned billboard facing camera: axes = camera right/up projected
-        // onto plane perpendicular to (center - eye) ≈ dir.
-        Vector zaxis(dir.x, dir.y, dir.z); // from eye to body
-        Vector r = right;
-        // Remove component along z so sprite stays centered on the ray
-        float dot = r.x * zaxis.x + r.y * zaxis.y + r.z * zaxis.z;
-        r.x -= dot * zaxis.x; r.y -= dot * zaxis.y; r.z -= dot * zaxis.z;
-        float rl = std::sqrt(r.x * r.x + r.y * r.y + r.z * r.z);
-        Vector u = up;
-        float dotu = u.x * zaxis.x + u.y * zaxis.y + u.z * zaxis.z;
-        u.x -= dotu * zaxis.x; u.y -= dotu * zaxis.y; u.z -= dotu * zaxis.z;
-        float ul = std::sqrt(u.x * u.x + u.y * u.y + u.z * u.z);
-        if (rl < 1e-4f || ul < 1e-4f) {
-            Vector tmp = (std::fabs(zaxis.y) < 0.99f) ? Vector(0.f, 1.f, 0.f) : Vector(1.f, 0.f, 0.f);
-            r = Vector(tmp.y * zaxis.z - tmp.z * zaxis.y,
-                       tmp.z * zaxis.x - tmp.x * zaxis.z,
-                       tmp.x * zaxis.y - tmp.y * zaxis.x);
-            rl = std::sqrt(r.x * r.x + r.y * r.y + r.z * r.z);
-            if (rl < 1e-4f) return;
-            r.x /= rl; r.y /= rl; r.z /= rl;
-            u = Vector(zaxis.y * r.z - zaxis.z * r.y,
-                       zaxis.z * r.x - zaxis.x * r.z,
-                       zaxis.x * r.y - zaxis.y * r.x);
-            ul = std::sqrt(u.x * u.x + u.y * u.y + u.z * u.z);
-            if (ul < 1e-4f) return;
-            u.x /= ul; u.y /= ul; u.z /= ul;
-        } else {
-            r.x /= rl; r.y /= rl; r.z /= rl;
-            u.x /= ul; u.y /= ul; u.z /= ul;
-        }
+    const float angle = timeOfDay_ * kTwoPi + kHalfPi;
+    const float ca = std::cos(angle);
+    const float sa = std::sin(angle);
+    // Same X-rotation as kiloblocks matrix (y' = c·y + s·z, z' = −s·y + c·z).
+    auto rotX = [&](float x, float y, float z, float& ox, float& oy, float& oz) {
+        ox = x;
+        oy = ca * y + sa * z;
+        oz = -sa * y + ca * z;
+    };
 
-        uint32_t col = 0xFFFFFFFFu;
-        Vector p0(c.x - r.x * h - u.x * h, c.y - r.y * h - u.y * h, c.z - r.z * h - u.z * h);
-        Vector p1(c.x - r.x * h + u.x * h, c.y - r.y * h + u.y * h, c.z - r.z * h + u.z * h);
-        Vector p2(c.x + r.x * h + u.x * h, c.y + r.y * h + u.y * h, c.z + r.z * h + u.z * h);
-        Vector p3(c.x + r.x * h - u.x * h, c.y + r.y * h - u.y * h, c.z + r.z * h - u.z * h);
-        PCT1Vertex v[4] = {
-            {p0.x, p0.y, p0.z, col, 0.f, 1.f},
-            {p1.x, p1.y, p1.z, col, 0.f, 0.f},
-            {p2.x, p2.y, p2.z, col, 1.f, 0.f},
-            {p3.x, p3.y, p3.z, col, 1.f, 1.f},
+    auto emitBody = [&](MeshBuffer& mb, float scale, float localZ, float intensity) {
+        if (intensity <= 0.02f) return;
+        const float r = scale;
+        // binary: corners (−r,−r,z), (r,−r,z), (r,r,z), (−r,r,z)  with r2 = r
+        const float local[4][3] = {
+            {-r, -r, localZ},
+            { r, -r, localZ},
+            { r,  r, localZ},
+            {-r,  r, localZ},
         };
+        // Grey modulated by day/night factor (binary DrawQuad grey | grey<<8 | grey<<16).
+        float f = intensity * 255.f;
+        if (f < 0.f) f = 0.f;
+        if (f > 255.f) f = 255.f;
+        const uint32_t g = (uint32_t)(f + 0.5f);
+        const uint32_t col = 0xFF000000u | (g << 16) | (g << 8) | g; // AABBGGRR
+
+        PCT1Vertex v[4];
+        for (int i = 0; i < 4; ++i) {
+            float ox, oy, oz;
+            rotX(local[i][0], local[i][1], local[i][2], ox, oy, oz);
+            // Binary local units are sky-object scale; −16 ≈ one "sky radius" unit.
+            // Match visual distance to prior path by scaling with skyObjectScale_/16.
+            const float k = (skyObjectScale_ > 0.1f) ? (skyObjectScale_ / 16.f) : 1.f;
+            v[i].x = eye.x + ox * k;
+            v[i].y = eye.y + oy * k;
+            v[i].z = eye.z + oz * k;
+            v[i].color = col;
+        }
+        // UVs: binary quad order (−r,−r)→(r,−r)→(r,r)→(−r,r)
+        v[0].u = 0.f; v[0].v = 1.f;
+        v[1].u = 1.f; v[1].v = 1.f;
+        v[2].u = 1.f; v[2].v = 0.f;
+        v[3].u = 0.f; v[3].v = 0.f;
         mb.PushQuad(v);
     };
-    billboard(sunMesh, GetSunDirection(), sunScale_);
-    billboard(moonMesh, GetMoonDirection(), moonScale_);
+
+    // Sun only while dayFactor > 0; moon while night. Matches binary gates.
+    emitBody(sunMesh, sunScale_, -16.f, dayFactor_);
+    emitBody(moonMesh, moonScale_, 16.f, 1.f - dayFactor_);
 }
 
 void SkyBox::EnsureStarsMesh() {
@@ -316,8 +317,11 @@ void SkyBox::EnsureStarsMesh() {
         state = skyLcg(u + s);
         const float rsz = (float)rand15(state) / 32767.f;
         const float size = (1.f - rsz) * starMinScale + rsz * starMaxScale;
-        // binary-ish warm greys (AABBGGRR in our Pack is different — use ARGB we pack as ABGR via color field)
-        const uint32_t col = (size <= starMinScale * 1.5f) ? 0xFF4F5971u : 0xFF7F8AA6u;
+        // Exact kiloblocks constants (0xAABBGGRR, R in low byte):
+        //   small: 0xff71594f → R=0x4f G=0x59 B=0x71  (muted slate)
+        //   large: 0xffa68a7f → R=0x7f G=0x8a B=0xa6
+        // Previous channel swap (0xFF4F5971) made stars far too bright/cyan.
+        const uint32_t col = (size <= starMinScale * 1.5f) ? 0xFF71594Fu : 0xFFA68A7Fu;
 
         const float ca = std::cos(spin), sa = std::sin(spin);
         const float ct = std::cos(e.theta), st = std::sin(e.theta);
