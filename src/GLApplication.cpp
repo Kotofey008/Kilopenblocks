@@ -567,24 +567,35 @@ void GLApplication::RenderWorld() {
 #endif
 
 #if defined(__ANDROID__)
-    // Water (layers 3–4): translucent; animation is TextureEffect pixel update, not UV scroll.
+    // Water (layers 3 still / 4 flow): TextureEffect = rest ripple; flow also
+    // scrolls texture matrix V like kiloblocks (animMs * waterFlowSpeed).
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glDepthMask(GL_FALSE);
     glDisable(GL_CULL_FACE);
+#endif
+    if (waterTex_.GLId()) waterTex_.Bind();
+    else blocksAtlas_.Bind();
+#if defined(__ANDROID__)
     glMatrixMode(GL_TEXTURE);
     glLoadIdentity();
     glMatrixMode(GL_MODELVIEW);
 #endif
-    if (waterTex_.GLId()) waterTex_.Bind();
-    else blocksAtlas_.Bind();
-    drawLayer(3);
-    drawLayer(4);
+    drawLayer(3); // still: top of calm water + bottoms
+#if defined(__ANDROID__)
+    {
+        // Binary: SetTextureMatrix(1/128, 0.5, 0.5 - fmod(animMs*speed,1000)*0.001)
+        // Our verts already use 0..1 UV (kFlowUV baked), so only translate V.
+        float vo = game_.fluidAnim.waterOffsetV;
+        glMatrixMode(GL_TEXTURE);
+        glLoadIdentity();
+        glTranslatef(0.f, -vo, 0.f);
+        glMatrixMode(GL_MODELVIEW);
+    }
+#endif
+    drawLayer(4); // flow: sides always + flowing tops (kFlowUV orient + scroll)
 
 #if defined(__ANDROID__)
-    // Lava (layers 5–6): same face set as water. Internal faces already omitted
-    // by WaterNeedFace — do NOT enable GL_CULL_FACE (it dropped two opposite
-    // outer faces when winding disagreed with the current front-face mode).
     glMatrixMode(GL_TEXTURE);
     glLoadIdentity();
     glMatrixMode(GL_MODELVIEW);
@@ -596,9 +607,26 @@ void GLApplication::RenderWorld() {
 #endif
     if (lavaTex_.GLId()) lavaTex_.Bind();
     else blocksAtlas_.Bind();
+#if defined(__ANDROID__)
+    glMatrixMode(GL_TEXTURE);
+    glLoadIdentity();
+    glMatrixMode(GL_MODELVIEW);
+#endif
     drawLayer(5);
+#if defined(__ANDROID__)
+    {
+        float vo = game_.fluidAnim.lavaOffsetU; // reuse as V scroll for lava flow
+        glMatrixMode(GL_TEXTURE);
+        glLoadIdentity();
+        glTranslatef(0.f, -vo, 0.f);
+        glMatrixMode(GL_MODELVIEW);
+    }
+#endif
     drawLayer(6);
 #if defined(__ANDROID__)
+    glMatrixMode(GL_TEXTURE);
+    glLoadIdentity();
+    glMatrixMode(GL_MODELVIEW);
     glDepthMask(GL_TRUE);
     glDepthFunc(GL_LESS);
 #endif

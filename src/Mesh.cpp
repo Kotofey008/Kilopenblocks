@@ -1798,15 +1798,26 @@ void RegionMesher::Build(GridData& grid, int ox, int oy, int oz,
         }
 
         // 2) Liquid surface (pure fluid cell OR waterlogged host).
+        // kiloblocks AddWaterFace pass rules (water 3 still / 4 flow; lava 5/6):
+        //   default pass = flow (4/6)
+        //   top (YP): flowDir < 0 → still (3/5), else flow + kFlowUV[dir]
+        //   bottom (YN): always still (3/5)
+        //   sides: stay on flow pass — even for "still" sources (binary mixture)
         if (liquidType >= 0) {
             int flowDir = grid.GetWaterFlowDirection(wx, wy, wz);
-            bool still = (flowDir < 0);
-            int layer = (liquidType == 0) ? (still ? 3 : 4) : (still ? 5 : 6);
-            MeshBuffer& wdst = layers[layer];
+            const int stillL = (liquidType == 0) ? 3 : 5;
+            const int flowL  = (liquidType == 0) ? 4 : 6;
             float h = WaterHeightFrac(grid, wx, wy, wz);
             if (h > 0.f) {
                 for (int face = 0; face < 6; ++face) {
                     if (WaterNeedFace(grid, wx, wy, wz, face) == 0) continue;
+                    int layer = flowL;
+                    if (face == 2) { // our YP
+                        if (flowDir < 0) layer = stillL;
+                    } else if (face == 3) { // our YN
+                        layer = stillL;
+                    }
+                    MeshBuffer& wdst = layers[layer];
                     float u0 = 0.f, v0 = 0.f, u1 = 1.f, v1 = 1.f;
                     uint32_t col = (liquidType == 0) ? 0xA0FFFFFF : 0xE0FF6030;
                     if (lights) {

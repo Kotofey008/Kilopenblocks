@@ -228,11 +228,12 @@ void SkyBox::BuildSunMoonMeshes(const Vector& eye, const Vector& /*right*/, cons
             v[i].z = eye.z + oz * k;
             v[i].color = col;
         }
-        // UVs: binary quad order (−r,−r)→(r,−r)→(r,r)→(−r,r)
-        v[0].u = 0.f; v[0].v = 1.f;
-        v[1].u = 1.f; v[1].v = 1.f;
-        v[2].u = 1.f; v[2].v = 0.f;
-        v[3].u = 0.f; v[3].v = 0.f;
+        // Binary DrawQuad kUV = {0,0, 1,0, 1,1, 0,1} for corners
+        // (−r,−r)→(r,−r)→(r,r)→(−r,r). Prior mapping flipped V → vertical mirror.
+        v[0].u = 0.f; v[0].v = 0.f;
+        v[1].u = 1.f; v[1].v = 0.f;
+        v[2].u = 1.f; v[2].v = 1.f;
+        v[3].u = 0.f; v[3].v = 1.f;
         mb.PushQuad(v);
     };
 
