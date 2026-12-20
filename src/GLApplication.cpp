@@ -454,14 +454,14 @@ void GLApplication::RenderWorld() {
             }
         }
 
-        // --- Stars (untextured, vertex colors + alpha) ---
+        // --- Stars (vertex colors; binary uses additive SRC_ALPHA / ONE) ---
         if (skyBox_.StarsVisible()) {
             skyBox_.EnsureStarsMesh();
             const MeshBuffer& sm = skyBox_.StarsMesh();
             if (sm.IndexCount() > 0) {
                 glDisable(GL_TEXTURE_2D);
                 glEnable(GL_BLEND);
-                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE);
                 glMatrixMode(GL_MODELVIEW);
                 glPushMatrix();
                 glTranslatef(eye.x, eye.y, eye.z);

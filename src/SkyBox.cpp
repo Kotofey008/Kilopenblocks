@@ -90,15 +90,23 @@ void SkyBox::SetTimeOfDay(float t) {
 }
 
 Vector SkyBox::GetSunDirection() const {
-    float ang = timeOfDay_ * kTwoPi - kHalfPi;
-    float y = std::sin(ang);
-    float xz = std::cos(ang);
-    return Vector(xz * 0.3f, y, xz * 0.95f);
+    // Binary / kiloblocks SkyBox::Render3D:
+    //   angle = 2π·t + π/2
+    //   rotate about X; sun quad fixed at local (0,0,−16)
+    //   → world direction (0, −sin(angle), −cos(angle))
+    //     = (0, −cos(2πt), sin(2πt))
+    // Old code used (xz·0.3, sin(2πt−π/2), xz·0.95) which tilted the orbit
+    // out of the YZ plane → sun/moon looked shifted "counter-clockwise".
+    const float t = timeOfDay_;
+    const float c = std::cos(t * kTwoPi);
+    const float s = std::sin(t * kTwoPi);
+    return Vector(0.f, -c, s);
 }
 
 Vector SkyBox::GetMoonDirection() const {
-    Vector s = GetSunDirection();
-    return Vector(-s.x, -s.y, -s.z);
+    // Moon quad is at local +Z = opposite the sun (−Z).
+    Vector d = GetSunDirection();
+    return Vector(-d.x, -d.y, -d.z);
 }
 
 float SkyBox::GetSunIntensity() const {
@@ -240,53 +248,123 @@ void SkyBox::EnsureStarsMesh() {
     starOrder_.clear();
     if (numStars_ <= 0) return;
 
-    int seed = starsSeed_;
-    int s = seed;
-    s = ((s + 1) * (int)kLcgMul + (int)kLcgAdd) * (s + 1) + s;
-    s = (s * (int)kLcgMul + (int)kLcgAdd) * s + seed;
-    s = (s * (int)kLcgMul + (int)kLcgAdd) * s + seed;
-    s = (s * (int)kLcgMul + (int)kLcgAdd) * s + seed;
-    s = (s * (int)kLcgMul + (int)kLcgAdd) * s + seed;
-    s = seed + (s * (int)kLcgMul + (int)kLcgAdd) * s;
-    uint32_t state = (uint32_t)(s * (s * (int)kLcgMul + (int)kLcgAdd));
-    auto nextU = [&]() -> uint32_t { state = state * kLcgMul + kLcgAdd; return state; };
-    auto nextF = [&]() -> float { return (float)((nextU() >> 16) & 0x7FFF) / 32767.f; };
+    // kiloblocks SkyLcgStep: (x * 0x343FD + 0x269EC3) * x  (note the final *x)
+    auto skyLcg = [](uint32_t x) -> uint32_t {
+        return (x * kLcgMul + kLcgAdd) * x;
+    };
+    auto rand15 = [](uint32_t v) -> int { return (int)((v >> 16) & 0x7FFF); };
+
+    const uint32_t seed = (uint32_t)starsSeed_;
+    uint32_t t = seed + 1;
+    for (int k = 0; k < 5; ++k) t = skyLcg(t) + seed;
+    const uint32_t s = skyLcg(t);
 
     const int n = numStars_;
     const float dist = skyObjectScale_ * 11.25f;
-    starSortKeys_.resize((size_t)n);
-    starOrder_.resize((size_t)n);
+    // starMin/MaxScale defaults from binary scene (approx 0.4..1.2 in local units)
+    const float starMinScale = 0.4f;
+    const float starMaxScale = 1.2f;
 
-    struct Star { float x,y,z,half; uint32_t col; uint16_t key; };
-    std::vector<Star> stars;
-    stars.reserve((size_t)n);
+    struct StarEntry { float theta, phi; float size; uint32_t col; uint16_t key; };
+    std::vector<StarEntry> entries((size_t)n);
+    uint32_t state = 1;
     for (int i = 0; i < n; ++i) {
-        float az = nextF() * kTwoPi;
-        float el = nextF() * (kHalfPi * 0.92f) + 0.08f;
-        float size01 = nextF();
-        float x = std::cos(el) * std::cos(az);
-        float y = std::sin(el);
-        float z = std::cos(el) * std::sin(az);
-        uint32_t col = (size01 < 0.55f) ? 0xFFEEEEDDu : 0xFFBBBBAAu;
-        float half = 0.25f + size01 * 0.55f;
-        uint16_t key = (uint16_t)std::min(65535, (int)((az / kTwoPi) * 65535.f));
-        stars.push_back({x*dist, y*dist, z*dist, half, col, key});
-        starSortKeys_[(size_t)i] = key;
+        float x, y, z, len;
+        do {
+            const uint32_t r1 = skyLcg(state + s);
+            const uint32_t r2 = skyLcg(r1 + s);
+            const uint32_t r3 = skyLcg(r2 + s);
+            state = r3;
+            const float a = (float)rand15(r1) / 32767.f;
+            const float b = (float)rand15(r2) / 32767.f;
+            const float c = (float)rand15(r3) / 32767.f;
+            x = (a + a) - 1.f;
+            y = (b + b) - 1.f;
+            z = (c + c) - 1.f;
+            len = std::sqrt(x * x + y * y + z * z);
+        } while (len < 0.001f);
+        const float inv = 1.f / len;
+        const float nx = x * inv, ny = y * inv, nz = z * inv;
+        // kiloblocks: phi = atan2(-ny, -nz), theta = atan2(-r, nx)
+        const float phi = std::atan2(-ny, -nz);
+        const float r = std::sqrt(ny * ny + nz * nz);
+        const float theta = std::atan2(-r, nx);
+        float wrapped = phi;
+        while (wrapped < 0.f) wrapped += kTwoPi;
+        while (wrapped > kTwoPi) wrapped -= kTwoPi;
+        entries[(size_t)i].theta = theta;
+        entries[(size_t)i].phi = phi;
+        entries[(size_t)i].key = (uint16_t)(int)((wrapped * 65535.f) / kTwoPi);
+    }
+    // sort by key (azimuth around sky axis)
+    starOrder_.resize((size_t)n);
+    starSortKeys_.resize((size_t)n);
+    for (int i = 0; i < n; ++i) {
         starOrder_[(size_t)i] = i;
+        starSortKeys_[(size_t)i] = entries[(size_t)i].key;
     }
     std::sort(starOrder_.begin(), starOrder_.end(), [&](int a, int b) {
         return starSortKeys_[(size_t)a] < starSortKeys_[(size_t)b];
     });
+
+    // Build unit-sphere oriented quads in *local sky space* (before time rotation).
+    // Size / color from the same LCG stream after direction generation.
     for (int oi = 0; oi < n; ++oi) {
-        const Star& st = stars[(size_t)starOrder_[(size_t)oi]];
-        float h = st.half;
-        PCT1Vertex q[4] = {
-            {st.x-h, st.y-h, st.z, st.col, 0.f, 1.f},
-            {st.x-h, st.y+h, st.z, st.col, 0.f, 0.f},
-            {st.x+h, st.y+h, st.z, st.col, 1.f, 0.f},
-            {st.x+h, st.y-h, st.z, st.col, 1.f, 1.f},
+        const StarEntry& e = entries[(size_t)starOrder_[(size_t)oi]];
+        const uint32_t u = skyLcg(state + s);
+        const float spin = ((float)rand15(u) / 32767.f) * 3.14159265f;
+        state = skyLcg(u + s);
+        const float rsz = (float)rand15(state) / 32767.f;
+        const float size = (1.f - rsz) * starMinScale + rsz * starMaxScale;
+        // binary-ish warm greys (AABBGGRR in our Pack is different — use ARGB we pack as ABGR via color field)
+        const uint32_t col = (size <= starMinScale * 1.5f) ? 0xFF4F5971u : 0xFF7F8AA6u;
+
+        const float ca = std::cos(spin), sa = std::sin(spin);
+        const float ct = std::cos(e.theta), st = std::sin(e.theta);
+        const float cp = std::cos(e.phi), sp = std::sin(e.phi);
+        // kiloblocks corner offsets in local star plane, then rotated by theta/phi
+        const float cs = ca * size, ss = sa * size;
+        const float corner[4][2] = {
+            { cs + -ss,  cs +  ss},
+            {-ss + -cs,  cs + -ss},
+            {-cs +  ss, -ss + -cs},
+            { ss +  cs,  ss + -cs},
         };
+        // Local star centre on unit sphere via theta/phi, then *dist.
+        // Binary places stars in fixed local frame; Render3D rotates by angle about X.
+        // Centre direction from theta/phi (inverse of their atan2 construction):
+        //   nx = cos(theta)  (approx from atan2(-r,nx))
+        // Keep unit vector from original sample path via reconstruction:
+        const float nx = std::cos(e.theta); // along "x" of sky local
+        const float nHoriz = -std::sin(e.theta);
+        const float ny = nHoriz * (-std::sin(e.phi)); // matches phi = atan2(-ny,-nz)
+        const float nz = nHoriz * (-std::cos(e.phi));
+        float cx = nx * dist, cy = ny * dist, cz = nz * dist;
+
+        // Orthonormal tangent basis for the quad (from kiloblocks rotation chain)
+        // right/up in plane perpendicular to (nx,ny,nz)
+        float bx = -ny, by = nx, bz = 0.f; // rough
+        float bl = std::sqrt(bx * bx + by * by + bz * bz);
+        if (bl < 1e-4f) { bx = 0.f; by = -nz; bz = ny; bl = std::sqrt(bx*bx+by*by+bz*bz); }
+        if (bl > 1e-4f) { bx /= bl; by /= bl; bz /= bl; }
+        float tx = by * nz - bz * ny;
+        float ty = bz * nx - bx * nz;
+        float tz = bx * ny - by * nx;
+
+        PCT1Vertex q[4];
+        for (int c = 0; c < 4; ++c) {
+            const float ox = corner[c][0] * bx + corner[c][1] * tx;
+            const float oy = corner[c][0] * by + corner[c][1] * ty;
+            const float oz = corner[c][0] * bz + corner[c][1] * tz;
+            q[c].x = cx + ox;
+            q[c].y = cy + oy;
+            q[c].z = cz + oz;
+            q[c].color = col;
+            q[c].u = (c == 0 || c == 3) ? 0.f : 1.f;
+            q[c].v = (c == 0 || c == 1) ? 1.f : 0.f;
+        }
         starsFullMesh_.PushQuad(q);
+        starSortKeys_[(size_t)oi] = e.key;
     }
     RebuildStarsSubset();
 }
@@ -294,23 +372,49 @@ void SkyBox::EnsureStarsMesh() {
 void SkyBox::RebuildStarsSubset() {
     starsDrawMesh_.Clear();
     if (!starsBuilt_ || numStars_ <= 0) return;
-    float night = 1.f - dayFactor_;
-    if (night <= 0.02f) return;
-    int count = (int)((float)numStars_ * night);
+    // kiloblocks: starAlpha = 1 - 1.8 * dayFactor
+    float starAlpha = 1.f - 1.8f * dayFactor_;
+    if (starAlpha <= 0.02f) return;
+    if (starAlpha > 1.f) starAlpha = 1.f;
+
+    // Binary rotates the whole star field by angle = 2πt + π/2 about X, then
+    // draws only the band FindStarIndex(π−0.05 − angle) .. FindStarIndex(2π+0.05 − angle).
+    const float angle = timeOfDay_ * kTwoPi + kHalfPi;
+    const float ca = std::cos(angle), sa = std::sin(angle);
+    auto rotX = [&](float x, float y, float z, float& ox, float& oy, float& oz) {
+        // same as kiloblocks matrix: y' = c*y + s*z, z' = -s*y + c*z
+        ox = x;
+        oy = ca * y + sa * z;
+        oz = -sa * y + ca * z;
+    };
+
+    // Visible band in sorted-key space (phi order). Approximate with a sliding
+    // window of ~half the stars at night, shifted by angle.
+    const int n = numStars_;
+    int first = (int)(((3.09159279f - angle) / kTwoPi) * (float)n) % n;
+    int last  = (int)(((6.33318567f - angle) / kTwoPi) * (float)n) % n;
+    if (first < 0) first += n;
+    if (last < 0) last += n;
+    if (last < first) last += n;
+    int count = last - first;
     if (count < 1) count = 1;
-    if (count > numStars_) count = numStars_;
-    int start = (int)(timeOfDay_ * (float)numStars_) % numStars_;
-    if (start < 0) start += numStars_;
+    if (count > n) count = n;
+
     const auto& srcV = starsFullMesh_.Vertices();
-    if (srcV.size() < (size_t)numStars_ * 4) return;
+    if (srcV.size() < (size_t)n * 4) return;
+
     for (int k = 0; k < count; ++k) {
-        int si = (start + k) % numStars_;
+        int si = (first + k) % n;
         size_t baseVert = (size_t)si * 4;
-        PCT1Vertex q[4] = { srcV[baseVert], srcV[baseVert+1], srcV[baseVert+2], srcV[baseVert+3] };
+        PCT1Vertex q[4] = { srcV[baseVert], srcV[baseVert + 1],
+                            srcV[baseVert + 2], srcV[baseVert + 3] };
         for (int vi = 0; vi < 4; ++vi) {
+            float ox, oy, oz;
+            rotX(q[vi].x, q[vi].y, q[vi].z, ox, oy, oz);
+            q[vi].x = ox; q[vi].y = oy; q[vi].z = oz;
             uint32_t c = q[vi].color;
             uint32_t a = (c >> 24) & 0xff;
-            a = (uint32_t)((float)a * night);
+            a = (uint32_t)((float)a * starAlpha);
             q[vi].color = (a << 24) | (c & 0x00FFFFFFu);
         }
         starsDrawMesh_.PushQuad(q);
