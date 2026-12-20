@@ -547,12 +547,9 @@ static float WaterCornerHeight(GridData& grid, int x, int y, int z, int cx, int 
     return WaterUnitsToFrac(best);
 }
 
-// WaterNeedFace* family @ 0x855c0–0x867f0 / kiloblocks GridDataWater.cpp
-// Side faces against a solid neighbour:
-//   SideNeighbourNeedsFace — if neighbour.pass (MBI/prop02) != 0 → emit (glass…)
-//   else if full-height solid (BH/height == 16) → cull (avoids z-fight with MBI=0)
-//   else partial height → emit
-// Same liquid with mutual flow → cull. Y faces keep liquid-vs-liquid rules.
+// WaterNeedFace* — aligned to kiloblocks GridDataWater.cpp.
+// Critical: never emit internal faces between stacked/adjacent same-liquid cells
+// when mutual flow is allowed; that was causing interior “block grid” + wild lighting.
 int RegionMesher::WaterNeedFace(GridData& grid, int x, int y, int z, int face) {
     int lt = CellLiquidType(grid, x, y, z);
     if (lt < 0) return 0;
@@ -569,42 +566,92 @@ int RegionMesher::WaterNeedFace(GridData& grid, int x, int y, int z, int face) {
     }
     int self = grid.CoordToIndex(x, y, z);
     int ni = grid.CoordToIndex(nx, ny, nz);
+    if (self < 0) return 0;
     if (ni < 0) return 1;
 
-    int nlt = CellLiquidType(grid, nx, ny, nz);
-    if (nlt == lt) {
-        // Same liquid: cull internal faces (binary mutual flow path collapses to
-        // no side between connected liquid; Y continuity uses corner heights).
-        (void)self;
-        (void)outF;
-        (void)inF;
-        return 0;
+    auto sameLiquidMutual = [&](int a, int b, GridData::FlowType fa, GridData::FlowType fb) -> bool {
+        int nlt = CellLiquidType(grid,
+            (b == ni) ? nx : x, (b == ni) ? ny : y, (b == ni) ? nz : z);
+        if (nlt != lt) return false;
+        return (grid.IsFlowAllowed(a, fa) & grid.IsFlowAllowed(b, fb)) != 0;
+    };
+
+    // --- YP / YN (WaterNeedFaceYP / YN) ---
+    if (face == 2) { // +Y
+        if (sameLiquidMutual(self, ni, outF, inF))
+            return 0; // liquid column continues upward → no surface
+        // Against solid above: emit unless opaque full-height covers the surface.
+        if (ni < (int)grid.cellTypes.size()) {
+            unsigned char nt = grid.cellTypes[ni];
+            if (nt != 0) {
+                const Material* nm = grid.GetMaterial((int)nt);
+                if (nm && nm->prop02() == 0 && nm->height() >= 0x10)
+                    return 0;
+            }
+        }
+        return 1;
+    }
+    if (face == 3) { // -Y
+        if (sameLiquidMutual(self, ni, outF, inF))
+            return 0; // liquid below → no bottom between stacked cells
+        if (ni < (int)grid.cellTypes.size()) {
+            unsigned char nt = grid.cellTypes[ni];
+            if (nt != 0) {
+                const Material* nm = grid.GetMaterial((int)nt);
+                if (nm && nm->prop02() == 0 && nm->height() >= 0x10)
+                    return 0;
+            }
+        }
+        return 1;
     }
 
-    // Top/bottom: still emit against air / other liquid / non-matching fluid.
-    // Binary WaterNeedFaceYP/YN are separate; sides are where solid cull matters.
-    if (face == 2 || face == 3)
+    // --- Side faces (XP/XN/ZP/ZN) ---
+    // Binary: if neighbour same liquid + mutual flow:
+    //   if self has liquid above → cull
+    //   if neighbour lacks liquid above → special (WaterNeedFaceYP of neighbour);
+    //     we approximate as: only emit if heights differ enough (corner path),
+    //     otherwise cull internal bulk faces.
+    //   if both have liquid above → cull
+    int nlt = CellLiquidType(grid, nx, ny, nz);
+    if (nlt == lt &&
+        (grid.IsFlowAllowed(self, outF) & grid.IsFlowAllowed(ni, inF)) != 0) {
+        // IsWaterYP(self): same liquid one cell up with mutual Y flow
+        auto hasLiquidAbove = [&](int cx, int cy, int cz, int cidx) -> bool {
+            int up = grid.CoordToIndex(cx, cy + 1, cz);
+            if (up < 0) return false;
+            if (CellLiquidType(grid, cx, cy + 1, cz) != lt) return false;
+            return (grid.IsFlowAllowed(cidx, GridData::FlowYP) &
+                    grid.IsFlowAllowed(up, GridData::FlowYN)) != 0;
+        };
+        if (hasLiquidAbove(x, y, z, self))
+            return 0;
+        if (hasLiquidAbove(nx, ny, nz, ni))
+            return 0;
+        // Surface-level adjacent liquids of equal height: no internal wall;
+        // height seams are expressed on the top face (corner heights), not sides.
+        float hs = WaterHeightFrac(grid, x, y, z);
+        float hn = WaterHeightFrac(grid, nx, ny, nz);
+        if (std::fabs(hs - hn) < 0.02f)
+            return 0;
+        // Different surface heights → thin vertical seam is intentional.
         return 1;
+    }
 
-    // --- Side face vs solid neighbour (kiloblocks SideNeighbourNeedsFace) ---
-    if (ni >= 0 && ni < (int)grid.cellTypes.size()) {
+    // vs solid / air / other fluid
+    if (ni < (int)grid.cellTypes.size()) {
         unsigned char nt = grid.cellTypes[ni];
-        // Air / empty: always show liquid side.
         if (nt == 0)
-            return 1;
+            return 1; // air (or other-liquid already handled above if nlt mismatch)
+        if (nlt >= 0 && nlt != lt)
+            return 1; // water|lava interface
         const Material* nm = grid.GetMaterial((int)nt);
         if (!nm)
             return 1;
-        // pass / MBI (prop02): non-zero = cutout/translucent → keep liquid face.
         if (nm->prop02() != 0)
-            return 1;
-        // Opaque full-height solid (BH == 0x10): hide liquid side — coplanar
-        // with the block face → z-fighting. Partial slabs/stairs still show.
+            return 1; // glass / leaves — keep liquid face
         if (nm->height() >= 0x10)
-            return 0;
-        // BMT stairs/door/slope partial occlusion is approximate; emit for safety
-        // when height < 16 (matches default branch height16 < 16 → true).
-        return 1;
+            return 0; // full opaque — avoid z-fight
+        return 1;     // partial solid
     }
     return 1;
 }
@@ -1847,7 +1894,25 @@ void RegionMesher::Build(GridData& grid, int ox, int oy, int oz,
                     float u0 = 0.f, v0 = 0.f, u1 = 1.f, v1 = 1.f;
                     uint32_t col = (liquidType == 0) ? 0xA0FFFFFF : 0xE0FF6030;
                     if (lights) {
-                        uint32_t lc = lights->GetLightColor(lights->GetFaceLight(wx, wy, wz, face));
+                        // Binary AddWaterFace: prefer GetLightInside(cell), then
+                        // outside if brighter and light flows through the face.
+                        // Using GetFaceLight alone samples the *neighbour* with a
+                        // solid face-mode → interior water sides looked striped /
+                        // over-dark. Sample self first; take max with outside.
+                        uint16_t inside = lights->GetLight(wx, wy, wz);
+                        int ox = wx, oy = wy, oz = wz;
+                        switch (face) {
+                            case 0: ox++; break; case 1: ox--; break;
+                            case 2: oy++; break; case 3: oy--; break;
+                            case 4: oz++; break; case 5: oz--; break;
+                        }
+                        uint16_t outside = lights->GetLight(ox, oy, oz);
+                        uint16_t pick = inside;
+                        if ((outside & 0xFF) > (inside & 0xFF))
+                            pick = outside;
+                        // Mild face mode (binary packs mode on the sample).
+                        uint16_t mode = lights->GetFaceLight(wx, wy, wz, face) & 0x3800;
+                        uint32_t lc = lights->GetLightColor((uint16_t)((pick & ~0x3800) | mode));
                         col = (lc & 0x00FFFFFFu) | ((liquidType == 0) ? 0xA0000000u : 0xE0000000u);
                     }
                     EmitWaterFace(grid, wdst, wx, wy, wz, face, u0, v0, u1, v1, col);
