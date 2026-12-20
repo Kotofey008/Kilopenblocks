@@ -547,11 +547,13 @@ static float WaterCornerHeight(GridData& grid, int x, int y, int z, int cx, int 
     return WaterUnitsToFrac(best);
 }
 
-// WaterNeedFace* family @ 0x855c0–0x867f0
-// Core rule (YN/YP recovered): if neighbour is also water and flow allowed both
-// ways → cull (return 0). Otherwise emit against air / solid / empty.
+// WaterNeedFace* family @ 0x855c0–0x867f0 / kiloblocks GridDataWater.cpp
+// Side faces against a solid neighbour:
+//   SideNeighbourNeedsFace — if neighbour.pass (MBI/prop02) != 0 → emit (glass…)
+//   else if full-height solid (BH/height == 16) → cull (avoids z-fight with MBI=0)
+//   else partial height → emit
+// Same liquid with mutual flow → cull. Y faces keep liquid-vs-liquid rules.
 int RegionMesher::WaterNeedFace(GridData& grid, int x, int y, int z, int face) {
-    // WaterNeedFace* family: LiquidType-aware cull with mutual IsFlowAllowed
     int lt = CellLiquidType(grid, x, y, z);
     if (lt < 0) return 0;
     int nx = x, ny = y, nz = z;
@@ -568,17 +570,41 @@ int RegionMesher::WaterNeedFace(GridData& grid, int x, int y, int z, int face) {
     int self = grid.CoordToIndex(x, y, z);
     int ni = grid.CoordToIndex(nx, ny, nz);
     if (ni < 0) return 1;
+
     int nlt = CellLiquidType(grid, nx, ny, nz);
     if (nlt == lt) {
-        // Binary WaterNeedFace*: cull only when mutual IsFlowAllowed both ways
-        if (self >= 0 &&
-            grid.IsFlowAllowed(self, outF) &&
-            grid.IsFlowAllowed(ni, inF))
-            return 0;
-        // Same liquid but flow blocked in a direction → still no internal face
-        // when both cells are full liquid columns (height continuity is meshed
-        // via corner heights on YP, not side faces between equal liquids).
+        // Same liquid: cull internal faces (binary mutual flow path collapses to
+        // no side between connected liquid; Y continuity uses corner heights).
+        (void)self;
+        (void)outF;
+        (void)inF;
         return 0;
+    }
+
+    // Top/bottom: still emit against air / other liquid / non-matching fluid.
+    // Binary WaterNeedFaceYP/YN are separate; sides are where solid cull matters.
+    if (face == 2 || face == 3)
+        return 1;
+
+    // --- Side face vs solid neighbour (kiloblocks SideNeighbourNeedsFace) ---
+    if (ni >= 0 && ni < (int)grid.cellTypes.size()) {
+        unsigned char nt = grid.cellTypes[ni];
+        // Air / empty: always show liquid side.
+        if (nt == 0)
+            return 1;
+        const Material* nm = grid.GetMaterial((int)nt);
+        if (!nm)
+            return 1;
+        // pass / MBI (prop02): non-zero = cutout/translucent → keep liquid face.
+        if (nm->prop02() != 0)
+            return 1;
+        // Opaque full-height solid (BH == 0x10): hide liquid side — coplanar
+        // with the block face → z-fighting. Partial slabs/stairs still show.
+        if (nm->height() >= 0x10)
+            return 0;
+        // BMT stairs/door/slope partial occlusion is approximate; emit for safety
+        // when height < 16 (matches default branch height16 < 16 → true).
+        return 1;
     }
     return 1;
 }

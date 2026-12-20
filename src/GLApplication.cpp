@@ -529,6 +529,48 @@ void GLApplication::RenderWorld() {
     blocksAtlas_.Bind();
     drawLayer(0); // MBI=0 opaque
 
+    // --- Lava BEFORE water (kiloblocks GridData::Draw) ---
+    // Order: opaque → lava → cutout → translucent → water.
+    // Lava is drawn early with depth writes (no blend gate in binary). Water is
+    // last with depthMask=0 so it composites over lava; looking through water at
+    // lava then correctly mixes. Old order (water then lava) let lava overwrite
+    // water in the color buffer because water never wrote Z.
+#if defined(__ANDROID__)
+    glDisable(GL_BLEND);
+    glDisable(GL_ALPHA_TEST);
+    glDepthMask(GL_TRUE);
+    glDepthFunc(GL_LEQUAL);
+    glDisable(GL_CULL_FACE);
+    // Slight depth bias toward the far plane (binary lavaOffset ≈ −0.001).
+    glEnable(GL_POLYGON_OFFSET_FILL);
+    glPolygonOffset(1.f, 1.f);
+#endif
+    if (lavaTex_.GLId()) lavaTex_.Bind();
+    else blocksAtlas_.Bind();
+#if defined(__ANDROID__)
+    glMatrixMode(GL_TEXTURE);
+    glLoadIdentity();
+    glMatrixMode(GL_MODELVIEW);
+#endif
+    drawLayer(5);
+#if defined(__ANDROID__)
+    {
+        float vo = game_.fluidAnim.lavaOffsetU;
+        glMatrixMode(GL_TEXTURE);
+        glLoadIdentity();
+        glTranslatef(0.f, -vo, 0.f);
+        glMatrixMode(GL_MODELVIEW);
+    }
+#endif
+    drawLayer(6);
+#if defined(__ANDROID__)
+    glMatrixMode(GL_TEXTURE);
+    glLoadIdentity();
+    glMatrixMode(GL_MODELVIEW);
+    glDisable(GL_POLYGON_OFFSET_FILL);
+    glEnable(GL_CULL_FACE);
+#endif
+
 #if defined(__ANDROID__)
     // Layer 1 — MBI=1 cutout (binary: AlphaFunc GEQUAL, ref 0x80)
     glEnable(GL_ALPHA_TEST);
@@ -545,17 +587,15 @@ void GLApplication::RenderWorld() {
 #if defined(__ANDROID__)
     // Layer 2 — MBI=2 translucent (binary DrawMeshes 2,2):
     //   optional depth-only pass (colorMask 0) then color+blend.
-    // Depth func must be LEQUAL on the color pass: after depth-only the Z buffer
-    // already holds equal values; GL_LESS would discard every fragment (invisible ice).
     glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); // 0x302 / 0x303
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glDepthFunc(GL_LEQUAL);
     glDepthMask(GL_TRUE);
     glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
     blocksAtlas_.Bind();
     drawLayer(2); // depth pre-pass
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glDepthMask(GL_FALSE); // binary keeps depth from pre-pass; color composites
+    glDepthMask(GL_FALSE);
     blocksAtlas_.Bind();
     drawLayer(2); // color + blend
     glDepthMask(GL_TRUE);
@@ -567,12 +607,15 @@ void GLApplication::RenderWorld() {
 #endif
 
 #if defined(__ANDROID__)
-    // Water (layers 3 still / 4 flow): TextureEffect = rest ripple; flow also
-    // scrolls texture matrix V like kiloblocks (animMs * waterFlowSpeed).
+    // Water last: blend, depthMask off (composites over world + lava).
+    // Polygon offset toward camera ≈ binary waterOffset +0.001.
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glDepthMask(GL_FALSE);
+    glDepthFunc(GL_LEQUAL);
     glDisable(GL_CULL_FACE);
+    glEnable(GL_POLYGON_OFFSET_FILL);
+    glPolygonOffset(-1.f, -1.f);
 #endif
     if (waterTex_.GLId()) waterTex_.Bind();
     else blocksAtlas_.Bind();
@@ -581,11 +624,9 @@ void GLApplication::RenderWorld() {
     glLoadIdentity();
     glMatrixMode(GL_MODELVIEW);
 #endif
-    drawLayer(3); // still: top of calm water + bottoms
+    drawLayer(3);
 #if defined(__ANDROID__)
     {
-        // Binary: SetTextureMatrix(1/128, 0.5, 0.5 - fmod(animMs*speed,1000)*0.001)
-        // Our verts already use 0..1 UV (kFlowUV baked), so only translate V.
         float vo = game_.fluidAnim.waterOffsetV;
         glMatrixMode(GL_TEXTURE);
         glLoadIdentity();
@@ -593,42 +634,16 @@ void GLApplication::RenderWorld() {
         glMatrixMode(GL_MODELVIEW);
     }
 #endif
-    drawLayer(4); // flow: sides always + flowing tops (kFlowUV orient + scroll)
-
+    drawLayer(4);
 #if defined(__ANDROID__)
     glMatrixMode(GL_TEXTURE);
     glLoadIdentity();
     glMatrixMode(GL_MODELVIEW);
-    glDisable(GL_CULL_FACE);
-    glDepthFunc(GL_LEQUAL);
-    glDepthMask(GL_TRUE);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-#endif
-    if (lavaTex_.GLId()) lavaTex_.Bind();
-    else blocksAtlas_.Bind();
-#if defined(__ANDROID__)
-    glMatrixMode(GL_TEXTURE);
-    glLoadIdentity();
-    glMatrixMode(GL_MODELVIEW);
-#endif
-    drawLayer(5);
-#if defined(__ANDROID__)
-    {
-        float vo = game_.fluidAnim.lavaOffsetU; // reuse as V scroll for lava flow
-        glMatrixMode(GL_TEXTURE);
-        glLoadIdentity();
-        glTranslatef(0.f, -vo, 0.f);
-        glMatrixMode(GL_MODELVIEW);
-    }
-#endif
-    drawLayer(6);
-#if defined(__ANDROID__)
-    glMatrixMode(GL_TEXTURE);
-    glLoadIdentity();
-    glMatrixMode(GL_MODELVIEW);
+    glDisable(GL_POLYGON_OFFSET_FILL);
     glDepthMask(GL_TRUE);
     glDepthFunc(GL_LESS);
+    glEnable(GL_CULL_FACE);
+    glDisable(GL_BLEND);
 #endif
 
     // EntityPlayerSet::Render @ 0x5de40 → DrawCursor @ 0x59a70
