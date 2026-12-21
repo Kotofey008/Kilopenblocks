@@ -80,24 +80,43 @@ int LightRules::EmissionAt(const GridData& grid, int wx, int wy, int wz) {
     return Emission(grid, grid.cellTypes[cidx]);
 }
 
+// Soft canopy / absorb occluder: stops *direct* sun heightmap but still allows
+// BFS light through FTL faces (Opacity uses |L|). Matches Leaves (MBI=1 All=1
+// L=-1 FTL=1) and Ice (L=-2): under canopy is not IsSkyLit; darkness grows with
+// path length (4 sides + top neighbour → fewer bright sources → darker).
+static bool SoftSkyOccluder(const Material* m) {
+    if (!m) return false;
+    int L = LightRules::SignedL(m);
+    if (L < 0) return true; // Leaves 1/2, Flowering Cherry, Ice, …
+    // Same class without relying on L alone: translucent full-cube (MBI=1, All=1)
+    // with light-pass FTL — glass is MBI=1 All=0 and stays non-occluding here.
+    if (m->prop02() == 1 && m->allFaces() && (m->lightFlags() & 1) != 0)
+        return true;
+    return false;
+}
+
 bool LightRules::BlocksSkyHeight(const GridData& grid, unsigned char type, unsigned short state) {
-    // Fallback without cell index: opaque FTL only.
     if (type == 0) return false;
     const Material* m = grid.GetMaterial((int)type);
     if (!m) return true;
-    if (m->lightFlags() == 0) return true;
+    if (m->lightFlags() == 0) return true; // fully opaque solid
+    if (SoftSkyOccluder(m)) return true;
     (void)state;
     return false;
 }
 
 bool LightRules::BlocksSkyAt(const GridData& grid, int cellIndex) {
-    // kiloblocks UpdateSunRays stop:
-    //   type != 0 && (!IsFlowAllowedYN(FLOW_LIGHT) || !IsFlowAllowedYP(FLOW_LIGHT))
+    // kiloblocks UpdateSunRays stop on closed vertical FLOW_LIGHT, plus soft
+    // canopy occluders (leaves): FTL still open so LightCanCross/BFS continue.
     if (cellIndex < 0 || cellIndex >= (int)grid.cellTypes.size()) return false;
-    if (grid.cellTypes[cellIndex] == 0) return false;
+    unsigned char t = grid.cellTypes[cellIndex];
+    if (t == 0) return false;
     int yn = grid.IsLightFlowAllowed(cellIndex, GridData::FlowYN);
     int yp = grid.IsLightFlowAllowed(cellIndex, GridData::FlowYP);
-    return (yn == 0) || (yp == 0);
+    if ((yn == 0) || (yp == 0))
+        return true; // solid / slab / stairs closed vertically
+    const Material* m = grid.GetMaterial((int)t);
+    return SoftSkyOccluder(m);
 }
 
 bool LightRules::LightCanCross(const GridData& grid, int fromIdx, int toIdx,
