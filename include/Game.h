@@ -213,6 +213,7 @@ public:
     void SaveGameSettings(GameSettings& settings, class Stream& stream);
     void LoadGameSettings(GameSettings& settings, class Stream& stream);
     void UpdateAndSaveGameHeader();
+    void StampActiveWorldIdentity();
     void UpdateAndSaveGameSettings(GameState state);
     void LoadGameSettingsFile();  // game.dat
     // Used by streaming world gen (one column range)
@@ -321,6 +322,13 @@ private:
     float testFlyingBlocks_ = 0.5f;
     int terrainSizeIndex_ = 3; // binary +0x238 — index into world-size table
     int64_t worldSeed_ = 0;    // EXPS seed; drives on-demand column gen
+    // Identity of the *currently playing* save. SelectTerrainType only changes
+    // terrainType_ for the new-world UI; must not rewrite EXPS of the open world.
+    TerrainType activeWorldTerrainType_ = TerrainType::Earth;
+    float activeWorldGroundLevel_ = 0.5f;
+    float activeWorldFlyingBlocks_ = 0.5f;
+    int64_t activeWorldSeed_ = 0;
+    bool activeWorldIdentityValid_ = false;
     // Live EXPS header (binary header_) — position/rotation written on pause/save
     GameHeader header_;
     bool headerLoaded_ = false; // true after Play loaded EXPS from save%02d.dat

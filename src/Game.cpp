@@ -987,6 +987,7 @@ void Game::Play(int slot, bool forceNew) {
                 genEarth_.Init(grid_, seed);
                 genShore_.Init(grid_, seed);
                 grid_.SetStreamGenerator(&Game::StreamGenThunk, this);
+                StampActiveWorldIdentity();
                 // LoadWorld only LoadColumn — misses become permanent air holes
                 // because SetView only fills on window shift. Generate voids now.
                 grid_.FillMissingResidentColumns(true);
@@ -1107,6 +1108,7 @@ void Game::Play(int slot, bool forceNew) {
     genShore_.Init(grid_, seed);
     // On-demand columns for the rest of the logical world
     grid_.SetStreamGenerator(&Game::StreamGenThunk, this);
+    StampActiveWorldIdentity();
     grid_.SetBatchFlag(1);
     if (terrainType_ == TerrainType::Flat) {
         genFlat_.Generate(grid_, ox, oz, ox + resX, oz + resZ);
@@ -1371,8 +1373,9 @@ void Game::SpawnPlayer() {
             y = grid_.originY + (grid_.sizeY > 1 ? grid_.sizeY / 2 : 0);
 
         y = snapToSurface(x, y, z);
+        // kiloblocks/binary: GetStartPosition is top solid; EXPS feet ≈ solidY + 2.5
         px = (float)x + 0.5f;
-        py = (float)y;
+        py = (float)y + 2.5001f;
         pz = (float)z + 0.5f;
         yaw = 0.f;
         pitch = 0.f;
@@ -3412,7 +3415,21 @@ void Game::LoadGameSettings(GameSettings& settings, Stream& stream) {
     stream.Ser(settings.sensitivity);
 }
 
+void Game::StampActiveWorldIdentity() {
+    activeWorldTerrainType_ = terrainType_;
+    activeWorldGroundLevel_ = (terrainType_ == TerrainType::Flat) ? flatGroundLevel_
+                            : (terrainType_ == TerrainType::Test) ? testGroundLevel_ : 0.5f;
+    if (activeWorldGroundLevel_ < 0.f) activeWorldGroundLevel_ = 0.f;
+    if (activeWorldGroundLevel_ > 1.f) activeWorldGroundLevel_ = 1.f;
+    activeWorldFlyingBlocks_ = (terrainType_ == TerrainType::Test) ? testFlyingBlocks_ : 0.f;
+    if (activeWorldFlyingBlocks_ < 0.f) activeWorldFlyingBlocks_ = 0.f;
+    if (activeWorldFlyingBlocks_ > 1.f) activeWorldFlyingBlocks_ = 1.f;
+    activeWorldSeed_ = worldSeed_;
+    activeWorldIdentityValid_ = true;
+}
+
 void Game::UpdateAndSaveGameHeader() {
+
     // EXPS only inside save%02d.dat StorageFile header object — never a separate file.
     StorageFile* st = grid_.GetStorage();
     if (!st || !st->IsOpen()) return;
@@ -3450,21 +3467,28 @@ void Game::UpdateAndSaveGameHeader() {
             hdr.sizeY = grid_.sizeY > 0 ? grid_.sizeY : 128;
         }
     }
-    hdr.terrainType = (int)terrainType_;
-    // Persist generator sliders so reload/stream matches create (EXPS fields).
-    // EXPS groundLevel / flyingBlocks are 0..1 UI sliders (binary float fields).
-    if (terrainType_ == TerrainType::Flat)
-        hdr.groundLevel = flatGroundLevel_;
-    else if (terrainType_ == TerrainType::Test)
-        hdr.groundLevel = testGroundLevel_;
-    else
-        hdr.groundLevel = 0.5f;
-    if (hdr.groundLevel < 0.f) hdr.groundLevel = 0.f;
-    if (hdr.groundLevel > 1.f) hdr.groundLevel = 1.f;
-    hdr.flyingBlocks = (terrainType_ == TerrainType::Test) ? testFlyingBlocks_ : 0.f;
-    if (hdr.flyingBlocks < 0.f) hdr.flyingBlocks = 0.f;
-    if (hdr.flyingBlocks > 1.f) hdr.flyingBlocks = 1.f;
-    hdr.seed = (uint64_t)worldSeed_;
+    // While Playing, EXPS identity must stay that of the *open* world — not the
+    // new_terrain UI (SelectTerrainType changes terrainType_ for Create only).
+    if (state_ == GameState::Playing && activeWorldIdentityValid_ && !forceNewWorld_) {
+        hdr.terrainType = (int)activeWorldTerrainType_;
+        hdr.groundLevel = activeWorldGroundLevel_;
+        hdr.flyingBlocks = activeWorldFlyingBlocks_;
+        hdr.seed = (uint64_t)activeWorldSeed_;
+    } else {
+        hdr.terrainType = (int)terrainType_;
+        if (terrainType_ == TerrainType::Flat)
+            hdr.groundLevel = flatGroundLevel_;
+        else if (terrainType_ == TerrainType::Test)
+            hdr.groundLevel = testGroundLevel_;
+        else
+            hdr.groundLevel = 0.5f;
+        if (hdr.groundLevel < 0.f) hdr.groundLevel = 0.f;
+        if (hdr.groundLevel > 1.f) hdr.groundLevel = 1.f;
+        hdr.flyingBlocks = (terrainType_ == TerrainType::Test) ? testFlyingBlocks_ : 0.f;
+        if (hdr.flyingBlocks < 0.f) hdr.flyingBlocks = 0.f;
+        if (hdr.flyingBlocks > 1.f) hdr.flyingBlocks = 1.f;
+        hdr.seed = (uint64_t)worldSeed_;
+    }
     hdr.timeOfDay = worldTimeMs_;
     hdr.timeShift = worldTimeMs_;
     if (player_) {
