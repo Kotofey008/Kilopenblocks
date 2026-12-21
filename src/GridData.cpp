@@ -65,9 +65,19 @@ void GridData::InitDimensionsFromWorldBounds() {
     InitRegions();
 }
 
+static inline int PosModGrid(int v, int m) {
+    if (m <= 0) return 0;
+    int r = v % m;
+    if (r < 0) r += m;
+    return r;
+}
+
 int GridData::LocalToPhysicalIndex(int lx, int ly, int lz) const {
-    // Linear resident layout (bias ring reverted — broke IndexToWorld / collision).
-    return lx + sizeX * (ly + sizeY * lz);
+    if (lx < 0 || ly < 0 || lz < 0 || lx >= sizeX || ly >= sizeY || lz >= sizeZ)
+        return -1;
+    const int px = PosModGrid(lx + biasX_, sizeX);
+    const int pz = PosModGrid(lz + biasZ_, sizeZ);
+    return px + sizeX * (ly + sizeY * pz);
 }
 
 int GridData::CoordToIndex(int x, int y, int z) const {
@@ -76,7 +86,7 @@ int GridData::CoordToIndex(int x, int y, int z) const {
     int lz = z - originZ;
     if (lx < 0 || ly < 0 || lz < 0 || lx >= sizeX || ly >= sizeY || lz >= sizeZ)
         return -1;
-    return lx + sizeX * (ly + sizeY * lz);
+    return LocalToPhysicalIndex(lx, ly, lz);
 }
 
 void GridData::EnsureColumnModifiedSize() {
@@ -629,10 +639,13 @@ bool GridData::OnLadder(const Vector& feet, const Vector& bodySize, const Vector
 }
 
 static void IndexToWorld(const GridData& g, int cellIndex, int& x, int& y, int& z) {
-    int lx = cellIndex % g.sizeX;
+    if (g.sizeX <= 0 || g.sizeY <= 0 || g.sizeZ <= 0) { x = y = z = 0; return; }
+    int px = cellIndex % g.sizeX;
     int t = cellIndex / g.sizeX;
     int ly = t % g.sizeY;
-    int lz = t / g.sizeY;
+    int pz = t / g.sizeY;
+    int lx = PosModGrid(px - g.BiasX(), g.sizeX);
+    int lz = PosModGrid(pz - g.BiasZ(), g.sizeZ);
     x = lx + g.originX;
     y = ly + g.originY;
     z = lz + g.originZ;
@@ -4535,175 +4548,42 @@ bool GridData::SetView(float worldX, float worldZ) {
     }
     pendingSaves_.clear();
 
-    // 2) Shift overlap in flat buffers. Linear layout is required so that
-    // IndexToWorld (cellIndex → world) stays correct for collision AABBs.
-    // Ring-bias without inverse IndexToWorld made new chunks non-solid.
-    const int oldMaxX = oldOx + rsx;
-    const int oldMaxZ = oldOz + rsz;
-    const int newMaxX = newOx + rsx;
-    const int newMaxZ = newOz + rsz;
-    const int ovMinX = (oldOx > newOx) ? oldOx : newOx;
-    const int ovMinZ = (oldOz > newOz) ? oldOz : newOz;
-    const int ovMaxX = (oldMaxX < newMaxX) ? oldMaxX : newMaxX;
-    const int ovMaxZ = (oldMaxZ < newMaxZ) ? oldMaxZ : newMaxZ;
-    const bool hasOverlap = (ovMinX < ovMaxX && ovMinZ < ovMaxZ);
+    // 2) Ring shift — no full-volume memmove (chunk-boundary hitch root cause).
+    // Overlap keeps physical slots; IndexToWorld inverts bias for collision.
+    const int dOx = newOx - oldOx;
+    const int dOz = newOz - oldOz;
+    biasX_ = PosModGrid(biasX_ + dOx, rsx);
+    biasZ_ = PosModGrid(biasZ_ + dOz, rsz);
+    originX = newOx;
+    originZ = newOz;
+    const bool hasOverlap = (std::abs(dColX) < rxCount && std::abs(dColZ) < rzCount);
 
-    const int srcLx0 = hasOverlap ? (ovMinX - oldOx) : 0;
-    const int srcLz0 = hasOverlap ? (ovMinZ - oldOz) : 0;
-    const int dstLx0 = hasOverlap ? (ovMinX - newOx) : 0;
-    const int dstLz0 = hasOverlap ? (ovMinZ - newOz) : 0;
-    const int ovW = hasOverlap ? (ovMaxX - ovMinX) : 0;
-    const int ovD = hasOverlap ? (ovMaxZ - ovMinZ) : 0;
-
-    biasX_ = 0;
-    biasZ_ = 0;
-
-    if (!hasOverlap) {
-        std::memset(cellTypes.data(), 0, cellTypes.size());
-        std::memset(cellStates.data(), 0, cellStates.size() * sizeof(uint16_t));
-        originX = newOx;
-        originZ = newOz;
-    } else {
-        const bool pureZ = (dColX == 0 && dColZ != 0 && ovW == rsx);
-        const bool pureX = (dColZ == 0 && dColX != 0 && ovD == rsz);
-        const size_t slab = (size_t)rsx * (size_t)rsy; // one Z-slice of types
-
-        if (pureZ) {
-            if (dColZ > 0) {
-                std::memmove(cellTypes.data() + (size_t)dstLz0 * slab,
-                             cellTypes.data() + (size_t)srcLz0 * slab,
-                             (size_t)ovD * slab);
-                std::memmove(cellStates.data() + (size_t)dstLz0 * slab,
-                             cellStates.data() + (size_t)srcLz0 * slab,
-                             (size_t)ovD * slab * sizeof(uint16_t));
-                const int clearLz0 = dstLz0 + ovD;
-                const int clearD = rsz - clearLz0;
-                if (clearD > 0) {
-                    std::memset(cellTypes.data() + (size_t)clearLz0 * slab, 0, (size_t)clearD * slab);
-                    std::memset(cellStates.data() + (size_t)clearLz0 * slab, 0,
-                                (size_t)clearD * slab * sizeof(uint16_t));
-                }
-            } else {
-                std::memmove(cellTypes.data() + (size_t)dstLz0 * slab,
-                             cellTypes.data() + (size_t)srcLz0 * slab,
-                             (size_t)ovD * slab);
-                std::memmove(cellStates.data() + (size_t)dstLz0 * slab,
-                             cellStates.data() + (size_t)srcLz0 * slab,
-                             (size_t)ovD * slab * sizeof(uint16_t));
-                if (dstLz0 > 0) {
-                    std::memset(cellTypes.data(), 0, (size_t)dstLz0 * slab);
-                    std::memset(cellStates.data(), 0, (size_t)dstLz0 * slab * sizeof(uint16_t));
-                }
-            }
-            originX = newOx;
-            originZ = newOz;
-        } else if (pureX) {
-            // X is contiguous axis — row memmoves. Still required for IndexToWorld.
-            const int clearW = rsx - ovW;
-            uint8_t* types = cellTypes.data();
-            uint16_t* states = cellStates.data();
-            if (dColX > 0) {
-                for (int lz = 0; lz < rsz; ++lz) {
-                    for (int ly = 0; ly < rsy; ++ly) {
-                        size_t rowBase = (size_t)sizeX * ((size_t)ly + (size_t)sizeY * (size_t)lz);
-                        std::memmove(types + rowBase + (size_t)dstLx0,
-                                     types + rowBase + (size_t)srcLx0, (size_t)ovW);
-                        std::memmove(states + rowBase + (size_t)dstLx0,
-                                     states + rowBase + (size_t)srcLx0,
-                                     (size_t)ovW * sizeof(uint16_t));
-                        if (clearW > 0) {
-                            std::memset(types + rowBase + (size_t)(dstLx0 + ovW), 0, (size_t)clearW);
-                            std::memset(states + rowBase + (size_t)(dstLx0 + ovW), 0,
-                                        (size_t)clearW * sizeof(uint16_t));
-                        }
-                    }
-                }
-            } else {
-                for (int lz = 0; lz < rsz; ++lz) {
-                    for (int ly = 0; ly < rsy; ++ly) {
-                        size_t rowBase = (size_t)sizeX * ((size_t)ly + (size_t)sizeY * (size_t)lz);
-                        std::memmove(types + rowBase + (size_t)dstLx0,
-                                     types + rowBase + (size_t)srcLx0, (size_t)ovW);
-                        std::memmove(states + rowBase + (size_t)dstLx0,
-                                     states + rowBase + (size_t)srcLx0,
-                                     (size_t)ovW * sizeof(uint16_t));
-                        if (dstLx0 > 0) {
-                            std::memset(types + rowBase, 0, (size_t)dstLx0);
-                            std::memset(states + rowBase, 0, (size_t)dstLx0 * sizeof(uint16_t));
-                        }
-                    }
-                }
-            }
-            originX = newOx;
-            originZ = newOz;
-        } else {
-            // Diagonal / multi-column: copy overlap via temp for XZ plane per Y is heavy;
-            // use column-wise copy into place with a temporary strip buffer.
-            std::vector<uint8_t> tmpT((size_t)ovW * (size_t)rsy * (size_t)ovD);
-            std::vector<uint16_t> tmpS((size_t)ovW * (size_t)rsy * (size_t)ovD);
-            size_t ti = 0;
-            for (int lz = 0; lz < ovD; ++lz) {
-                for (int ly = 0; ly < rsy; ++ly) {
-                    size_t srcRow = (size_t)sizeX * ((size_t)ly + (size_t)sizeY * (size_t)(srcLz0 + lz));
-                    std::memcpy(tmpT.data() + ti, cellTypes.data() + srcRow + (size_t)srcLx0, (size_t)ovW);
-                    std::memcpy(tmpS.data() + ti, cellStates.data() + srcRow + (size_t)srcLx0,
-                                (size_t)ovW * sizeof(uint16_t));
-                    ti += (size_t)ovW;
-                }
-            }
-            std::memset(cellTypes.data(), 0, cellTypes.size());
-            std::memset(cellStates.data(), 0, cellStates.size() * sizeof(uint16_t));
-            originX = newOx;
-            originZ = newOz;
-            ti = 0;
-            for (int lz = 0; lz < ovD; ++lz) {
-                for (int ly = 0; ly < rsy; ++ly) {
-                    size_t dstRow = (size_t)sizeX * ((size_t)ly + (size_t)sizeY * (size_t)(dstLz0 + lz));
-                    std::memcpy(cellTypes.data() + dstRow + (size_t)dstLx0, tmpT.data() + ti, (size_t)ovW);
-                    std::memcpy(cellStates.data() + dstRow + (size_t)dstLx0, tmpS.data() + ti,
-                                (size_t)ovW * sizeof(uint16_t));
-                    ti += (size_t)ovW;
-                }
-            }
-        }
-    }
-
-    // Remap columnModified for overlap locals
     {
         std::vector<uint8_t> mapped((size_t)rxCount * (size_t)rzCount, 0);
-        if (hasOverlap) {
-            for (int rz = 0; rz < rzCount; ++rz) {
-                for (int rx = 0; rx < rxCount; ++rx) {
-                    const int wx = oldOx + rx * 16;
-                    const int wz = oldOz + rz * 16;
-                    if (wx < newOx || wx >= newOx + rsx || wz < newOz || wz >= newOz + rsz)
-                        continue;
-                    const int nrx = (wx - newOx) / 16;
-                    const int nrz = (wz - newOz) / 16;
-                    if (nrx < 0 || nrz < 0 || nrx >= rxCount || nrz >= rzCount) continue;
-                    size_t oi = (size_t)rz * (size_t)rxCount + (size_t)rx;
-                    if (oi < columnModified_.size() && columnModified_[oi])
-                        mapped[(size_t)nrz * (size_t)rxCount + (size_t)nrx] = 1;
-                }
+        for (int rz = 0; rz < rzCount; ++rz) {
+            for (int rx = 0; rx < rxCount; ++rx) {
+                const int wx = oldOx + rx * 16;
+                const int wz = oldOz + rz * 16;
+                if (wx < newOx || wx >= newOx + rsx || wz < newOz || wz >= newOz + rsz)
+                    continue;
+                const int nrx = (wx - newOx) / 16;
+                const int nrz = (wz - newOz) / 16;
+                if (nrx < 0 || nrz < 0 || nrx >= rxCount || nrz >= rzCount) continue;
+                size_t oi = (size_t)rz * (size_t)rxCount + (size_t)rx;
+                if (oi < columnModified_.size() && columnModified_[oi])
+                    mapped[(size_t)nrz * (size_t)rxCount + (size_t)nrx] = 1;
             }
         }
         columnModified_.swap(mapped);
     }
 
-    // Hierarchy: full clear + rebuild overlap only
-    std::fill(aux4000L0_.begin(), aux4000L0_.end(), 0);
-    std::fill(aux4000L1_.begin(), aux4000L1_.end(), 0);
-    std::fill(aux4000L2_.begin(), aux4000L2_.end(), 0);
-    std::fill(aux4000L3_.begin(), aux4000L3_.end(), 0);
-    if (hasOverlap) {
-        const int ox0 = (ovMinX - originX) / 16;
-        const int oz0 = (ovMinZ - originZ) / 16;
-        const int ox1 = (ovMaxX - originX + 15) / 16;
-        const int oz1 = (ovMaxZ - originZ + 15) / 16;
-        for (int rz = oz0; rz < oz1; ++rz)
-            for (int rx = ox0; rx < ox1; ++rx)
-                if (rx >= 0 && rz >= 0 && rx < rxCount && rz < rzCount)
-                    SyncHierarchyColumn(rx, rz);
+    for (int rz = 0; rz < rzCount; ++rz) {
+        for (int rx = 0; rx < rxCount; ++rx) {
+            const int wx = originX + rx * 16;
+            const int wz = originZ + rz * 16;
+            if (wx < oldOx || wx >= oldOx + rsx || wz < oldOz || wz >= oldOz + rsz)
+                ClearColumnCells(rx, rz);
+        }
     }
 
     regionOriginRx_ = (originX & ~15) >> 4;
