@@ -1600,11 +1600,9 @@ void GridData::TracePoint(const Vector& from, const Vector& to,
     if (!FindFirstUsedCell(from, to, t, cellIndex, face)) return;
     if (cellIndex < 0) return;
 
-    // Decode cell coords from index
-    int lx = cellIndex % sizeX;
-    int ly = (cellIndex / sizeX) % sizeY;
-    int lz = cellIndex / (sizeX * sizeY);
-    int cx = originX + lx, cy = originY + ly, cz = originZ + lz;
+    // Decode cell coords via ring-aware inverse (physical index → world).
+    int cx = 0, cy = 0, cz = 0;
+    IndexToWorld(*this, cellIndex, cx, cy, cz);
 
     // IsHidden filter (region coords = floor_div16)
     auto reg = [](int v) { return (v < 0) ? (v + 15) >> 4 : v >> 4; };
@@ -1726,10 +1724,8 @@ void GridData::TickSau(int dtMs, int periodMs, int maxSteps) {
         if (!mat || !mat->sau()) continue;
         if (!ComputeSauPlaceFlag(t, idx)) continue;
 
-        int lx = idx % sizeX;
-        int ly = (idx / sizeX) % sizeY;
-        int lz = idx / (sizeX * sizeY);
-        int wx = originX + lx, wy = originY + ly, wz = originZ + lz;
+        int wx = 0, wy = 0, wz = 0;
+        IndexToWorld(*this, idx, wx, wy, wz);
 
         int below = CoordToIndex(wx, wy - 1, wz);
         if (below < 0) continue; // bottom of world — remain (no void-delete in binary)
@@ -2224,9 +2220,8 @@ bool GridData::PlaceBlock(const GridDataTraceResult& tr, unsigned char blockType
     if (!IsPossibleToAdd(tr, blockType, 0, playerPos, playerSize, playerLook)) return false;
     int idx = -1; unsigned char face = 0; unsigned char placeType = blockType;
     GetAddingPosition(tr, blockType, idx, face, &placeType);
-    int lx = idx % sizeX;
-    int ly = (idx / sizeX) % sizeY;
-    int lz = idx / (sizeX * sizeY);
+    int lx = 0, ly = 0, lz = 0;
+    IndexToWorld(*this, idx, lx, ly, lz);
     // Binary ConfigureState uses EntityPlayer look vector, not hit-face normal.
     // Face enum: 0=XP 1=YP 2=ZP 3=XN 4=YN 5=ZN (fallback only when look absent).
     Vector look(0, 0, 1);
@@ -2269,7 +2264,7 @@ bool GridData::PlaceBlock(const GridDataTraceResult& tr, unsigned char blockType
             state = (unsigned short)((state & STATE_LIQUID_ANY) | 0xC000 | STATE_BIT_4000);
         }
     }
-    int wx = originX + lx, wy = originY + ly, wz = originZ + lz;
+    int wx = lx, wy = ly, wz = lz; // already world from IndexToWorld
     SetCell(wx, wy, wz, writeType, state);
     if (placeType == 5 || HasLiquidState(state))
         ScheduleLiquidAfterPlace(wx, wy, wz, state);
@@ -3750,11 +3745,9 @@ void GridData::UpdateWater(int maxSteps) {
             int idx = dirty[di];
             if (idx < 0 || idx >= total) continue;
             if ((cellStates[idx] & STATE_BIT_4000) == 0) continue;
-            int lx = idx % sizeX;
-            int t = idx / sizeX;
-            int ly = t % sizeY;
-            int lz = t / sizeY;
-            UpdateOneWaterState(originX + lx, originY + ly, originZ + lz);
+            int wx = 0, wy = 0, wz = 0;
+            IndexToWorld(*this, idx, wx, wy, wz);
+            UpdateOneWaterState(wx, wy, wz);
             ++processed;
         }
         if (processed == before) break; // no progress
@@ -4200,7 +4193,7 @@ void GridData::AllocateResident(int sx, int sy, int sz, int ox, int oy, int oz) 
     originX = ox;
     originY = oy;
     originZ = oz;
-    biasX_ = 0; // ring bias disabled (collision requires linear IndexToWorld)
+    biasX_ = 0;
     biasZ_ = 0;
     sizeX = sx;
     sizeY = sy;

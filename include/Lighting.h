@@ -99,6 +99,8 @@ public:
     int OriginX() const { return ox_; }
     int OriginY() const { return oy_; }
     int OriginZ() const { return oz_; }
+    int BiasX() const { return biasX_; }
+    int BiasZ() const { return biasZ_; }
 
     void SetBrightness(float b);
     float GetBrightness() const { return brightness_; }

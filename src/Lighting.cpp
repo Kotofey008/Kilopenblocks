@@ -185,6 +185,21 @@ static inline int PosModLight(int v, int m) {
     return r;
 }
 
+// Inverse of LightMap::Index ring packing (physical → world).
+static void LightIndexToWorld(const LightMap& lm, int idx, int& x, int& y, int& z) {
+    const int sx = lm.SizeX(), sy = lm.SizeY(), sz = lm.SizeZ();
+    if (sx <= 0 || sy <= 0 || sz <= 0) { x = y = z = 0; return; }
+    int px = idx % sx;
+    int t = idx / sx;
+    int ly = t % sy;
+    int pz = t / sy;
+    int lx = PosModLight(px - lm.BiasX(), sx);
+    int lz = PosModLight(pz - lm.BiasZ(), sz);
+    x = lx + lm.OriginX();
+    y = ly + lm.OriginY();
+    z = lz + lm.OriginZ();
+}
+
 int LightMap::Index(int x, int y, int z) const {
     int lx = x - ox_, ly = y - oy_, lz = z - oz_;
     if (lx < 0 || ly < 0 || lz < 0 || lx >= sizeX_ || ly >= sizeY_ || lz >= sizeZ_)
@@ -469,9 +484,8 @@ int LightMap::RunUpdate(GridData& grid, const LightUpdateBox& box, int cellBudge
             q.pop();
             int level = LightPack::Sky(data_[(size_t)idx]);
             if (level <= 1) continue;
-            int x = (idx % sizeX_) + ox_;
-            int y = ((idx / sizeX_) % sizeY_) + oy_;
-            int z = (idx / (sizeX_ * sizeY_)) + oz_;
+            int x = 0, y = 0, z = 0;
+            LightIndexToWorld(*this, idx, x, y, z);
             static const GridData::FlowType kOutF[6] = {
                 GridData::FlowXP, GridData::FlowXN, GridData::FlowYP,
                 GridData::FlowYN, GridData::FlowZP, GridData::FlowZN
@@ -571,9 +585,8 @@ int LightMap::RunUpdate(GridData& grid, const LightUpdateBox& box, int cellBudge
         q.pop();
         int level = LightPack::Block(data_[(size_t)idx]);
         if (level <= 1) continue;
-        int x = (idx % sizeX_) + ox_;
-        int y = ((idx / sizeX_) % sizeY_) + oy_;
-        int z = (idx / (sizeX_ * sizeY_)) + oz_;
+        int x = 0, y = 0, z = 0;
+        LightIndexToWorld(*this, idx, x, y, z);
         static const GridData::FlowType kOutF[6] = {
             GridData::FlowXP, GridData::FlowXN, GridData::FlowYP,
             GridData::FlowYN, GridData::FlowZP, GridData::FlowZN
@@ -698,9 +711,8 @@ void LightMap::PropagateSky(GridData& grid, int lx0, int lx1, int ly0, int ly1, 
         q.pop();
         int level = LightPack::Sky(data_[(size_t)idx]);
         if (level <= 1) continue;
-        int x = (idx % sizeX_) + ox_;
-        int y = ((idx / sizeX_) % sizeY_) + oy_;
-        int z = (idx / (sizeX_ * sizeY_)) + oz_;
+        int x = 0, y = 0, z = 0;
+        LightIndexToWorld(*this, idx, x, y, z);
         int fromIdx = grid.CoordToIndex(x, y, z);
         for (int d = 0; d < 6; ++d) {
             int nx = x + dx[d], ny = y + dy[d], nz = z + dz[d];
@@ -766,13 +778,14 @@ void LightMap::PropagateBlock(GridData& grid, int lx0, int lx1, int ly0, int ly1
         q.pop();
         int level = LightPack::Block(data_[(size_t)idx]);
         if (level <= 1) continue;
-        int x = idx % sizeX_;
-        int y = (idx / sizeX_) % sizeY_;
-        int z = idx / (sizeX_ * sizeY_);
+        int x = 0, y = 0, z = 0;
+        LightIndexToWorld(*this, idx, x, y, z);
         for (int d = 0; d < 6; ++d) {
             int nx = x + dx[d], ny = y + dy[d], nz = z + dz[d];
-            if (!inR(nx, ny, nz)) continue;
-            int op = LightRules::OpacityAt(grid, nx + ox_, ny + oy_, nz + oz_);
+            // inR expects local — convert world neighbour to local for bounds
+            int nlx = nx - ox_, nly = ny - oy_, nlz = nz - oz_;
+            if (!inR(nlx, nly, nlz)) continue;
+            int op = LightRules::OpacityAt(grid, nx, ny, nz);
             if (op >= 15) continue;
             // Exactly −1 per cell through any non-solid (MC/kiloblocks).
             // Using op as step made water/soft cells eat 2+ levels and cut

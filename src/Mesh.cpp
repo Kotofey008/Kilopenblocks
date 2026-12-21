@@ -627,14 +627,10 @@ int RegionMesher::WaterNeedFace(GridData& grid, int x, int y, int z, int face) {
             return 0;
         if (hasLiquidAbove(nx, ny, nz, ni))
             return 0;
-        // Surface-level adjacent liquids of equal height: no internal wall;
-        // height seams are expressed on the top face (corner heights), not sides.
-        float hs = WaterHeightFrac(grid, x, y, z);
-        float hn = WaterHeightFrac(grid, nx, ny, nz);
-        if (std::fabs(hs - hn) < 0.02f)
-            return 0;
-        // Different surface heights → thin vertical seam is intentional.
-        return 1;
+        // Same liquid neighbours: always cull the shared side wall. Surface
+        // continuity is carried by top-face corner heights (max of adjacent
+        // cells), not by vertical "level steps" between columns.
+        return 0;
     }
 
     // vs solid / air / other fluid
