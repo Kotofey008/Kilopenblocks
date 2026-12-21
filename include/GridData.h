@@ -461,6 +461,8 @@ public:
 
     void InitDimensionsFromWorldBounds();
     int CoordToIndex(int x, int y, int z) const;
+    // Physical cell index → world (ring-aware inverse of CoordToIndex).
+    void IndexToWorld(int cellIndex, int& x, int& y, int& z) const;
     // Window-local → physical (applies bias). lx,lz in [0,size).
     int LocalToPhysicalIndex(int lx, int ly, int lz) const;
     int BiasX() const { return biasX_; }

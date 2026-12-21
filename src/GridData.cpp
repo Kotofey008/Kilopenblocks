@@ -72,6 +72,8 @@ static inline int PosModGrid(int v, int m) {
     return r;
 }
 
+static void IndexToWorldImpl(const GridData& g, int cellIndex, int& x, int& y, int& z);
+
 int GridData::LocalToPhysicalIndex(int lx, int ly, int lz) const {
     if (lx < 0 || ly < 0 || lz < 0 || lx >= sizeX || ly >= sizeY || lz >= sizeZ)
         return -1;
@@ -87,6 +89,10 @@ int GridData::CoordToIndex(int x, int y, int z) const {
     if (lx < 0 || ly < 0 || lz < 0 || lx >= sizeX || ly >= sizeY || lz >= sizeZ)
         return -1;
     return LocalToPhysicalIndex(lx, ly, lz);
+}
+
+void GridData::IndexToWorld(int cellIndex, int& x, int& y, int& z) const {
+    IndexToWorldImpl(*this, cellIndex, x, y, z);
 }
 
 void GridData::EnsureColumnModifiedSize() {
@@ -638,7 +644,7 @@ bool GridData::OnLadder(const Vector& feet, const Vector& bodySize, const Vector
     return false;
 }
 
-static void IndexToWorld(const GridData& g, int cellIndex, int& x, int& y, int& z) {
+static void IndexToWorldImpl(const GridData& g, int cellIndex, int& x, int& y, int& z) {
     if (g.sizeX <= 0 || g.sizeY <= 0 || g.sizeZ <= 0) { x = y = z = 0; return; }
     int px = cellIndex % g.sizeX;
     int t = cellIndex / g.sizeX;
@@ -658,7 +664,7 @@ void GridData::GetCellSelectionBox(int cellIndex, Vector& outMin, Vector& outMax
     //   minXZ = (8 - W) / 16, maxXZ = (W + 8) / 16, minY=0, maxY = H/16
     //   W=+0x18, H=+0x19 (LoadMaterials). Hitbox from cell bottom, centered XZ.
     int x = 0, y = 0, z = 0;
-    IndexToWorld(*this, cellIndex, x, y, z);
+    IndexToWorldImpl(*this, cellIndex, x, y, z);
     float ox = (float)x, oy = (float)y, oz = (float)z;
     outMin = Vector(ox, oy, oz);
     outMax = Vector(ox + 1.f, oy + 1.f, oz + 1.f);
@@ -741,7 +747,7 @@ int GridData::GetCellCollisionBoxArray(int cellIndex, CellAabb* out, int maxOut)
     if (t == 0) return 0;
     const Material* m = GetMaterial((int)t);
     int cx = 0, cy = 0, cz = 0;
-    IndexToWorld(*this, cellIndex, cx, cy, cz);
+    IndexToWorldImpl(*this, cellIndex, cx, cy, cz);
     float ox = (float)cx, oy = (float)cy, oz = (float)cz;
     if (!m) {
         if (!CellHasCollision(cellIndex)) return 0;
@@ -1034,7 +1040,7 @@ bool GridData::ActivateCell(int cellIndex, const Vector* viewDir) {
 
     unsigned short st = (cellIndex < (int)cellStates.size()) ? cellStates[cellIndex] : 0;
     int wx = 0, wy = 0, wz = 0;
-    IndexToWorld(*this, cellIndex, wx, wy, wz);
+    IndexToWorldImpl(*this, cellIndex, wx, wy, wz);
 
     auto swapType = [&](unsigned char toType) {
         unsigned short ns = (unsigned short)(st | 0xC000);
@@ -1602,7 +1608,7 @@ void GridData::TracePoint(const Vector& from, const Vector& to,
 
     // Decode cell coords via ring-aware inverse (physical index → world).
     int cx = 0, cy = 0, cz = 0;
-    IndexToWorld(*this, cellIndex, cx, cy, cz);
+    IndexToWorldImpl(*this, cellIndex, cx, cy, cz);
 
     // IsHidden filter (region coords = floor_div16)
     auto reg = [](int v) { return (v < 0) ? (v + 15) >> 4 : v >> 4; };
@@ -1725,7 +1731,7 @@ void GridData::TickSau(int dtMs, int periodMs, int maxSteps) {
         if (!ComputeSauPlaceFlag(t, idx)) continue;
 
         int wx = 0, wy = 0, wz = 0;
-        IndexToWorld(*this, idx, wx, wy, wz);
+        IndexToWorldImpl(*this, idx, wx, wy, wz);
 
         int below = CoordToIndex(wx, wy - 1, wz);
         if (below < 0) continue; // bottom of world — remain (no void-delete in binary)
@@ -2221,7 +2227,7 @@ bool GridData::PlaceBlock(const GridDataTraceResult& tr, unsigned char blockType
     int idx = -1; unsigned char face = 0; unsigned char placeType = blockType;
     GetAddingPosition(tr, blockType, idx, face, &placeType);
     int lx = 0, ly = 0, lz = 0;
-    IndexToWorld(*this, idx, lx, ly, lz);
+    IndexToWorldImpl(*this, idx, lx, ly, lz);
     // Binary ConfigureState uses EntityPlayer look vector, not hit-face normal.
     // Face enum: 0=XP 1=YP 2=ZP 3=XN 4=YN 5=ZN (fallback only when look absent).
     Vector look(0, 0, 1);
@@ -3746,7 +3752,7 @@ void GridData::UpdateWater(int maxSteps) {
             if (idx < 0 || idx >= total) continue;
             if ((cellStates[idx] & STATE_BIT_4000) == 0) continue;
             int wx = 0, wy = 0, wz = 0;
-            IndexToWorld(*this, idx, wx, wy, wz);
+            IndexToWorldImpl(*this, idx, wx, wy, wz);
             UpdateOneWaterState(wx, wy, wz);
             ++processed;
         }

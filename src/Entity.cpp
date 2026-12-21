@@ -846,16 +846,10 @@ void EntityPlayer::FixedUpdate(float dt) {
 
     // EntityPlayer::FixedUpdate @ 0x5b1d0 — apply pending mode 1 (break/place) and 3 (activate)
     if (pendingAction_ == 1 && grid_ && pendingCellIndex_ >= 0) {
+        // pendingCellIndex_ is a *physical* ring index — must inverse bias.
         int wx = 0, wy = 0, wz = 0;
-        // Decode linear index → world (same as GridData layout)
-        int sx = grid_->sizeX, sy = grid_->sizeY;
-        if (sx > 0 && sy > 0) {
-            int lx = pendingCellIndex_ % sx;
-            int ly = (pendingCellIndex_ / sx) % sy;
-            int lz = pendingCellIndex_ / (sx * sy);
-            wx = grid_->originX + lx;
-            wy = grid_->originY + ly;
-            wz = grid_->originZ + lz;
+        grid_->IndexToWorld(pendingCellIndex_, wx, wy, wz);
+        if (grid_->CoordToIndex(wx, wy, wz) == pendingCellIndex_) {
             grid_->SetCell(wx, wy, wz, pendingType_, pendingState_);
             grid_->ScheduleLiquidAfterPlace(wx, wy, wz, pendingState_);
             if (pendingType_ == 0)
@@ -877,14 +871,9 @@ void EntityPlayer::FixedUpdate(float dt) {
 void EntityPlayer::FixedPostUpdate() {
     // EntityPlayer::FixedPostUpdate @ 0x5ae50 — apply pending mode 2 (SAU place)
     if (pendingAction_ == 2 && grid_ && pendingCellIndex_ >= 0) {
-        int sx = grid_->sizeX, sy = grid_->sizeY;
-        if (sx > 0 && sy > 0) {
-            int lx = pendingCellIndex_ % sx;
-            int ly = (pendingCellIndex_ / sx) % sy;
-            int lz = pendingCellIndex_ / (sx * sy);
-            int wx = grid_->originX + lx;
-            int wy = grid_->originY + ly;
-            int wz = grid_->originZ + lz;
+        int wx = 0, wy = 0, wz = 0;
+        grid_->IndexToWorld(pendingCellIndex_, wx, wy, wz);
+        if (grid_->CoordToIndex(wx, wy, wz) == pendingCellIndex_) {
             grid_->SetCell(wx, wy, wz, pendingType_, pendingState_);
             grid_->ScheduleLiquidAfterPlace(wx, wy, wz, pendingState_);
             grid_->ScheduleSauCheck(wx, wy, wz);
