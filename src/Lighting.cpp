@@ -23,8 +23,10 @@ int LightRules::SignedL(const Material* m) {
 int LightRules::Opacity(const GridData& grid, unsigned char type, unsigned short state) {
     // BFS absorption step. Opaque cells use op>=15 and are skipped entirely.
     // Driven by FTL lightFlags + Material L (not MBI/col binary wall).
+    // Water depth: each fluid cell costs 2 sky levels (Minecraft-style), so a
+    // deep column darkens once heightmap no longer seeds underwater as sky=15.
     if (type == 0) {
-        if ((state & GridData::STATE_BIT_2000) != 0) return 2; // water
+        if (GridData::IsWaterFluidState(state)) return 2; // water
         return 0; // air / pure lava (lava emits separately)
     }
     const Material* m = grid.GetMaterial((int)type);
@@ -49,11 +51,17 @@ int LightRules::Opacity(const GridData& grid, unsigned char type, unsigned short
     }
     // lightFlags != 0, L == 0: directional occlusion via IsLightFlowAllowed;
     // BFS only applies mild attenuation for partial geometry.
+    int op;
     if ((lf & 8) != 0)
-        return 1;
-    if ((lf & 1) != 0)
-        return 0;
-    return 1;
+        op = 1;
+    else if ((lf & 1) != 0)
+        op = 0;
+    else
+        op = 1;
+    // Waterlogged non-opaque cells still absorb like water (depth through kelp/etc.).
+    if (GridData::IsWaterFluidState(state) && op < 2)
+        op = 2;
+    return op;
 }
 
 int LightRules::OpacityAt(const GridData& grid, int wx, int wy, int wz) {
@@ -96,27 +104,40 @@ static bool SoftSkyOccluder(const Material* m) {
 }
 
 bool LightRules::BlocksSkyHeight(const GridData& grid, unsigned char type, unsigned short state) {
-    if (type == 0) return false;
+    // Water (type0 + fluid bit): soft occluder — stops direct sun shaft so depth
+    // attenuation (Opacity=2 per cell) can darken. Lava fluid is an emitter; do
+    // not treat it as a sky occluder here.
+    if (type == 0)
+        return GridData::IsWaterFluidState(state);
     const Material* m = grid.GetMaterial((int)type);
     if (!m) return true;
     if (m->lightFlags() == 0) return true; // fully opaque solid
     if (SoftSkyOccluder(m)) return true;
-    (void)state;
+    // Waterlogged solid still carries water state — soft-stop sun like pure water.
+    if (GridData::IsWaterFluidState(state)) return true;
     return false;
 }
 
 bool LightRules::BlocksSkyAt(const GridData& grid, int cellIndex) {
     // kiloblocks UpdateSunRays stop on closed vertical FLOW_LIGHT, plus soft
-    // canopy occluders (leaves): FTL still open so LightCanCross/BFS continue.
+    // canopy / water occluders. Water and leaves still allow LightCanCross so BFS
+    // fills with Opacity step (water=2 → depth darkening).
     if (cellIndex < 0 || cellIndex >= (int)grid.cellTypes.size()) return false;
     unsigned char t = grid.cellTypes[cellIndex];
-    if (t == 0) return false;
+    unsigned short st = (cellIndex < (int)grid.cellStates.size())
+                            ? grid.cellStates[cellIndex] : 0;
+    if (t == 0) {
+        // Pure water column: first surface cell stops IsSkyLit below it.
+        return GridData::IsWaterFluidState(st);
+    }
     int yn = grid.IsLightFlowAllowed(cellIndex, GridData::FlowYN);
     int yp = grid.IsLightFlowAllowed(cellIndex, GridData::FlowYP);
     if ((yn == 0) || (yp == 0))
         return true; // solid / slab / stairs closed vertically
     const Material* m = grid.GetMaterial((int)t);
-    return SoftSkyOccluder(m);
+    if (SoftSkyOccluder(m)) return true;
+    if (GridData::IsWaterFluidState(st)) return true; // waterlogged
+    return false;
 }
 
 bool LightRules::LightCanCross(const GridData& grid, int fromIdx, int toIdx,
