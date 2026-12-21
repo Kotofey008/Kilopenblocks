@@ -682,13 +682,17 @@ void LightMap::PropagateSky(GridData& grid, int lx0, int lx1, int ly0, int ly1, 
     };
 
     // --- Phase 1: heightmap + direct sun seed (no column wipe) ---
+    // data_ is ring-addressed via Index(world); never use linear local idx when
+    // bias != 0 (streamed large worlds). That wrote sky into the wrong slots →
+    // black columns after SetView while 128³ (bias=0) still looked fine.
     std::queue<int> q;
     for (int z = lz0; z < lz1; ++z) {
         for (int x = lx0; x < lx1; ++x) {
             RecalcHeightColumn(grid, x, z);
             for (int y = ly0; y < ly1; ++y) {
-                int idx = x + sizeX_ * (y + sizeY_ * z);
                 int wx = x + ox_, wy = y + oy_, wz = z + oz_;
+                int idx = Index(wx, wy, wz);
+                if (idx < 0) continue;
                 int blk = LightPack::Block(data_[(size_t)idx]);
                 int op = LightRules::OpacityAt(grid, wx, wy, wz);
                 int sky;
@@ -740,21 +744,25 @@ void LightMap::PropagateSky(GridData& grid, int lx0, int lx1, int ly0, int ly1, 
 }
 
 void LightMap::PropagateBlock(GridData& grid, int lx0, int lx1, int ly0, int ly1, int lz0, int lz1) {
+    // All data_ access via Index(world) — ring-safe (same bug class as PropagateSky).
     for (int z = lz0; z < lz1; ++z)
         for (int y = ly0; y < ly1; ++y)
             for (int x = lx0; x < lx1; ++x) {
-                int idx = x + sizeX_ * (y + sizeY_ * z);
+                int wx = x + ox_, wy = y + oy_, wz = z + oz_;
+                int idx = Index(wx, wy, wz);
+                if (idx < 0) continue;
                 int sky = LightPack::Sky(data_[(size_t)idx]);
                 data_[(size_t)idx] = LightPack::Make(sky, 0);
             }
 
     std::queue<int> q;
-    auto inR = [&](int x, int y, int z) {
-        return x >= lx0 && x < lx1 && y >= ly0 && y < ly1 && z >= lz0 && z < lz1;
+    auto inRLocal = [&](int lx, int ly, int lz) {
+        return lx >= lx0 && lx < lx1 && ly >= ly0 && ly < ly1 && lz >= lz0 && lz < lz1;
     };
-    auto setBlk = [&](int x, int y, int z, int blk) {
+    auto setBlkWorld = [&](int wx, int wy, int wz, int blk) {
         blk = LightPack::Clamp15(blk);
-        int idx = x + sizeX_ * (y + sizeY_ * z);
+        int idx = Index(wx, wy, wz);
+        if (idx < 0) return;
         int sky = LightPack::Sky(data_[(size_t)idx]);
         int cur = LightPack::Block(data_[(size_t)idx]);
         if (blk > cur) {
@@ -766,8 +774,9 @@ void LightMap::PropagateBlock(GridData& grid, int lx0, int lx1, int ly0, int ly1
     for (int z = lz0; z < lz1; ++z)
         for (int y = ly0; y < ly1; ++y)
             for (int x = lx0; x < lx1; ++x) {
-                int emit = LightRules::EmissionAt(grid, x + ox_, y + oy_, z + oz_);
-                if (emit > 0) setBlk(x, y, z, emit);
+                int wx = x + ox_, wy = y + oy_, wz = z + oz_;
+                int emit = LightRules::EmissionAt(grid, wx, wy, wz);
+                if (emit > 0) setBlkWorld(wx, wy, wz, emit);
             }
 
     static const int dx[6] = {1,-1,0,0,0,0};
@@ -782,16 +791,13 @@ void LightMap::PropagateBlock(GridData& grid, int lx0, int lx1, int ly0, int ly1
         LightIndexToWorld(*this, idx, x, y, z);
         for (int d = 0; d < 6; ++d) {
             int nx = x + dx[d], ny = y + dy[d], nz = z + dz[d];
-            // inR expects local — convert world neighbour to local for bounds
             int nlx = nx - ox_, nly = ny - oy_, nlz = nz - oz_;
-            if (!inR(nlx, nly, nlz)) continue;
+            if (!inRLocal(nlx, nly, nlz)) continue;
             int op = LightRules::OpacityAt(grid, nx, ny, nz);
             if (op >= 15) continue;
             // Exactly −1 per cell through any non-solid (MC/kiloblocks).
-            // Using op as step made water/soft cells eat 2+ levels and cut
-            // effective range of L=15 down to ~7–8.
             int nl = LightPack::SaturateSub(level, 1);
-            setBlk(nx, ny, nz, nl);
+            setBlkWorld(nx, ny, nz, nl);
         }
     }
 }

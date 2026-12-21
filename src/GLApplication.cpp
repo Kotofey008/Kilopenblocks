@@ -216,7 +216,9 @@ void GLApplication::EnsureRegionMeshes() {
         lightMap_.Init(grid);
     } else if (lightMap_.OriginX() != grid.originX
             || lightMap_.OriginY() != grid.originY
-            || lightMap_.OriginZ() != grid.originZ) {
+            || lightMap_.OriginZ() != grid.originZ
+            || lightMap_.BiasX() != grid.BiasX()
+            || lightMap_.BiasZ() != grid.BiasZ()) {
         const int oldOx = lightMap_.OriginX();
         const int oldOz = lightMap_.OriginZ();
         if (!lightMap_.RebaseToGrid(grid, oldOx, oldOz))
