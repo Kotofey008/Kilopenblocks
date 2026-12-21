@@ -3775,11 +3775,16 @@ void GridData::EnsureChunkBuffers() {
 }
 
 void GridData::CopyRegionsToChunk(int rx, int rz) {
-    // Binary / 3rd-party column layout (GridDataChunk.cpp):
+    // Binary / kiloblocks column layout (GridDataChunk.cpp):
     //   types:  sizeY*16 rows × 16 x  (row r = lz*sizeY + ly)
     //   states: same order, uint16 each
-    //   sun:    0x210 after types+states
-    // Index in grid is WORLD coords via CoordToIndex (originY often −64).
+    //   sun @ ry*0x3000, size 0x210:
+    //     +0x000 sunTop [16 z][16 x]  — first open sky height (uint8 y+1 after stop)
+    //     +0x100 sunUsed[16 z][16 x]  — highest solid/liquid + 1
+    //     +0x200 maxHeight4 [4 z][4 x] — max sunUsed in each 4×4 XZ tile
+    // Original Region::Update skips tiles with maxHeight4==0 → empty mesh until
+    // a local edit rebuilds height. We must write real sun tables for reverse
+    // compatibility. Load still tolerates all-zero sun (our engine ignores it).
     EnsureChunkBuffers();
     const int ry = sizeY > 0 ? (sizeY + 15) / 16 : 0;
     uint8_t* types = chunk_.data();
@@ -3789,7 +3794,8 @@ void GridData::CopyRegionsToChunk(int rx, int rz) {
 
     const int wx0 = originX + rx * 16;
     const int wz0 = originZ + rz * 16;
-    // Order matches 3rd-party: outer Z, then Y, row of 16 X
+    bool tracked = false;
+
     for (int lz = 0; lz < 16; ++lz) {
         for (int ly = 0; ly < sizeY; ++ly) {
             const int row = lz * sizeY + ly;
@@ -3798,13 +3804,89 @@ void GridData::CopyRegionsToChunk(int rx, int rz) {
                 if (idx < 0 || idx >= (int)cellTypes.size()) continue;
                 const int tOff = row * 16 + lx;
                 types[tOff] = cellTypes[(size_t)idx];
-                uint16_t st = cellStates[(size_t)idx];
+                uint16_t st = (idx < (int)cellStates.size()) ? cellStates[(size_t)idx] : 0;
                 std::memcpy(states + tOff * 2, &st, 2);
+                if (st & 0xC000) tracked = true;
             }
         }
     }
-    (void)sun;
-    chunkFlags_ = 0;
+
+    // --- sunTop / sunUsed / maxHeight4 (kiloblocks UpdateSunRays column scan) ---
+    uint8_t sunTop[16][16];
+    uint8_t sunUsed[16][16];
+    std::memset(sunTop, 0, sizeof(sunTop));
+    std::memset(sunUsed, 0, sizeof(sunUsed));
+
+    const int sy = sizeY > 0 ? sizeY : 0;
+    for (int lz = 0; lz < 16; ++lz) {
+        for (int lx = 0; lx < 16; ++lx) {
+            int y = sy - 1;
+            int highest = -1;
+            bool seenLiquid = false;
+            bool stopped = false;
+            while (y >= 0) {
+                const int idx = CoordToIndex(wx0 + lx, originY + y, wz0 + lz);
+                unsigned char t = 0;
+                unsigned short st = 0;
+                if (idx >= 0 && idx < (int)cellTypes.size()) {
+                    t = cellTypes[(size_t)idx];
+                    if (idx < (int)cellStates.size())
+                        st = cellStates[(size_t)idx];
+                }
+                if (highest < y) {
+                    if (t != 0 || HasLiquidState(st))
+                        highest = y;
+                }
+                // simpleLighting path: second liquid cell stops the sun column
+                if (HasLiquidState(st)) {
+                    if (seenLiquid) {
+                        stopped = true;
+                        break;
+                    }
+                    seenLiquid = true;
+                }
+                // Binary/kiloblocks sun stop: solid that blocks vertical FLOW_LIGHT
+                if (idx >= 0 && t != 0) {
+                    const int yn = IsLightFlowAllowed(idx, FlowYN);
+                    const int yp = IsLightFlowAllowed(idx, FlowYP);
+                    if (yn == 0 || yp == 0) {
+                        if (yp != 0)
+                            --y;
+                        stopped = true;
+                        break;
+                    }
+                }
+                --y;
+            }
+            (void)stopped;
+            int top = y + 1;
+            int used = highest + 1;
+            if (top < 0) top = 0;
+            if (top > 255) top = 255;
+            if (used < 0) used = 0;
+            if (used > 255) used = 255;
+            sunTop[lz][lx] = (uint8_t)top;
+            sunUsed[lz][lx] = (uint8_t)used;
+        }
+    }
+
+    for (int r = 0; r < 16; ++r) {
+        std::memcpy(sun + r * 16, sunTop[r], 16);
+        std::memcpy(sun + 0x100 + r * 16, sunUsed[r], 16);
+    }
+    for (int z4 = 0; z4 < 4; ++z4) {
+        for (int x4 = 0; x4 < 4; ++x4) {
+            int maxUsed = 0;
+            for (int lz = z4 * 4; lz < z4 * 4 + 4; ++lz)
+                for (int lx = x4 * 4; lx < x4 * 4 + 4; ++lx) {
+                    int u = sunUsed[lz][lx];
+                    if (u > maxUsed) maxUsed = u;
+                }
+            sun[0x200 + z4 * 4 + x4] = (uint8_t)maxUsed;
+        }
+    }
+
+    chunkFlags_ = tracked ? 1 : 0;
 }
 
 void GridData::CopyChunkToRegions(int rx, int rz) {
