@@ -338,8 +338,9 @@ void GLApplication::EnsureRegionMeshes() {
         int dirtyOx[16], dirtyOz[16];
         int nDirty = grid.CollectDirtyRegions(dirtyOx, dirtyOz, 16);
         // Higher drain when many columns dirty (day/night LUT catch-up).
-        // Place: 2/frame. Day/night catch-up of many cols: 3/frame (smooth, no hitch).
-        int kMaxDirtyCols = (nDirty > 8) ? 3 : 2;
+        // Place: 2/frame. Day/night wave (all resident cols): 4/frame so a full
+        // pass finishes in ~1–2s without a single-frame hitch.
+        int kMaxDirtyCols = (nDirty > 8) ? 4 : 2;
         int nRebuild = nDirty < kMaxDirtyCols ? nDirty : kMaxDirtyCols;
 
         for (int i = 0; i < nRebuild; ++i) {
@@ -515,11 +516,9 @@ void GLApplication::RenderWorld() {
 
     glEnable(GL_TEXTURE_2D);
     glTexEnvf(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
-    // Day/night without remesh: modulate baked daylight colors (weak-device friendly).
-    {
-        float ds = lightMap_.Empty() ? 1.f : lightMap_.GetDayScale();
-        glColor4f(ds, ds, ds, 1.f);
-    }
+    // Day/night is in baked vertex colours (GetLightColor + LUT). Do not multiply
+    // GetDayScale here — that double-dimmed meshes and fought residual-light fixes.
+    glColor4f(1.f, 1.f, 1.f, 1.f);
 #if defined(__ANDROID__)
     glDisable(GL_BLEND);
     glDisable(GL_ALPHA_TEST);
@@ -944,6 +943,7 @@ void GLApplication::OnWorldChanged() {
     LOGI("OnWorldChanged epoch=%d slot=%d — clear meshes + reupload textures",
          game_.GetWorldEpoch(), game_.GetActiveSaveSlot());
     regionMeshes_.clear();
+    dayNightRemeshQuant_ = -1; // force day/night dirty wave after reload
     blocksAtlas_.InvalidateGL();
     waterTex_.InvalidateGL();
     lavaTex_.InvalidateGL();
@@ -1071,17 +1071,22 @@ void GLApplication::Frame() {
     if (!lightMap_.Empty()) {
         // Match Clouds::SetSkyLightScale path: 0.2 + 0.8 * dayFactor (night not pure black)
         float newB = 0.2f + 0.8f * dayF;
-        float oldB = lightMap_.GetBrightness();
         lightMap_.SetBrightness(newB);
-        lightMap_.UpdateLightMap();
-        // Brightness changed → rebuild 16×16 additive LUT (sky + block L>0) and
-        // remesh so baked vertex colours track day/night. Torches stay bright.
-        float db = newB - oldB;
-        if (db < 0.f) db = -db;
-        if (db >= 0.08f) {
+        lightMap_.UpdateLightMap(); // rebuilds 16×16 LUT when brightness changes
+        // Vertex colours bake GetLightColor at mesh build time. Continuous day/night
+        // only moves brightness by ~0.001/frame, so the old |Δ|>=0.08 gate almost
+        // never fired → residual lighting until a block edit forced remesh.
+        // Quantize brightness (~0.025 steps) and dirty all resident columns once
+        // per step; EnsureRegionMeshes drains 2–3 cols/frame (no hitch).
+        int quant = (int)(newB * 40.f + 0.5f); // 0..40 over brightness range
+        if (quant != dayNightRemeshQuant_) {
+            dayNightRemeshQuant_ = quant;
+            (void)lightMap_.ConsumeTableDirty();
             GridData& g = game_.GetGrid();
             for (size_t i = 0; i < regionMeshes_.size(); ++i)
                 g.MarkRegionDirty(regionMeshes_[i].ox, 0, regionMeshes_[i].oz);
+        } else {
+            (void)lightMap_.ConsumeTableDirty();
         }
     }
     // Binary UpdateWaterState @ 0xa1040: gate on +0x2d8 vs now; period +0x2d4=200.

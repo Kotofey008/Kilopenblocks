@@ -68,4 +68,7 @@ private:
     SkyBox skyBox_;
     Font hudFont_;
     MeshBuffer hudMesh_;
+    // Day/night: mesh vertex colours bake GetLightColor(LUT). Remesh when
+    // quantized brightness steps so gradual cycle does not leave stale light.
+    int dayNightRemeshQuant_ = -1;
 };
