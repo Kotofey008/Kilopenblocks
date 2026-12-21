@@ -1096,7 +1096,11 @@ void Game::Play(int slot, bool forceNew) {
     header_.seed = (uint64_t)seed;
     header_.groundLevel = (terrainType_ == TerrainType::Flat) ? flatGroundLevel_
                         : (terrainType_ == TerrainType::Test) ? testGroundLevel_ : 0.5f;
+    if (header_.groundLevel < 0.f) header_.groundLevel = 0.f;
+    if (header_.groundLevel > 1.f) header_.groundLevel = 1.f;
     header_.flyingBlocks = (terrainType_ == TerrainType::Test) ? testFlyingBlocks_ : 0.f;
+    if (header_.flyingBlocks < 0.f) header_.flyingBlocks = 0.f;
+    if (header_.flyingBlocks > 1.f) header_.flyingBlocks = 1.f;
     genTest_.Init(grid_, seed, testGroundLevel_, testFlyingBlocks_);
     genFlat_.Init(grid_, seed, flatGroundLevel_);
     genEarth_.Init(grid_, seed);
@@ -1562,10 +1566,10 @@ void Game::UpdateTestGroundLevel() {
                 if (idx >= kWorldSizeCount) idx = kWorldSizeCount - 1;
                 int sizeY = table[idx][1];
                 if (sizeY < 16) sizeY = 128;
+                // Match binary/kiloblocks Flat: SliderLevel(4, sizeY/2, slider)
                 int minL = 4;
-                int maxL = sizeY - 4;
+                int maxL = sizeY / 2;
                 if (maxL < minL) maxL = minL;
-                // Same formula as TerrainGeneratorFlat::Init → SliderLevel
                 int h = sliderLevel(minL, maxL, mapped);
                 char buf[32];
                 std::snprintf(buf, sizeof(buf), "%d", h);
@@ -1582,15 +1586,9 @@ void Game::UpdateTestGroundLevel() {
                 if (v > 1.f) v = 1.f;
                 float mapped = 1.f - v;
                 testGroundLevel_ = mapped;
-                int idx = terrainSizeIndex_;
-                if (idx < 0) idx = 0;
-                if (idx >= kWorldSizeCount) idx = kWorldSizeCount - 1;
-                int sizeY = table[idx][1];
-                if (sizeY < 16) sizeY = 128;
-                int minL = 4;
-                int maxL = sizeY - 4;
-                if (maxL < minL) maxL = minL;
-                // Match TerrainGeneratorTest::Init → SliderLevel(4, sizeY-4, …)
+                // Match binary/kiloblocks Test: SliderLevel(2, 0x2e, slider) — fixed max 46
+                int minL = 2;
+                int maxL = 0x2e;
                 int h = sliderLevel(minL, maxL, mapped);
                 char buf[32];
                 std::snprintf(buf, sizeof(buf), "%d", h);
@@ -3454,13 +3452,18 @@ void Game::UpdateAndSaveGameHeader() {
     }
     hdr.terrainType = (int)terrainType_;
     // Persist generator sliders so reload/stream matches create (EXPS fields).
+    // EXPS groundLevel / flyingBlocks are 0..1 UI sliders (binary float fields).
     if (terrainType_ == TerrainType::Flat)
         hdr.groundLevel = flatGroundLevel_;
     else if (terrainType_ == TerrainType::Test)
         hdr.groundLevel = testGroundLevel_;
     else
         hdr.groundLevel = 0.5f;
+    if (hdr.groundLevel < 0.f) hdr.groundLevel = 0.f;
+    if (hdr.groundLevel > 1.f) hdr.groundLevel = 1.f;
     hdr.flyingBlocks = (terrainType_ == TerrainType::Test) ? testFlyingBlocks_ : 0.f;
+    if (hdr.flyingBlocks < 0.f) hdr.flyingBlocks = 0.f;
+    if (hdr.flyingBlocks > 1.f) hdr.flyingBlocks = 1.f;
     hdr.seed = (uint64_t)worldSeed_;
     hdr.timeOfDay = worldTimeMs_;
     hdr.timeShift = worldTimeMs_;

@@ -569,9 +569,9 @@ TerrainGeneratorEarth::TerrainGeneratorEarth()
 }
 
 void TerrainGeneratorEarth::Init(GridRegion& grid, long long seed) {
-  // Ghidra TerrainGeneratorEarth::Init @ 0x... — shape scale 0.04995 (not 0.0999 Shore-era)
+  // Binary / kiloblocks TerrainGeneratorEarth::Init — shape scale 0.0999
   random_.SetSeed(seed);
-  shapeNoise_.Init(random_, 6, 0.5f, 2.0f, 0.04995f);
+  shapeNoise_.Init(random_, 6, 0.5f, 2.0f, 0.0999f);
   lowNoise_.Init(random_, 6, 0.5f, 2.0f, 0.021f);
   highNoise_.Init(random_, 6, 0.5f, 2.0f, 0.021f);
   sandNoise_.Init(random_, 4, 0.5f, 2.0f, 0.0187f);
@@ -1432,18 +1432,24 @@ void TerrainGenerator::GenerateRange(GridData& g, int x0, int z0, int x1, int z1
 }
 
 void TerrainGeneratorFlat::Init(GridData& grid, int64_t seed, float levelSlider) {
+    // kiloblocks GameSave: Init(region, 4, worldSizes[y]/2, seed, groundLevel)
+    // maxLevel = sizeY/2 (not sizeY-4). EXPS groundLevel is 0..1 slider.
     GridRegion dummy;
     dummy.sizeY = grid.sizeY > 0 ? grid.sizeY : 128;
-    Init(dummy, 4, dummy.sizeY - 4, seed, levelSlider);
+    int maxL = dummy.sizeY / 2;
+    if (maxL < 4) maxL = 4;
+    Init(dummy, 4, maxL, seed, levelSlider);
 }
 void TerrainGeneratorFlat::Generate(GridData& grid, int x0, int z0, int x1, int z1) {
     GenerateRange(grid, x0, z0, x1, z1);
 }
 
 void TerrainGeneratorTest::Init(GridData& grid, int64_t seed, float levelSlider, float flying) {
+    // kiloblocks/binary: Init(region, 2, 0x2e, seed, groundLevel, flyingBlocks)
+    // maxLevel fixed at 46 — independent of world sizeY. EXPS stores 0..1 slider.
     GridRegion dummy;
     dummy.sizeY = grid.sizeY > 0 ? grid.sizeY : 128;
-    Init(dummy, 4, dummy.sizeY - 4, seed, levelSlider, flying);
+    Init(dummy, 2, 0x2e, seed, levelSlider, flying);
 }
 void TerrainGeneratorTest::Generate(GridData& grid, int x0, int z0, int x1, int z1) {
     GenerateRange(grid, x0, z0, x1, z1);
