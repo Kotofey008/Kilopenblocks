@@ -1015,7 +1015,7 @@ void Game::Play(int slot, bool forceNew) {
                 if (grid_.IsStreamingWorld()) {
                     grid_.SetView(pp.x, pp.z);
                     while (grid_.HasPendingStreaming())
-                        grid_.ProcessStreaming(8);
+                        grid_.ProcessStreaming(1);
                     grid_.FillMissingResidentColumns(true);
                 }
             }
@@ -1155,7 +1155,7 @@ void Game::Play(int slot, bool forceNew) {
         if (grid_.IsStreamingWorld()) {
             grid_.SetView(pp.x, pp.z);
             while (grid_.HasPendingStreaming())
-                grid_.ProcessStreaming(8);
+                grid_.ProcessStreaming(1);
         }
         grid_.FillMissingResidentColumns(true);
     }
@@ -1258,7 +1258,7 @@ void Game::Update(float frameDt) {
                 grid_.SetView(pp.x, pp.z);
                 // Drain 1–2 columns/frame (kiloblocks ProcessChunk) to avoid hitch
                 if (grid_.HasPendingStreaming())
-                    grid_.ProcessStreaming(2);
+                    grid_.ProcessStreaming(1);
             }
             crosshairHit_ = player_->GetHitTrace();
         } else {

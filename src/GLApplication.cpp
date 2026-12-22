@@ -336,48 +336,76 @@ void GLApplication::EnsureRegionMeshes() {
 
     // ---- 2b) Dirty XZ columns — budgeted mesh rebuild ----
     // Sparse dirtyRegionIndices_ — skip entirely when idle (no O(world) scan).
-    if (grid.AnyRegionDirty()) {
+    // Global hard cap on RegionMesher::Build this frame. Full dirty columns
+    // (all Y) are drained across frames via per-column Y cursor so we never
+    // re-rebuild the same first slabs forever.
+    int buildsLeft = 2;
+    // key = (ox<<32)|oz → next world Y to rebuild (aligned)
+    static std::unordered_map<uint64_t, int> s_colNextOy;
+
+    if (grid.AnyRegionDirty() && buildsLeft > 0) {
         int dirtyOx[16], dirtyOz[16];
         int nDirty = grid.CollectDirtyRegions(dirtyOx, dirtyOz, 16);
-        // Higher drain when many columns dirty (day/night LUT catch-up).
-        // Place: 2/frame. Day/night wave (all resident cols): 4/frame so a full
-        // pass finishes in ~1–2s without a single-frame hitch.
-        int kMaxDirtyCols = (nDirty > 8) ? 4 : 2;
-        int nRebuild = nDirty < kMaxDirtyCols ? nDirty : kMaxDirtyCols;
-
-        for (int i = 0; i < nRebuild; ++i) {
+        for (int i = 0; i < nDirty && buildsLeft > 0; ++i) {
             const int ox = dirtyOx[i];
             const int oz = dirtyOz[i];
-            // Sky for newly streamed columns (SetView rebase leaves new strips dark).
+            const uint64_t key = (uint64_t)(uint32_t)ox << 32 | (uint32_t)oz;
+
             if (!lightMap_.Empty())
                 lightMap_.RefreshColumnSky(grid, ox, oz, 1, 1);
-            // Rebuild every Y-slab already resident for this XZ column.
-            for (size_t mi = 0; mi < regionMeshes_.size(); ++mi) {
-                if (regionMeshes_[mi].ox == ox && regionMeshes_[mi].oz == oz)
-                    rebuildOne(ox, regionMeshes_[mi].oy, oz);
-            }
-            // Ensure view-ring Y slabs for this column (binary column = full height).
-            for (int dy = -rad; dy <= rad; ++dy) {
+
+            // Ordered Y list for this column in view ring (bottom→top).
+            int yList[64];
+            int nY = 0;
+            for (int dy = -rad; dy <= rad && nY < 64; ++dy) {
                 int oy = cy + dy * 16;
                 if (oy < wMinY || oy >= wMaxY) continue;
-                if (!hasMesh(ox, oy, oz))
-                    rebuildOne(ox, oy, oz);
+                yList[nY++] = oy;
             }
-            grid.ClearRegionDirtyAt(ox, oz);
+            if (nY == 0) {
+                grid.ClearRegionDirtyAt(ox, oz);
+                s_colNextOy.erase(key);
+                continue;
+            }
+            int startOy = cy; // prefer near camera first pass
+            auto it = s_colNextOy.find(key);
+            if (it != s_colNextOy.end()) startOy = it->second;
+
+            int startIdx = 0;
+            for (int yi = 0; yi < nY; ++yi) {
+                if (yList[yi] >= startOy) { startIdx = yi; break; }
+                startIdx = yi;
+            }
+
+            int builtHere = 0;
+            for (int k = 0; k < nY && buildsLeft > 0; ++k) {
+                int yi = (startIdx + k) % nY;
+                rebuildOne(ox, yList[yi], oz);
+                --buildsLeft;
+                ++builtHere;
+                if (k + 1 < nY && buildsLeft > 0) continue;
+                if (k + 1 >= nY) {
+                    // Full pass of Y list done
+                    grid.ClearRegionDirtyAt(ox, oz);
+                    s_colNextOy.erase(key);
+                } else {
+                    // Resume next frame at next Y
+                    s_colNextOy[key] = yList[(yi + 1) % nY];
+                }
+                break;
+            }
+            (void)builtHere;
         }
     }
 
-    // ---- 3) Stream missing view-ring slots (same frame as dirty — binary does) ----
-    int budget = 8;
-    if (regionMeshes_.size() < (size_t)((2 * rad + 1) * (2 * rad + 1)))
-        budget = 16;
-
+    // ---- 3) Missing view-ring slots — remaining budget only (never 8–16/frame) ----
     int built = 0;
-    for (int r = 0; r <= rad && built < budget; ++r) {
-        for (int dz = -r; dz <= r && built < budget; ++dz) {
-            for (int dx = -r; dx <= r && built < budget; ++dx) {
+    const int ringBudget = buildsLeft > 0 ? buildsLeft : 0;
+    for (int r = 0; r <= rad && built < ringBudget; ++r) {
+        for (int dz = -r; dz <= r && built < ringBudget; ++dz) {
+            for (int dx = -r; dx <= r && built < ringBudget; ++dx) {
                 if (r > 0 && std::abs(dx) != r && std::abs(dz) != r) continue;
-                for (int dy = -rad; dy <= rad && built < budget; ++dy) {
+                for (int dy = -rad; dy <= rad && built < ringBudget; ++dy) {
                     int ox = cx + dx * 16;
                     int oy = cy + dy * 16;
                     int oz = cz + dz * 16;
@@ -385,7 +413,6 @@ void GLApplication::EnsureRegionMeshes() {
                     if (oy < wMinY || oy >= wMaxY) continue;
                     if (oz < wMinZ || oz >= wMaxZ) continue;
                     if (hasMesh(ox, oy, oz)) continue;
-                    // Lightmap was full-built at Init; streaming only needs mesh.
                     rebuildOne(ox, oy, oz);
                     ++built;
                 }

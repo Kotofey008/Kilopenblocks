@@ -4505,74 +4505,66 @@ int GridData::FillMissingResidentColumns(bool saveToStorage) {
 }
 
 int GridData::ProcessStreaming(int budget) {
-    if (budget < 1) budget = 1;
+    (void)budget;
+    // Hard cap: at most one column load/gen OR one deferred save per call.
+    // Crossing a chunk boundary queues a strip of pendingLoads_; draining
+    // 2 gens + 2 LZ4 saves + 5×N mesh slabs in one frame was the remaining hitch.
     int done = 0;
 
-    // Saves first (free slots / persist leaving columns) — usually few.
-    while (done < budget && !pendingSaves_.empty()) {
-        PendingColumn pc = pendingSaves_.back();
-        pendingSaves_.pop_back();
-        // rx/rz are relative to the origin AT queue time. After SetView the
-        // origin moved; saves must use the OLD local indices captured in pc.
-        // We stored worldX/worldZ — recompute rx/rz against CURRENT origin only
-        // if the column is still inside (should not be). Prefer world-based
-        // pack: temporarily set chunk world and copy from absolute coords.
-        // SaveColumn uses originX+rx*16 — only valid if origin still matches.
-        // Capture: queue stores rx/rz against old origin; after shift those
-        // cells were zeroed. Saves MUST happen before the shift clears data.
-        // (SetView performs saves synchronously for leaving columns; queue is
-        // for any residual. If still pending, try world-relative.)
-        const int rx = (pc.worldX - originX) / 16;
-        const int rz = (pc.worldZ - originZ) / 16;
-        if (rx >= 0 && rz >= 0 && rx * 16 < sizeX && rz * 16 < sizeZ)
-            SaveColumn(rx, rz);
-        ++done;
-    }
-
-    while (done < budget && !pendingLoads_.empty()) {
-        // Front-to-back so earlier (closer-to-player when queued) loads first
+    // 1) One load / generate (visible holes first)
+    if (!pendingLoads_.empty()) {
         PendingColumn pc = pendingLoads_.front();
         pendingLoads_.erase(pendingLoads_.begin());
         const int rx = (pc.worldX - originX) / 16;
         const int rz = (pc.worldZ - originZ) / 16;
-        if (rx < 0 || rz < 0 || rx * 16 >= sizeX || rz * 16 >= sizeZ) {
-            ++done;
-            continue;
-        }
-        // Outside logical world → leave air
-        if (pc.worldX < logicalMinX_ || pc.worldX >= logicalMaxX_ ||
-            pc.worldZ < logicalMinZ_ || pc.worldZ >= logicalMaxZ_) {
-            ++done;
-            continue;
-        }
-        bool needGen = !LoadColumn(rx, rz, pc.worldX, pc.worldZ);
-        if (!needGen && streamGenFn_ && sizeY > 0) {
-            // Empty EXP1 object from interrupted stream — sample, don't scan full volume.
-            bool anySolid = false;
-            const int ySamples[] = { sizeY / 4, sizeY / 2, (sizeY * 3) / 4, sizeY > 0 ? sizeY - 1 : 0 };
-            for (int si = 0; si < 4 && !anySolid; ++si) {
-                int ly = ySamples[si];
-                if (ly < 0 || ly >= sizeY) continue;
-                for (int lz = 0; lz < 16 && !anySolid; lz += 4)
-                    for (int lx = 0; lx < 16 && !anySolid; lx += 4) {
-                        int idx = CoordToIndex(pc.worldX + lx, originY + ly, pc.worldZ + lz);
-                        if (idx >= 0 && cellTypes[(size_t)idx] != 0)
-                            anySolid = true;
-                    }
+        if (rx >= 0 && rz >= 0 && rx * 16 < sizeX && rz * 16 < sizeZ
+            && pc.worldX >= logicalMinX_ && pc.worldX < logicalMaxX_
+            && pc.worldZ >= logicalMinZ_ && pc.worldZ < logicalMaxZ_) {
+            bool needGen = !LoadColumn(rx, rz, pc.worldX, pc.worldZ);
+            if (!needGen && streamGenFn_ && sizeY > 0) {
+                bool anySolid = false;
+                const int ySamples[] = { sizeY / 4, sizeY / 2, (sizeY * 3) / 4,
+                                         sizeY > 0 ? sizeY - 1 : 0 };
+                for (int si = 0; si < 4 && !anySolid; ++si) {
+                    int ly = ySamples[si];
+                    if (ly < 0 || ly >= sizeY) continue;
+                    for (int lz = 0; lz < 16 && !anySolid; lz += 4)
+                        for (int lx = 0; lx < 16 && !anySolid; lx += 4) {
+                            int idx = CoordToIndex(pc.worldX + lx, originY + ly, pc.worldZ + lz);
+                            if (idx >= 0 && cellTypes[(size_t)idx] != 0)
+                                anySolid = true;
+                        }
+                }
+                if (!anySolid) needGen = true;
             }
-            if (!anySolid) needGen = true;
+            if (needGen && streamGenFn_) {
+                SetBatchFlag(1);
+                streamGenFn_(streamGenUser_, *this, pc.worldX, pc.worldZ,
+                             pc.worldX + 16, pc.worldZ + 16);
+                SetBatchFlag(0);
+                SyncHierarchyColumn(rx, rz);
+                PendingColumn savePc;
+                savePc.rx = rx;
+                savePc.rz = rz;
+                savePc.worldX = pc.worldX;
+                savePc.worldZ = pc.worldZ;
+                pendingSaves_.push_back(savePc);
+                MarkColumnModified(rx, rz);
+            }
+            MarkColumnAndNeighborsDirty(pc.worldX, pc.worldZ);
         }
-        if (needGen && streamGenFn_) {
-            // kiloblocks FillRegions: missing object → generator, then persist
-            SetBatchFlag(1);
-            streamGenFn_(streamGenUser_, *this, pc.worldX, pc.worldZ,
-                         pc.worldX + 16, pc.worldZ + 16);
-            SetBatchFlag(0);
+        ++done;
+        return done; // never gen+save same frame
+    }
+
+    // 2) One deferred save (generated columns / residual)
+    if (!pendingSaves_.empty()) {
+        PendingColumn pc = pendingSaves_.back();
+        pendingSaves_.pop_back();
+        const int rx = (pc.worldX - originX) / 16;
+        const int rz = (pc.worldZ - originZ) / 16;
+        if (rx >= 0 && rz >= 0 && rx * 16 < sizeX && rz * 16 < sizeZ)
             SaveColumn(rx, rz);
-            SyncHierarchyColumn(rx, rz); // gen may leave 0x4000 bits
-        }
-        // LoadColumn already updated hierarchy for liquids; skip full-column scan.
-        MarkColumnAndNeighborsDirty(pc.worldX, pc.worldZ);
         ++done;
     }
     return done;
