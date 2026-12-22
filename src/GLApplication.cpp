@@ -288,11 +288,18 @@ void GLApplication::EnsureRegionMeshes() {
     int cz = ((int)cam.z) & ~15;
 
     int wMinX = (int)grid.worldMin.x & ~15;
-    int wMinY = (int)grid.worldMin.y & ~15;
     int wMinZ = (int)grid.worldMin.z & ~15;
     int wMaxX = ((int)grid.worldMax.x + 15) & ~15;
-    int wMaxY = ((int)grid.worldMax.y + 15) & ~15;
     int wMaxZ = ((int)grid.worldMax.z + 15) & ~15;
+    // Y must follow the resident grid (originY/sizeY). Stale worldMin.y (e.g. -64
+    // after y-origin=0) or empty [min,max) made the slab budget path clear dirty
+    // with nY==0 and left the world mesh-less.
+    int wMinY = grid.originY & ~15;
+    int wMaxY = (grid.originY + grid.sizeY + 15) & ~15;
+    if (wMaxY <= wMinY) {
+        wMinY = (int)grid.worldMin.y & ~15;
+        wMaxY = ((int)grid.worldMax.y + 15) & ~15;
+    }
 
     // ---- 1) GC far past view distance (ALWAYS — binary dirty is not a global stop) ----
     {
@@ -336,76 +343,56 @@ void GLApplication::EnsureRegionMeshes() {
 
     // ---- 2b) Dirty XZ columns — budgeted mesh rebuild ----
     // Sparse dirtyRegionIndices_ — skip entirely when idle (no O(world) scan).
-    // Global hard cap on RegionMesher::Build this frame. Full dirty columns
-    // (all Y) are drained across frames via per-column Y cursor so we never
-    // re-rebuild the same first slabs forever.
-    int buildsLeft = 2;
-    // key = (ox<<32)|oz → next world Y to rebuild (aligned)
-    static std::unordered_map<uint64_t, int> s_colNextOy;
-
-    if (grid.AnyRegionDirty() && buildsLeft > 0) {
+    // Dirty XZ columns — rebuild all needed Y slabs, then clear dirty.
+    // A previous per-frame slab budget + yList cursor could clear dirty with
+    // nY==0 or starve the view-ring fill so no solid meshes ever appeared.
+    // Cap columns/frame (not total slabs) to limit hitch without breaking render.
+    if (grid.AnyRegionDirty()) {
         int dirtyOx[16], dirtyOz[16];
         int nDirty = grid.CollectDirtyRegions(dirtyOx, dirtyOz, 16);
-        for (int i = 0; i < nDirty && buildsLeft > 0; ++i) {
+        int kMaxDirtyCols = (nDirty > 8) ? 3 : 2;
+        int nRebuild = nDirty < kMaxDirtyCols ? nDirty : kMaxDirtyCols;
+
+        for (int i = 0; i < nRebuild; ++i) {
             const int ox = dirtyOx[i];
             const int oz = dirtyOz[i];
-            const uint64_t key = (uint64_t)(uint32_t)ox << 32 | (uint32_t)oz;
-
             if (!lightMap_.Empty())
                 lightMap_.RefreshColumnSky(grid, ox, oz, 1, 1);
-
-            // Ordered Y list for this column in view ring (bottom→top).
-            int yList[64];
-            int nY = 0;
-            for (int dy = -rad; dy <= rad && nY < 64; ++dy) {
+            // Rebuild every existing Y-slab for this XZ column.
+            for (size_t mi = 0; mi < regionMeshes_.size(); ++mi) {
+                if (regionMeshes_[mi].ox == ox && regionMeshes_[mi].oz == oz)
+                    rebuildOne(ox, regionMeshes_[mi].oy, oz);
+            }
+            // Ensure view-ring Y slabs for this column (full height coverage).
+            for (int dy = -rad; dy <= rad; ++dy) {
                 int oy = cy + dy * 16;
                 if (oy < wMinY || oy >= wMaxY) continue;
-                yList[nY++] = oy;
+                if (!hasMesh(ox, oy, oz))
+                    rebuildOne(ox, oy, oz);
             }
-            if (nY == 0) {
-                grid.ClearRegionDirtyAt(ox, oz);
-                s_colNextOy.erase(key);
-                continue;
+            // Also cover full world Y for this column (not only camera±rad) so
+            // low/high terrain is not left mesh-less when the player is mid-height.
+            for (int oy = wMinY; oy < wMaxY; oy += 16) {
+                if (!hasMesh(ox, oy, oz))
+                    rebuildOne(ox, oy, oz);
             }
-            int startOy = cy; // prefer near camera first pass
-            auto it = s_colNextOy.find(key);
-            if (it != s_colNextOy.end()) startOy = it->second;
-
-            int startIdx = 0;
-            for (int yi = 0; yi < nY; ++yi) {
-                if (yList[yi] >= startOy) { startIdx = yi; break; }
-                startIdx = yi;
-            }
-
-            int builtHere = 0;
-            for (int k = 0; k < nY && buildsLeft > 0; ++k) {
-                int yi = (startIdx + k) % nY;
-                rebuildOne(ox, yList[yi], oz);
-                --buildsLeft;
-                ++builtHere;
-                if (k + 1 < nY && buildsLeft > 0) continue;
-                if (k + 1 >= nY) {
-                    // Full pass of Y list done
-                    grid.ClearRegionDirtyAt(ox, oz);
-                    s_colNextOy.erase(key);
-                } else {
-                    // Resume next frame at next Y
-                    s_colNextOy[key] = yList[(yi + 1) % nY];
-                }
-                break;
-            }
-            (void)builtHere;
+            grid.ClearRegionDirtyAt(ox, oz);
         }
     }
 
-    // ---- 3) Missing view-ring slots — remaining budget only (never 8–16/frame) ----
+    // ---- 3) Stream missing view-ring slots ----
+    // Modest budget: enough to fill the ring after load without multi-frame
+    // permanent holes. Prefer near-camera shell first (r=0..rad).
+    int budget = 6;
+    if (regionMeshes_.size() < (size_t)((2 * rad + 1) * (2 * rad + 1)))
+        budget = 12;
+
     int built = 0;
-    const int ringBudget = buildsLeft > 0 ? buildsLeft : 0;
-    for (int r = 0; r <= rad && built < ringBudget; ++r) {
-        for (int dz = -r; dz <= r && built < ringBudget; ++dz) {
-            for (int dx = -r; dx <= r && built < ringBudget; ++dx) {
+    for (int r = 0; r <= rad && built < budget; ++r) {
+        for (int dz = -r; dz <= r && built < budget; ++dz) {
+            for (int dx = -r; dx <= r && built < budget; ++dx) {
                 if (r > 0 && std::abs(dx) != r && std::abs(dz) != r) continue;
-                for (int dy = -rad; dy <= rad && built < ringBudget; ++dy) {
+                for (int dy = -rad; dy <= rad && built < budget; ++dy) {
                     int ox = cx + dx * 16;
                     int oy = cy + dy * 16;
                     int oz = cz + dz * 16;
@@ -419,6 +406,22 @@ void GLApplication::EnsureRegionMeshes() {
             }
         }
     }
+    // Fill any remaining missing slabs over full resident Y near the player
+    // (XZ within rad) so vertical coverage is complete even if dy-ring missed.
+    for (int dz = -rad; dz <= rad && built < budget; ++dz) {
+        for (int dx = -rad; dx <= rad && built < budget; ++dx) {
+            int ox = cx + dx * 16;
+            int oz = cz + dz * 16;
+            if (ox < wMinX || ox >= wMaxX) continue;
+            if (oz < wMinZ || oz >= wMaxZ) continue;
+            for (int oy = wMinY; oy < wMaxY && built < budget; oy += 16) {
+                if (hasMesh(ox, oy, oz)) continue;
+                rebuildOne(ox, oy, oz);
+                ++built;
+            }
+        }
+    }
+
     indexEpoch = regionMeshes_.size();
 }
 
