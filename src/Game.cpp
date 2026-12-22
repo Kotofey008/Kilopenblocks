@@ -220,6 +220,7 @@ void Game::InitUI() {
         Localization::Instance().LoadLanguage("en");
     scene_.Load("scenes/start.scene");
     ApplySceneConfigs();
+    ApplyTouchSensitivity(sensitivity_); // EXPG after scene (do not use scene 0.33)
     LoadUIPanelsFromScene();
     // GameUIMetrics → $buttonSize / $screenSize (Phone default)
     ApplyUIMetrics();
@@ -853,10 +854,11 @@ void Game::HandleTouchPress(int x, int y) {
 
 
 void Game::ApplySceneConfigs() {
-    // EntityPlayerSet → player set + look sensitivity
+    // EntityPlayerSet → player set. Do NOT write InputMgr sensitivity here:
+    // start.scene TouchSensitivity (~0.33) used to overwrite EXPG after
+    // LoadGameSettingsFile → slider "1" never matched actual look scale.
     if (scene_.playerSet.present) {
         playerSet_.SetConfig(scene_.playerSet);
-        input_.SetTouchSensitivity(scene_.playerSet.touchSensitivity);
     }
     // Camera projection (pose still follows player each frame)
     if (scene_.camera.present) {
@@ -2457,10 +2459,8 @@ void Game::ApplyControlsSettings() {
         screenSizeEnum_ = static_cast<ScreenSizeEnum>(pendingScreenSize_);
         ApplyUIMetrics();
     }
-    if (pendingSensitivity_ != sensitivity_) {
-        sensitivity_ = pendingSensitivity_;
-        ApplyTouchSensitivity(sensitivity_);
-    }
+    sensitivity_ = pendingSensitivity_;
+    ApplyTouchSensitivity(sensitivity_);
     UpdateAndSaveGameSettings(state_);
 }
 

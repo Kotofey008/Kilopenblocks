@@ -3845,16 +3845,12 @@ void GridData::CopyRegionsToChunk(int rx, int rz) {
                     }
                     seenLiquid = true;
                 }
-                // Binary/kiloblocks sun stop: solid that blocks vertical FLOW_LIGHT
-                if (idx >= 0 && t != 0) {
-                    const int yn = IsLightFlowAllowed(idx, FlowYN);
-                    const int yp = IsLightFlowAllowed(idx, FlowYP);
-                    if (yn == 0 || yp == 0) {
-                        if (yp != 0)
-                            --y;
-                        stopped = true;
-                        break;
-                    }
+                // Sun height for EXP1: stop on non-air non-liquid (opaque enough for
+                // maxHeight4). Avoid IsLightFlowAllowed per cell — that dominated
+                // SaveColumn cost and tanked SetView / menu FPS.
+                if (t != 0 && !HasLiquidState(st)) {
+                    stopped = true;
+                    break;
                 }
                 --y;
             }
@@ -4018,9 +4014,9 @@ void GridData::CloseStorage() {
 }
 
 bool GridData::SaveWorld(const char* path) {
-    // Flush resident columns into EXP1 only.
-    // Header object must remain EXPS GameHeader (set by Game::UpdateAndSaveGameHeader).
-    // Never overwrite it with raw int bounds — that broke list UI and load.
+    // Flush *modified* resident columns only (kiloblocks ChunkColumn.modified).
+    // Full-window SaveColumn was O(cols × sizeY × material) + LZ4 + disk txn per
+    // column → multi-100ms hitch on every OpenMenu / EnterGameList after sun tables.
     if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) return false;
     if (!storage_ || !storage_->IsOpen()) {
         if (!OpenStorage(path, true)) return false;
@@ -4028,10 +4024,20 @@ bool GridData::SaveWorld(const char* path) {
 
     const int rxCount = (sizeX + 15) / 16;
     const int rzCount = (sizeZ + 15) / 16;
+    EnsureColumnModifiedSize();
+    const bool txn = storage_->BeginTransaction();
     for (int rz = 0; rz < rzCount; ++rz) {
         for (int rx = 0; rx < rxCount; ++rx) {
-            if (!SaveColumn(rx, rz)) return false;
+            if (!IsColumnModified(rx, rz)) continue;
+            if (!SaveColumn(rx, rz, /*useTransaction=*/false)) {
+                if (txn) storage_->CancelTransaction();
+                return false;
+            }
         }
+    }
+    if (txn && !storage_->CommitTransaction()) {
+        storage_->CancelTransaction();
+        return false;
     }
     return true;
 }
@@ -4540,17 +4546,19 @@ int GridData::ProcessStreaming(int budget) {
         }
         bool needGen = !LoadColumn(rx, rz, pc.worldX, pc.worldZ);
         if (!needGen && streamGenFn_ && sizeY > 0) {
-            // Empty EXP1 object from interrupted stream / resize — treat as miss.
+            // Empty EXP1 object from interrupted stream — sample, don't scan full volume.
             bool anySolid = false;
-            for (int lz = 0; lz < 16 && !anySolid; ++lz)
-                for (int lx = 0; lx < 16 && !anySolid; ++lx)
-                    for (int ly = 0; ly < sizeY; ++ly) {
+            const int ySamples[] = { sizeY / 4, sizeY / 2, (sizeY * 3) / 4, sizeY > 0 ? sizeY - 1 : 0 };
+            for (int si = 0; si < 4 && !anySolid; ++si) {
+                int ly = ySamples[si];
+                if (ly < 0 || ly >= sizeY) continue;
+                for (int lz = 0; lz < 16 && !anySolid; lz += 4)
+                    for (int lx = 0; lx < 16 && !anySolid; lx += 4) {
                         int idx = CoordToIndex(pc.worldX + lx, originY + ly, pc.worldZ + lz);
-                        if (idx >= 0 && cellTypes[(size_t)idx] != 0) {
+                        if (idx >= 0 && cellTypes[(size_t)idx] != 0)
                             anySolid = true;
-                            break;
-                        }
                     }
+            }
             if (!anySolid) needGen = true;
         }
         if (needGen && streamGenFn_) {
