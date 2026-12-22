@@ -1331,12 +1331,12 @@ void Game::SpawnPlayer() {
         return y;
     };
 
+    bool headerPoseIsFeet = false; // true if yBroken rescue already produced feet Y
     if (fromHeader) {
-        // Exact EXPS pose — including mid-air / flying. Do NOT snap just because
-        // there is no solid under the feet (that was teleporting flyers to the
-        // ground on every re-enter). Only rescue truly broken coordinates.
+        // EXPS stores binary eye-origin position (LocalBBox.Min.y ≈ -1.5).
+        // EntityPlayer is feet-origin — convert after ApplyPlayerSetConfig.
         px = header_.position[0];
-        py = header_.position[1];
+        py = header_.position[1]; // temporary eye Y; converted below unless rescued
         pz = header_.position[2];
         pitch = header_.xRotation;
         yaw = header_.yRotation;
@@ -1355,6 +1355,7 @@ void Game::SpawnPlayer() {
             px = (float)hx + 0.5f;
             py = (float)hy;
             pz = (float)hz + 0.5f;
+            headerPoseIsFeet = true;
         }
     } else {
         int x = 0, y = 64, z = 0;
@@ -1373,9 +1374,9 @@ void Game::SpawnPlayer() {
             y = grid_.originY + (grid_.sizeY > 1 ? grid_.sizeY / 2 : 0);
 
         y = snapToSurface(x, y, z);
-        // kiloblocks/binary: GetStartPosition is top solid; EXPS feet ≈ solidY + 2.5
+        // Internal EntityPlayer is feet-origin. snapToSurface returns stand-on Y.
         px = (float)x + 0.5f;
-        py = (float)y + 2.5001f;
+        py = (float)y;
         pz = (float)z + 0.5f;
         yaw = 0.f;
         pitch = 0.f;
@@ -1387,14 +1388,20 @@ void Game::SpawnPlayer() {
     }
     player_->SetGrid(&grid_);
     playerSet_.ApplyToLocalPlayer();
+    // Binary EXPS Y = eye; our physics Y = feet. eyeHeight ≈ -LocalBBox.Min.y (1.5).
+    if (fromHeader && !headerPoseIsFeet) {
+        const float eyeH = player_->GetEyeHeight();
+        py = py - eyeH;
+    }
     // Force pose after Apply — previous world residual must not stick.
     player_->SetPosition(Vector(px, py, pz));
     player_->SetYawPitch(yaw, pitch);
     player_->Init(); // clears residual velocity from previous world
     player_->SetPosition(Vector(px, py, pz)); // re-apply after Init
     player_->SetYawPitch(yaw, pitch);
+    // Keep header_ in binary/EXPS eye-frame so list UI and original stay consistent.
     header_.position[0] = px;
-    header_.position[1] = py;
+    header_.position[1] = py + player_->GetEyeHeight();
     header_.position[2] = pz;
     header_.xRotation = pitch;
     header_.yRotation = yaw;
@@ -3493,8 +3500,10 @@ void Game::UpdateAndSaveGameHeader() {
     hdr.timeShift = worldTimeMs_;
     if (player_) {
         const Vector& sp = player_->GetPosition();
+        // EXPS / binary: position is eye-origin (LocalBBox around eye).
+        // EntityPlayer stores feet — write eye Y so original loads the same stand.
         hdr.position[0] = sp.x;
-        hdr.position[1] = sp.y;
+        hdr.position[1] = sp.y + player_->GetEyeHeight();
         hdr.position[2] = sp.z;
         // Binary: xRotation = pitch, yRotation = yaw
         hdr.xRotation = player_->GetPitch();
