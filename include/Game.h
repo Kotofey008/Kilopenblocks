@@ -157,7 +157,8 @@ public:
     void UpdateAnimatedWater();
     void ApplyGraphicsSettings();                    // 0x641b0
     void ApplyGameSettings();                        // 0x64600
-    void ApplyControlsSettings();                    // 0x64070
+    void ApplyControlsSettings();
+    void ApplyTouchSensitivity(float value);                    // 0x64070
     void UpdateTimeOfDay();                          // 0x66a60
     float GetTimeOfDay() const { return timeOfDay_; }
     void SetTimeOfDay(float t) { timeOfDay_ = t; }

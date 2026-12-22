@@ -2434,6 +2434,23 @@ void Game::ApplyGameSettings() {
 }
 
 // Game::ApplyControlsSettings @ 0x64070
+// Binary/kiloblocks: scale = value < 1 ? -1/value : value
+// (negative EXPG values → positive look scale 1/|value|).
+void Game::ApplyTouchSensitivity(float value) {
+    float scale;
+    if (value < 1.f) {
+        if (value > -1e-6f && value < 1e-6f)
+            scale = 1.f;
+        else
+            scale = -1.f / value;
+    } else {
+        scale = value;
+    }
+    if (scale < 0.01f) scale = 0.01f;
+    if (scale > 10.f) scale = 10.f;
+    input_.SetTouchSensitivity(scale);
+}
+
 void Game::ApplyControlsSettings() {
     if ((int)screenSizeEnum_ != pendingScreenSize_) {
         screenSizeDirty_ = true;
@@ -2442,11 +2459,7 @@ void Game::ApplyControlsSettings() {
     }
     if (pendingSensitivity_ != sensitivity_) {
         sensitivity_ = pendingSensitivity_;
-        float s = sensitivity_;
-        if (s > 0.f && s < 0.05f) s = 1.f / s;
-        if (s < 0.01f) s = 0.01f;
-        if (s > 5.f) s = 5.f;
-        input_.SetTouchSensitivity(s);
+        ApplyTouchSensitivity(sensitivity_);
     }
     UpdateAndSaveGameSettings(state_);
 }
@@ -2498,6 +2511,8 @@ void Game::UpdateTimeOfDay() {
 // Constants from binary data: 0.5, 40, 30, 10, 0.1, -1.0
 // Formats: "1", "%.1f", "1 / %.1f" → sensitivity_v
 void Game::UpdateSensitivity() {
+    // Binary @ 0x66be0 / kiloblocks: 40 steps; store RAW s (>=1 or <=-1).
+    // s == -1 → store 1.0 (label "1"). s < -1 means actual scale 1/|s|, kept negative in EXPG.
     for (auto& p : uiPanels_) {
         if (!p.loaded) continue;
         UIElement* s = p.doc.Find("sensitivity");
@@ -2506,30 +2521,27 @@ void Game::UpdateSensitivity() {
         float v = s->currentValue;
         if (v < 0.f) v = 0.f;
         if (v > 1.f) v = 1.f;
-        // t = (int)(v * 40 + 0.5)
-        float t = (float)(int)(v * 40.f + 0.5f);
-        float sens;
-        if (v < 0.5f)
-            sens = (t - 30.f) * 0.1f;
-        else
-            sens = (t - 10.f) * 0.1f;
+        float step = (float)(int)(v * 40.f + 0.5f);
+        float sens = (v >= 0.5f) ? (step - 10.f) * 0.1f : (step - 30.f) * 0.1f;
         char buf[32];
         if (sens == -1.f) {
-            // Binary special: store 1.0, text "1"
-            sens = 1.f;
-            buf[0] = '1'; buf[1] = '\0';
-        } else if (sens < -1.f) {
-            float absv = -sens;
-            std::snprintf(buf, sizeof(buf), "1 / %.1f", (double)absv);
-            sens = 1.f / absv;
-        } else {
+            pendingSensitivity_ = 1.f;
+            std::snprintf(buf, sizeof(buf), "1");
+        } else if (sens > 1.f) {
+            pendingSensitivity_ = sens;
             std::snprintf(buf, sizeof(buf), "%.1f", (double)sens);
+        } else if (sens >= -1.f) {
+            pendingSensitivity_ = 1.f;
+            std::snprintf(buf, sizeof(buf), "1");
+        } else {
+            pendingSensitivity_ = sens; // negative EXPG form
+            std::snprintf(buf, sizeof(buf), "1 / %.1f", (double)(-sens));
         }
-        pendingSensitivity_ = sens;
         if (UIElement* lab = p.doc.Find("sensitivity_v"))
             lab->text = buf;
     }
 }
+
 // Game::UpdateSkyBox @ 0x62d10
 // timeOfDay = (worldTimeMs % 0x127500) / period; SetTimeOfDay on sky;
 // Clouds::SetSkyLightScale = 0.2 + 0.8 * dayFactor (1.0 day / 0.2 night).
@@ -3092,32 +3104,26 @@ void Game::EnterGameSettings() {
 
 // Game::EnterControlsSettings @ 0x66f00 — push sensitivity into controls UI
 void Game::EnterControlsSettings() {
-    // Binary: SetValue sensitivity slider (0..1), UpdateSensitivity
+    // Binary: slider from stored EXPG form (kiloblocks EnterControlsSettings).
     pendingSensitivity_ = sensitivity_;
-    // Approximate inverse of UpdateSensitivity quantisation for initial thumb pos.
-    float sens = sensitivity_;
-    if (sens < 0.05f) sens = 0.05f;
-    float v;
-    if (sens < 1.f) {
-        // lower half: sens = (t-30)*0.1 → t = sens*10+30, v = (t-0.5)/40
-        float t = sens * 10.f + 30.f;
-        v = (t - 0.5f) / 40.f;
-    } else {
-        float t = sens * 10.f + 10.f;
-        v = (t - 0.5f) / 40.f;
-    }
-    if (v < 0.f) v = 0.f;
-    if (v > 1.f) v = 1.f;
-    if (UIPanel* p = FindPanelBySceneName(uiPanels_, "controls_options_ui")) {
-        if (UIElement* s = p->doc.Find("sensitivity")) {
-            s->currentValue = v;
-            p->doc.LayoutSliders();
+    float s = sensitivity_;
+    float value;
+    if (s >= 1.f)
+        value = (s - 1.f) * 0.25f + 0.5f;
+    else
+        value = (s - 3.f) * 0.25f + 1.5f;
+    if (value < 0.f) value = 0.f;
+    if (value > 1.f) value = 1.f;
+    for (auto& p : uiPanels_) {
+        if (!p.loaded) continue;
+        if (UIElement* el = p.doc.Find("sensitivity")) {
+            if (el->type == UIElement::Type::Slider)
+                el->currentValue = value;
         }
-        if (UIElement* s = p->doc.Find("sensitivity_i")) {
-            s->currentValue = v;
-            p->doc.LayoutSliders();
+        if (UIElement* el = p.doc.Find("sensitivity_i")) {
+            if (el->type == UIElement::Type::Slider)
+                el->currentValue = value;
         }
-        RefreshDynamicUILabels();
     }
     UpdateSensitivity();
 }
@@ -3528,9 +3534,16 @@ void Game::UpdateAndSaveGameHeader() {
 void Game::UpdateAndSaveGameSettings(GameState st) {
     GameSettings s;
     s.drawDistance = (int)drawDistance_;
-    s.leavesQuality = 2;
+    if (s.drawDistance < 0) s.drawDistance = 0;
+    if (s.drawDistance > 3) s.drawDistance = 3;
+    s.leavesQuality = (int)leavesQualityApplied_;
+    if (s.leavesQuality < 0) s.leavesQuality = 0;
+    if (s.leavesQuality > 2) s.leavesQuality = 2;
     s.clouds = cloudsEnabled_ ? 1 : 0;
     s.animatedWater = animatedWater_ ? 1 : 0;
+    s.screenSize = (int)screenSizeEnum_;
+    if (s.screenSize < 0) s.screenSize = 0;
+    if (s.screenSize > 2) s.screenSize = 2;
     s.sensitivity = sensitivity_;
     // Binary: 100 = no current game; only write real slot while Playing
     s.currentGame = (st == GameState::Playing && activeSaveSlot_ >= 0 && activeSaveSlot_ < 64)
@@ -3628,11 +3641,34 @@ void Game::LoadGameSettingsFile() {
     GameSettings s;
     LoadGameSettings(s, fs);
     if (s.magic != 0 && s.magic != GameSettings::kMagic) return;
-    drawDistancePending_ = (DrawDistance)s.drawDistance;
+    int dd = s.drawDistance;
+    if (dd < 0) dd = 0;
+    if (dd > 3) dd = 2;
+    drawDistancePending_ = (DrawDistance)dd;
     drawDistance_ = drawDistancePending_;
+    int lq = s.leavesQuality;
+    if (lq < 0) lq = 0;
+    if (lq > 2) lq = 0;
+    leavesQualityPending_ = (GridData::LeavesQuality)lq;
+    leavesQualityApplied_ = leavesQualityPending_;
+    grid_.SetLeavesQuality(leavesQualityApplied_);
     cloudsEnabled_ = s.clouds != 0;
     animatedWater_ = s.animatedWater != 0;
-    sensitivity_ = s.sensitivity;
+    fluidAnim.enabled = animatedWater_;
+    int ss = s.screenSize;
+    if (ss < 0) ss = 0;
+    if (ss > 2) ss = 0;
+    screenSizeEnum_ = static_cast<ScreenSizeEnum>(ss);
+    pendingScreenSize_ = ss;
+    // Binary: values in (-1, 1) exclusive are invalid → default for screen size.
+    float sens = s.sensitivity;
+    if (sens > -1.f && sens < 1.f) {
+        // Match kiloblocks LoadGameSettings default path
+        sens = (ss == 1) ? 1.9f : (ss == 2) ? 2.3f : 1.f;
+    }
+    sensitivity_ = sens;
+    pendingSensitivity_ = sens;
+    ApplyTouchSensitivity(sens);
     // Binary: currentGame == 100 means "no current world"
     if (s.currentGame >= 0 && s.currentGame < 64)
         activeSaveSlot_ = s.currentGame;
