@@ -276,7 +276,11 @@ public:
     void SetScreenSize(int w, int h) {
         bool changed = (screenW_ != w || screenH_ != h);
         screenW_ = w; screenH_ = h;
-        if (changed && w > 0 && h > 0) ApplyUIMetrics();
+        if (changed && w > 0 && h > 0) {
+            ApplyUIMetrics();
+            // Binary: look scale *= (800/width) — reapply when resolution changes
+            ApplyTouchSensitivity(sensitivity_);
+        }
     }
     int ScreenW() const { return screenW_; }
     int ScreenH() const { return screenH_; }

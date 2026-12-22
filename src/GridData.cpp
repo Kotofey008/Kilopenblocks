@@ -129,6 +129,9 @@ void GridData::ClearColumnModified(int rx, int rz) {
 }
 
 void GridData::ClearColumnCells(int rx, int rz) {
+    // Zero types/states only. Per-cell UpdateHierarchy4000 was O(sizeY*256) and
+    // dominated SetView leave cost. Hierarchy for the strip is rebuilt cheaply
+    // when the column is loaded again (or SyncHierarchyColumn after stream-in).
     if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) return;
     const int lx0 = rx * 16, lz0 = rz * 16;
     for (int lz = 0; lz < 16; ++lz) {
@@ -136,12 +139,8 @@ void GridData::ClearColumnCells(int rx, int rz) {
             for (int lx = 0; lx < 16; ++lx) {
                 int idx = LocalToPhysicalIndex(lx0 + lx, ly, lz0 + lz);
                 if (idx < 0 || (size_t)idx >= cellTypes.size()) continue;
-                // Hierarchy: clear 0x4000 bit tracking if was set
-                unsigned short old = cellStates[(size_t)idx];
                 cellTypes[(size_t)idx] = 0;
                 cellStates[(size_t)idx] = 0;
-                if (old & 0x4000)
-                    UpdateHierarchy4000(idx, false);
             }
         }
     }
@@ -3971,7 +3970,8 @@ bool GridData::LoadColumn(int rx, int rz, int worldX, int worldZ) {
     if (!LoadChunk(worldX, worldZ, loaded) || !loaded) return false;
     CopyChunkToRegions(rx, rz);
     ClearColumnModified(rx, rz);
-    // Saved liquid often has no 0x4000; mark so flow resumes after stream-in.
+    // Saved liquid often has no 0x4000; wake flow without SetState side-effects
+    // (SetState was MarkColumnModified + mesh dirty → boundary hitch cascade).
     const int x0 = originX + rx * 16;
     const int z0 = originZ + rz * 16;
     for (int lz = 0; lz < 16; ++lz) {
@@ -3979,10 +3979,11 @@ bool GridData::LoadColumn(int rx, int rz, int worldX, int worldZ) {
             for (int ly = 0; ly < sizeY; ++ly) {
                 int idx = CoordToIndex(x0 + lx, originY + ly, z0 + lz);
                 if (idx < 0 || idx >= (int)cellStates.size()) continue;
-                unsigned short s = cellStates[idx];
+                unsigned short s = cellStates[(size_t)idx];
                 if ((s & STATE_LIQUID_ANY) == 0) continue;
                 if (s & STATE_BIT_4000) continue;
-                SetState(idx, (unsigned short)(s | STATE_BIT_4000));
+                cellStates[(size_t)idx] = (unsigned short)(s | STATE_BIT_4000);
+                UpdateHierarchy4000(idx, true);
             }
         }
     }
@@ -4397,18 +4398,18 @@ bool GridData::ResizeResidentWindow(int newSX, int newSY, int newSZ,
                         SaveColumn(rx, rz);
                 }
             } else if (streamGenFn_) {
-                // Loaded an all-air object previously saved from a pending strip —
-                // regenerate so draw-distance resize cannot leave permanent voids.
                 bool anySolid = false;
-                for (int lz = 0; lz < 16 && !anySolid; ++lz)
-                    for (int lx = 0; lx < 16 && !anySolid; ++lx)
-                        for (int ly = 0; ly < sizeY; ++ly) {
+                const int ys[] = { sizeY / 4, sizeY / 2, (sizeY * 3) / 4, sizeY > 0 ? sizeY - 1 : 0 };
+                for (int si = 0; si < 4 && !anySolid; ++si) {
+                    int ly = ys[si];
+                    if (ly < 0 || ly >= sizeY) continue;
+                    for (int lz = 0; lz < 16 && !anySolid; lz += 4)
+                        for (int lx = 0; lx < 16 && !anySolid; lx += 4) {
                             int idx = CoordToIndex(wx + lx, originY + ly, wz + lz);
-                            if (idx >= 0 && cellTypes[(size_t)idx] != 0) {
+                            if (idx >= 0 && cellTypes[(size_t)idx] != 0)
                                 anySolid = true;
-                                break;
-                            }
                         }
+                }
                 if (!anySolid) {
                     streamGenFn_(streamGenUser_, *this, wx, wz, wx + 16, wz + 16);
                     if (storage_)
@@ -4568,8 +4569,9 @@ int GridData::ProcessStreaming(int budget) {
                          pc.worldX + 16, pc.worldZ + 16);
             SetBatchFlag(0);
             SaveColumn(rx, rz);
+            SyncHierarchyColumn(rx, rz); // gen may leave 0x4000 bits
         }
-        SyncHierarchyColumn(rx, rz);
+        // LoadColumn already updated hierarchy for liquids; skip full-column scan.
         MarkColumnAndNeighborsDirty(pc.worldX, pc.worldZ);
         ++done;
     }

@@ -2439,6 +2439,9 @@ void Game::ApplyGameSettings() {
 // Binary/kiloblocks: scale = value < 1 ? -1/value : value
 // (negative EXPG values → positive look scale 1/|value|).
 void Game::ApplyTouchSensitivity(float value) {
+    // Binary: touchSensitivityScale_ = value < 1 ? -1/value : value
+    // Final look: scale * pixelDensityRatio (kiloblocks EntityPlayerSet:
+    //   800 / screenWidth). So "1" is not absolute — wider screens feel slower.
     float scale;
     if (value < 1.f) {
         if (value > -1e-6f && value < 1e-6f)
@@ -2448,6 +2451,10 @@ void Game::ApplyTouchSensitivity(float value) {
     } else {
         scale = value;
     }
+    float density = 1.f;
+    if (screenW_ > 0)
+        density = 800.f / (float)screenW_;
+    scale *= density;
     if (scale < 0.01f) scale = 0.01f;
     if (scale > 10.f) scale = 10.f;
     input_.SetTouchSensitivity(scale);
