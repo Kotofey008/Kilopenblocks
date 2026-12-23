@@ -338,7 +338,7 @@ void GLApplication::EnsureRegionMeshes() {
     if (!lightMap_.Empty() && lightMap_.HasPendingLight()) {
         // ~800–1500 cell evals/frame: smooth on weak devices, catches up in 1–3 frames.
         // Higher budget when queue pending after dig — black holes must fill same session.
-        lightMap_.ProcessLightQueue(grid, 1500);
+        lightMap_.ProcessLightQueue(grid, 600);
     }
 
     // ---- 2b) Dirty XZ columns — budgeted mesh rebuild ----
@@ -350,14 +350,17 @@ void GLApplication::EnsureRegionMeshes() {
     if (grid.AnyRegionDirty()) {
         int dirtyOx[16], dirtyOz[16];
         int nDirty = grid.CollectDirtyRegions(dirtyOx, dirtyOz, 16);
-        int kMaxDirtyCols = (nDirty > 8) ? 3 : 2;
+        // Prefer snappy place/break (few dirty) over day/night bulk drain.
+        int kMaxDirtyCols = (nDirty <= 4) ? 4 : ((nDirty > 12) ? 2 : 3);
         int nRebuild = nDirty < kMaxDirtyCols ? nDirty : kMaxDirtyCols;
 
         for (int i = 0; i < nRebuild; ++i) {
             const int ox = dirtyOx[i];
             const int oz = dirtyOz[i];
-            if (!lightMap_.Empty())
-                lightMap_.RefreshColumnSky(grid, ox, oz, 1, 1);
+            // Do NOT RefreshColumnSky here. That ran full PropagateSky over
+            // 48×48×sizeY (pad±16) per dirty column — multi-ms hitch on enter,
+            // day/night wave, and every place/break. Sky is updated by
+            // ProcessLightQueue / stream Init / explicit enqueue only.
             // Rebuild every existing Y-slab for this XZ column.
             for (size_t mi = 0; mi < regionMeshes_.size(); ++mi) {
                 if (regionMeshes_[mi].ox == ox && regionMeshes_[mi].oz == oz)
@@ -1105,18 +1108,17 @@ void GLApplication::Frame() {
         float newB = 0.2f + 0.8f * dayF;
         lightMap_.SetBrightness(newB);
         lightMap_.UpdateLightMap(); // rebuilds 16×16 LUT when brightness changes
-        // Vertex colours bake GetLightColor at mesh build time. Continuous day/night
-        // only moves brightness by ~0.001/frame, so the old |Δ|>=0.08 gate almost
-        // never fired → residual lighting until a block edit forced remesh.
-        // Quantize brightness (~0.025 steps) and dirty all resident columns once
-        // per step; EnsureRegionMeshes drains 2–3 cols/frame (no hitch).
-        int quant = (int)(newB * 40.f + 0.5f); // 0..40 over brightness range
+        // Vertex colours bake GetLightColor at mesh build time → need remesh when
+        // the LUT steps. Use coarse quant (~0.1) so twilight is not 40 full-world
+        // dirty waves. Never re-run sky BFS for day/night (nibbles unchanged).
+        int quant = (int)(newB * 10.f + 0.5f); // ~0.1 steps, ~10 waves dusk→dawn
         if (quant != dayNightRemeshQuant_) {
             dayNightRemeshQuant_ = quant;
             (void)lightMap_.ConsumeTableDirty();
-            GridData& g = game_.GetGrid();
+            GridData& gd = game_.GetGrid();
+            // Dedup by XZ column — regionMeshes_ has many Y slabs per column.
             for (size_t i = 0; i < regionMeshes_.size(); ++i)
-                g.MarkRegionDirty(regionMeshes_[i].ox, 0, regionMeshes_[i].oz);
+                gd.MarkRegionDirty(regionMeshes_[i].ox, 0, regionMeshes_[i].oz);
         } else {
             (void)lightMap_.ConsumeTableDirty();
         }

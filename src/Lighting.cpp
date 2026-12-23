@@ -286,6 +286,9 @@ bool LightMap::RebaseToGrid(GridData& grid, int oldOx, int oldOz) {
                         skyHeight_[(size_t)XZIndex(llx, llz)] = 0;
                 }
             }
+            // Budgeted sky fill for entering strip (pad for chunk-seam BFS).
+            Enqueue(LightLayer::Sky, wx - 16, oy_, wz - 16,
+                    wx + 31, oy_ + rsy - 1, wz + 31);
         }
     }
     updates_.clear();
@@ -404,9 +407,10 @@ void LightMap::OnBlockChange(GridData& grid, int wx, int wy, int wz, int emitRad
     if (lx >= 0 && lz >= 0 && lx < sizeX_ && lz < sizeZ_)
         RecalcHeightColumn(grid, lx, lz);
 
-    // Sky: full column band ±1 (vertical occlusion + side spill for tunnel mouth)
+    // Sky: horizontal pad so BFS can cross the 16-column seam (phantom wall fix)
+    // without a synchronous 48²×Y PropagateSky on the mesh path.
     int R = emitRadius > 0 ? emitRadius : 2;
-    if (R < 2) R = 2;
+    if (R < 16) R = 16;
     Enqueue(LightLayer::Sky, wx - R, oy_, wz - R, wx + R, oy_ + sizeY_ - 1, wz + R);
     // Block: emitters need full L=15 falloff box (±15). Old threshold
     // emitRadius>=8 → 15 else 2 left mid-range emitters under-queued; also
@@ -860,22 +864,17 @@ void LightMap::PropagateBlockLightsLocal(GridData& grid, int minX, int maxX, int
 }
 
 void LightMap::RefreshColumnSky(GridData& grid, int worldOx, int worldOz, int colsX, int colsZ) {
-    // Expand ±1 column (16 cells). PropagateSky BFS is clamped to [lx0,lx1)×[lz0,lz1);
-    // a single 16×16 window cannot receive sky from the neighbouring chunk, so the
-    // seam behaved like a solid wall: "4-side" enclosure darkening triggered with
-    // only three real solids + the chunk face (phantom occluder).
+    // Async: enqueue expanded sky box (seam pad ±16). Never run full PropagateSky
+    // synchronously from the mesh path — that was the FPS cliff after the seam fix.
     const int pad = 16;
     const int spanX = (colsX > 0 ? colsX * 16 : 16);
     const int spanZ = (colsZ > 0 ? colsZ * 16 : 16);
-    int lx0 = (worldOx - ox_) - pad;
-    int lz0 = (worldOz - oz_) - pad;
-    int lx1 = (worldOx - ox_) + spanX + pad;
-    int lz1 = (worldOz - oz_) + spanZ + pad;
-    if (lx0 < 0) lx0 = 0;
-    if (lz0 < 0) lz0 = 0;
-    if (lx1 > sizeX_) lx1 = sizeX_;
-    if (lz1 > sizeZ_) lz1 = sizeZ_;
-    PropagateSky(grid, lx0, lx1, 0, sizeY_, lz0, lz1);
+    int x0 = worldOx - pad;
+    int z0 = worldOz - pad;
+    int x1 = worldOx + spanX + pad - 1;
+    int z1 = worldOz + spanZ + pad - 1;
+    Enqueue(LightLayer::Sky, x0, oy_, z0, x1, oy_ + sizeY_ - 1, z1);
+    (void)grid;
 }
 
 void LightMap::UpdateSunRays(GridData& grid) {
