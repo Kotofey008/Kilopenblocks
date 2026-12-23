@@ -407,8 +407,7 @@ void LightMap::OnBlockChange(GridData& grid, int wx, int wy, int wz, int emitRad
     if (lx >= 0 && lz >= 0 && lx < sizeX_ && lz < sizeZ_)
         RecalcHeightColumn(grid, lx, lz);
 
-    // Sky: horizontal pad so BFS can cross the 16-column seam (phantom wall fix)
-    // without a synchronous 48²×Y PropagateSky on the mesh path.
+    // Sky queue (pad ±16 for chunk seam). ProcessLightQueue re-queues until done.
     int R = emitRadius > 0 ? emitRadius : 2;
     if (R < 16) R = 16;
     Enqueue(LightLayer::Sky, wx - R, oy_, wz - R, wx + R, oy_ + sizeY_ - 1, wz + R);
@@ -455,6 +454,9 @@ int LightMap::RunUpdate(GridData& grid, const LightUpdateBox& box, int cellBudge
             q.push(i);
         };
 
+        // Seed must finish for the whole box — isSkyLit depends on full heightmap.
+        // Counting seed toward cellBudget made ±16×Y boxes never leave the first
+        // 600 cells, and re-queue alone could not progress. Budget applies to BFS only.
         int visited = 0;
         for (int x = box.x0; x <= box.x1; ++x)
             for (int z = box.z0; z <= box.z1; ++z)
@@ -465,12 +467,10 @@ int LightMap::RunUpdate(GridData& grid, const LightUpdateBox& box, int cellBudge
                     int old = LightPack::Sky(data_[(size_t)i]);
                     int next;
                     if (op >= 15)
-                        next = 0; // opaque cell itself
+                        next = 0;
                     else if (IsSkyLit(x, y, z))
-                        next = 15; // direct sun shaft
+                        next = 15;
                     else
-                        // Under/ beside occluders: start dark; BFS fills from
-                        // openings with −1/step — enclosure darkens recursively.
                         next = 0;
                     if (next != old) {
                         SetSky(x, y, z, next);
@@ -478,8 +478,6 @@ int LightMap::RunUpdate(GridData& grid, const LightUpdateBox& box, int cellBudge
                     }
                     if (LightPack::Sky(data_[(size_t)i]) > 0)
                         q.push(i);
-                    ++visited;
-                    if (visited >= cellBudget) break;
                 }
 
         // BFS: spread sky into non-sky-lit cells (horizontal entrance blend)
@@ -525,8 +523,11 @@ int LightMap::RunUpdate(GridData& grid, const LightUpdateBox& box, int cellBudge
             }
         }
 
-        // Do not re-queue incomplete sky — left a permanent ProcessLightQueue drain.
-        // Next edit / Init will request sky again if needed.
+        // Incomplete BFS must be continued next frame. Dropping the box left
+        // sky permanently dark until full Init (app resume) — place/break and
+        // streamed columns never finished under a 600-cell budget.
+        if (!q.empty() || visited >= cellBudget)
+            return visited | 0x40000000; // high bit = incomplete
         return visited;
     }
 
@@ -630,12 +631,13 @@ int LightMap::RunUpdate(GridData& grid, const LightUpdateBox& box, int cellBudge
 int LightMap::ProcessLightQueue(GridData& grid, int maxCells) {
     if (updates_.empty() || maxCells <= 0) return 0;
     int processed = 0;
-    int blockBudget = maxCells / 2;
-    int skyBudget = maxCells - blockBudget;
+    // Prefer finishing sky (streamed columns / dig shadows) over starving it at 50/50.
+    int skyBudget = (maxCells * 2) / 3;
+    int blockBudget = maxCells - skyBudget;
 
     auto drainLayer = [&](LightLayer layer, int budget) {
         int left = budget;
-        int guard = 64;
+        int guard = 32;
         while (left > 0 && guard-- > 0) {
             int found = -1;
             for (size_t i = 0; i < updates_.size(); ++i) {
@@ -645,19 +647,24 @@ int LightMap::ProcessLightQueue(GridData& grid, int maxCells) {
             LightUpdateBox box = updates_[(size_t)found];
             updates_.erase(updates_.begin() + found);
             int v = RunUpdate(grid, box, left);
+            const bool incomplete = (v & 0x40000000) != 0;
+            v &= 0x3FFFFFFF;
+            if (v < 0) v = 0;
             left -= v;
             processed += v;
+            if (incomplete) {
+                // Continue same box next frame (do not drop sky/block mid-BFS).
+                updates_.push_back(box);
+                break;
+            }
         }
         return left;
     };
-    int leftover = drainLayer(LightLayer::Block, blockBudget);
-    drainLayer(LightLayer::Sky, skyBudget + (leftover > 0 ? leftover : 0));
+    int leftover = drainLayer(LightLayer::Sky, skyBudget);
+    drainLayer(LightLayer::Block, blockBudget + (leftover > 0 ? leftover : 0));
     return processed;
 }
 
-// =============================================================================
-// Immediate full-column sky (init only)
-// =============================================================================
 void LightMap::PropagateSky(GridData& grid, int lx0, int lx1, int ly0, int ly1, int lz0, int lz1) {
     // kiloblocks-style sky:
     //  1) Direct sun only in open columns above first vertical occluder (heightmap).
@@ -846,6 +853,17 @@ void LightMap::PropagateBlockLightsLocal(GridData& grid, int minX, int maxX, int
 
     // Clear + reseeds emitters + BFS (handles place AND break of L>0 blocks)
     PropagateBlock(grid, bx0, bx1, by0, by1, bz0, bz1);
+
+    // Sky/shadows: SetCell path only called PropagateBlockLightsLocal — never sky.
+    // Emitters looked fine; dig/place shadows and open-sky never moved until Init
+    // (app resume). PropagateSky here on the dirty columns + seam pad.
+    {
+        int sx0 = bx0 - 16; if (sx0 < 0) sx0 = 0;
+        int sx1 = bx1 + 16; if (sx1 > sizeX_) sx1 = sizeX_;
+        int sz0 = bz0 - 16; if (sz0 < 0) sz0 = 0;
+        int sz1 = bz1 + 16; if (sz1 > sizeZ_) sz1 = sizeZ_;
+        PropagateSky(grid, sx0, sx1, 0, sizeY_, sz0, sz1);
+    }
 
     // Remesh only XZ columns that intersect the box — stride 16, once
     for (int z = bz0; z < bz1; z += 16)

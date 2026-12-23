@@ -338,7 +338,7 @@ void GLApplication::EnsureRegionMeshes() {
     if (!lightMap_.Empty() && lightMap_.HasPendingLight()) {
         // ~800–1500 cell evals/frame: smooth on weak devices, catches up in 1–3 frames.
         // Higher budget when queue pending after dig — black holes must fill same session.
-        lightMap_.ProcessLightQueue(grid, 600);
+        lightMap_.ProcessLightQueue(grid, 4000);
     }
 
     // ---- 2b) Dirty XZ columns — budgeted mesh rebuild ----
