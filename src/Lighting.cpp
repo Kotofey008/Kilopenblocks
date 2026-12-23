@@ -860,10 +860,17 @@ void LightMap::PropagateBlockLightsLocal(GridData& grid, int minX, int maxX, int
 }
 
 void LightMap::RefreshColumnSky(GridData& grid, int worldOx, int worldOz, int colsX, int colsZ) {
-    int lx0 = worldOx - ox_;
-    int lz0 = worldOz - oz_;
-    int lx1 = lx0 + (colsX > 0 ? colsX * 16 : 16);
-    int lz1 = lz0 + (colsZ > 0 ? colsZ * 16 : 16);
+    // Expand ±1 column (16 cells). PropagateSky BFS is clamped to [lx0,lx1)×[lz0,lz1);
+    // a single 16×16 window cannot receive sky from the neighbouring chunk, so the
+    // seam behaved like a solid wall: "4-side" enclosure darkening triggered with
+    // only three real solids + the chunk face (phantom occluder).
+    const int pad = 16;
+    const int spanX = (colsX > 0 ? colsX * 16 : 16);
+    const int spanZ = (colsZ > 0 ? colsZ * 16 : 16);
+    int lx0 = (worldOx - ox_) - pad;
+    int lz0 = (worldOz - oz_) - pad;
+    int lx1 = (worldOx - ox_) + spanX + pad;
+    int lz1 = (worldOz - oz_) + spanZ + pad;
     if (lx0 < 0) lx0 = 0;
     if (lz0 < 0) lz0 = 0;
     if (lx1 > sizeX_) lx1 = sizeX_;
