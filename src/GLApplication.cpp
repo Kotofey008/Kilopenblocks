@@ -341,15 +341,21 @@ void GLApplication::EnsureRegionMeshes() {
     if (!lightMap_.Empty()) {
         std::vector<std::pair<int,int>> cols;
         grid.TakeStreamedLightColumns(cols);
-        // One column/frame — matches ProcessStreaming budget, avoids multi-col hitch.
-        if (!cols.empty()) {
-            lightMap_.UpdateColumnSunRays(grid, cols[0].first, cols[0].second);
-            for (size_t i = 1; i < cols.size(); ++i)
+        // ProcessStreaming drains 1 col/frame so cols is usually 0–1. Cap sync
+        // UpdateColumnSunRays at 2 to bound hitch; rest enqueue sky for queue.
+        const size_t kSyncCols = 2;
+        for (size_t i = 0; i < cols.size(); ++i) {
+            if (i < kSyncCols)
+                lightMap_.UpdateColumnSunRays(grid, cols[i].first, cols[i].second);
+            else
                 lightMap_.RefreshColumnSky(grid, cols[i].first, cols[i].second, 1, 1);
         }
     }
     if (!lightMap_.Empty() && lightMap_.HasPendingLight()) {
-        lightMap_.ProcessLightQueue(grid, 4000);
+        // Higher budget when sky jobs pending so place/break + stream shadows
+        // finish without needing app resume (full Init).
+        int budget = lightMap_.HasPendingLight() ? 8000 : 4000;
+        lightMap_.ProcessLightQueue(grid, budget);
     }
 
     // ---- 2b) Dirty XZ columns — budgeted mesh rebuild ----

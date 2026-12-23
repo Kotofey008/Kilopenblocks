@@ -463,15 +463,19 @@ int LightMap::RunUpdate(GridData& grid, const LightUpdateBox& box, int cellBudge
                     int i = Index(x, y, z);
                     if (i < 0) continue;
                     int op = LightRules::OpacityAt(grid, x, y, z);
-                    int old = LightPack::Sky(data_[(size_t)i]);
+                    int cur = LightPack::Sky(data_[(size_t)i]);
                     int next;
                     if (op >= 15)
                         next = 0;
                     else if (IsSkyLit(x, y, z))
                         next = 15;
-                    else
-                        next = 0;
-                    if (next != old) {
+                    else {
+                        // Keep prior BFS progress on incomplete re-queue.
+                        // Zeroing every re-run reset the frontier so sky never
+                        // finished spreading under budget (dark until resume Init).
+                        next = cur;
+                    }
+                    if (next != cur) {
                         SetSky(x, y, z, next);
                         grid.MarkRegionDirty(x, y, z);
                     }
@@ -850,19 +854,43 @@ void LightMap::PropagateBlockLightsLocal(GridData& grid, int minX, int maxX, int
     int bz1 = wz1 - oz_; if (bz1 > sizeZ_) bz1 = sizeZ_;
     if (bx0 >= bx1 || by0 >= by1 || bz0 >= bz1) return;
 
+    // Drop stale overlapping Block boxes first — then enqueue fresh Sky.
+    // BUG (fixed): previously Enqueue(Sky) ran, then updates_.clear() wiped it.
+    // Seed never ran → no heightmap shadows until full Init on app resume.
+    // Also wiped pending stream-column Sky jobs from RefreshColumnSky.
+    {
+        std::vector<LightUpdateBox> keep;
+        keep.reserve(updates_.size());
+        const int areaX0 = bx0 + ox_ - 16, areaZ0 = bz0 + oz_ - 16;
+        const int areaX1 = bx1 + ox_ + 15, areaZ1 = bz1 + oz_ + 15;
+        for (size_t i = 0; i < updates_.size(); ++i) {
+            const LightUpdateBox& u = updates_[i];
+            if (u.layer == LightLayer::Block) {
+                // Drop Block updates that overlap this edit (rebuilt sync below).
+                if (u.x1 < areaX0 || u.x0 > areaX1 || u.z1 < areaZ0 || u.z0 > areaZ1)
+                    keep.push_back(u);
+                continue;
+            }
+            // Keep Sky jobs (stream columns / prior digs); Enqueue merges below.
+            keep.push_back(u);
+        }
+        updates_.swap(keep);
+    }
+
     // Block channel (emitters) — sync, bounded AABB.
     PropagateBlock(grid, bx0, bx1, by0, by1, bz0, bz1);
 
-    // Sky/shadows: enqueue (not full-volume PropagateSky). Sync prop on ±15+16×Y
-    // was the remaining place/break hitch. ProcessLightQueue re-queues until done;
-    // seed no longer eats the whole budget.
+    // Sky/shadows: enqueue AFTER selective clear so ProcessLightQueue runs seed
+    // (heightmap → direct sun/shadow) this frame or next. Sync PropagateSky on
+    // ±15+full-Y was the remaining place/break hitch.
     {
-        int wx0 = bx0 + ox_ - 16, wz0 = bz0 + oz_ - 16;
-        int wx1 = bx1 + ox_ + 15, wz1 = bz1 + oz_ + 15;
-        Enqueue(LightLayer::Sky, wx0, oy_, wz0, wx1, oy_ + sizeY_ - 1, wz1);
+        int sx0 = bx0 + ox_ - 16, sz0 = bz0 + oz_ - 16;
+        int sx1 = bx1 + ox_ + 15, sz1 = bz1 + oz_ + 15;
+        Enqueue(LightLayer::Sky, sx0, oy_, sz0, sx1, oy_ + sizeY_ - 1, sz1);
     }
 
-    // Remesh only XZ columns that intersect the box — stride 16, once
+    // Remesh XZ columns that intersect the box (block light already final).
+    // Sky nibble changes also MarkRegionDirty inside RunUpdate when queue drains.
     for (int z = bz0; z < bz1; z += 16)
         for (int x = bx0; x < bx1; x += 16)
             grid.MarkRegionDirty(x + ox_, 0, z + oz_);
@@ -872,10 +900,6 @@ void LightMap::PropagateBlockLightsLocal(GridData& grid, int minX, int maxX, int
     if ((bx1 - 1) > bx0)
         for (int z = bz0; z < bz1; z += 16)
             grid.MarkRegionDirty((bx1 - 1) + ox_, 0, z + oz_);
-
-    // Drop any pending budgeted updates — we just rebuilt block light in this area.
-    // Stale Sky/Block boxes were the permanent FPS drain while lamps stayed on-screen.
-    updates_.clear();
 }
 
 void LightMap::RefreshColumnSky(GridData& grid, int worldOx, int worldOz, int colsX, int colsZ) {
@@ -906,9 +930,17 @@ void LightMap::UpdateColumnSunRays(GridData& grid, int worldOx, int worldOz) {
     if (lz1 > sizeZ_) lz1 = sizeZ_;
     PropagateSky(grid, lx0, lx1, 0, sizeY_, lz0, lz1);
     PropagateBlock(grid, lx0, lx1, 0, sizeY_, lz0, lz1);
-    // Remesh this column + faces so baked vertex colours pick up sky
-    for (int z = lz0; z < lz1; z += 16)
-        for (int x = lx0; x < lx1; x += 16)
+    // Remesh this column + face neighbours so baked vertex colours pick up sky.
+    // Use world column origins (&~15) — not local loop which can miss when
+    // lx0 is not 16-aligned after clamp.
+    const int cox = worldOx & ~15;
+    const int coz = worldOz & ~15;
+    for (int dz = -16; dz <= 16; dz += 16)
+        for (int dx = -16; dx <= 16; dx += 16)
+            grid.MarkRegionDirty(cox + dx, 0, coz + dz);
+    // Also mark every 16-aligned column that was inside the light pad window.
+    for (int z = (lz0) & ~15; z < lz1; z += 16)
+        for (int x = (lx0) & ~15; x < lx1; x += 16)
             grid.MarkRegionDirty(x + ox_, 0, z + oz_);
 }
 
