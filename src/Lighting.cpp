@@ -1010,9 +1010,27 @@ uint16_t LightMap::GetFaceLight(int x, int y, int z, int face) const {
         case 5: nz--; mode = LightPack::MODE_2800;    break;
         default: break;
     }
-    // Neighbour outside the grid → full sky with the face mode tag (kiloblocks
-    // GetLight at AtXP/AtXN/… returns 0x0f / 0x180f / …).
-    return (uint16_t)((GetLight(nx, ny, nz) & ~LightPack::MODE_MASK) | mode);
+    // Face samples the neighbour cell in the face direction (kiloblocks
+    // GetLight at AtXP/AtXN/…). Opaque solids store sky=0 / block=0 in their
+    // own cell — correct for *culling* full cubes, but partial geometry still
+    // draws that face:
+    //   • BMT0 BH<16 slab top under a full block → NeedFaceYP always emits,
+    //     neighbour is the solid → pure black top despite side-lit cell.
+    //   • BMT1/2/4 cross/torch/cane use FaceColor(..., face=2) for the whole
+    //     model → same pitch-black under any opaque above.
+    // Take max(inside, outside) so a face drawn against an opaque neighbour
+    // keeps the air/side light of its own cell (water path already preferred
+    // inside then brighter outside). Exposed faces still pick the bright
+    // outside air when it is higher.
+    uint16_t outside = GetLight(nx, ny, nz);
+    uint16_t inside  = GetLight(x, y, z);
+    int sky = LightPack::Sky(outside);
+    int blk = LightPack::Block(outside);
+    int is = LightPack::Sky(inside);
+    int ib = LightPack::Block(inside);
+    if (is > sky) sky = is;
+    if (ib > blk) blk = ib;
+    return LightPack::Make(sky, blk, mode);
 }
 
 void LightMap::SetBrightness(float b) {
