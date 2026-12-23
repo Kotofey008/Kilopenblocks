@@ -4552,6 +4552,8 @@ int GridData::ProcessStreaming(int budget) {
                 MarkColumnModified(rx, rz);
             }
             MarkColumnAndNeighborsDirty(pc.worldX, pc.worldZ);
+            // Content is present only now — light was zeroed at SetView/Rebase.
+            streamedLightCols_.push_back({pc.worldX, pc.worldZ});
         }
         ++done;
         return done; // never gen+save same frame

@@ -125,6 +125,7 @@ public:
     // Step 2: heightmap
     void RebuildHeightmap(GridData& grid);
     void RefreshColumnSky(GridData& grid, int worldOx, int worldOz, int colsX = 1, int colsZ = 1);
+    void UpdateColumnSunRays(GridData& grid, int worldOx, int worldOz); // after stream load/gen
     void RecalcHeightColumn(GridData& grid, int lx, int lz);
     int GetSkyHeightLocal(int lx, int lz) const;
     int GetSkyHeightWorld(int wx, int wz) const;

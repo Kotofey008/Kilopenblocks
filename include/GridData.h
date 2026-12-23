@@ -3,6 +3,7 @@
 #include "StorageFile.h"
 #include <cstdint>
 #include <vector>
+#include <utility>
 #include <string>
 #include <memory>
 
@@ -542,6 +543,13 @@ public:
         return !pendingLoads_.empty() || !pendingSaves_.empty();
     }
 
+    // Columns whose cells were just load/gen'd (kiloblocks InitRegions → UpdateSunRays).
+    // GL drains these and runs sky/block light; empty after Take.
+    void TakeStreamedLightColumns(std::vector<std::pair<int,int>>& out) {
+        out.swap(streamedLightCols_); // leaves streamedLightCols_ empty if out was empty
+    }
+
+
     // On-demand terrain for columns missing from EXP1 (kiloblocks FillRegions).
     // When LoadColumn fails, ProcessStreaming calls this for the 16×16 strip.
     typedef void (*ColumnGenFn)(void* user, GridData& grid, int x0, int z0, int x1, int z1);
@@ -584,6 +592,8 @@ private:
     // Deferred streaming (binary ProcessChunk / kiloblocks pendingChunks_)
     std::vector<PendingColumn> pendingSaves_;
     std::vector<PendingColumn> pendingLoads_;
+    std::vector<std::pair<int,int>> streamedLightCols_; // worldX, worldZ after load/gen
+
     // Per XZ-column dirty for EXP1 save skip (kiloblocks ChunkColumn.modified)
     std::vector<uint8_t> columnModified_; // rxCount * rzCount, 1 if edited since load/save
     void EnsureColumnModifiedSize();

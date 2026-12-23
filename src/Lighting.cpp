@@ -263,6 +263,10 @@ bool LightMap::RebaseToGrid(GridData& grid, int oldOx, int oldOz) {
         return true;
 
     // Clear light for entering columns only (matches GridData::ClearColumnCells).
+    // Do NOT enqueue here then clear — that discarded every sky job (streamed
+    // columns stayed black until full Init on app resume). Content arrives in
+    // ProcessStreaming *after* rebase; light is applied via UpdateColumnSunRays.
+    updates_.clear();
     const int rsx = sizeX_, rsy = sizeY_, rsz = sizeZ_;
     const int rxCount = (rsx + 15) / 16;
     const int rzCount = (rsz + 15) / 16;
@@ -279,19 +283,14 @@ bool LightMap::RebaseToGrid(GridData& grid, int oldOx, int oldOz) {
                         int i = Index(x, y, z);
                         if (i >= 0) data_[(size_t)i] = 0;
                     }
-                    // skyHeight is linear XZ by local — use logical local
                     int llx = x - ox_, llz = z - oz_;
                     if (llx >= 0 && llz >= 0 && llx < sizeX_ && llz < sizeZ_ &&
                         !skyHeight_.empty())
                         skyHeight_[(size_t)XZIndex(llx, llz)] = 0;
                 }
             }
-            // Budgeted sky fill for entering strip (pad for chunk-seam BFS).
-            Enqueue(LightLayer::Sky, wx - 16, oy_, wz - 16,
-                    wx + 31, oy_ + rsy - 1, wz + 31);
         }
     }
-    updates_.clear();
     return true;
 }
 
@@ -851,18 +850,16 @@ void LightMap::PropagateBlockLightsLocal(GridData& grid, int minX, int maxX, int
     int bz1 = wz1 - oz_; if (bz1 > sizeZ_) bz1 = sizeZ_;
     if (bx0 >= bx1 || by0 >= by1 || bz0 >= bz1) return;
 
-    // Clear + reseeds emitters + BFS (handles place AND break of L>0 blocks)
+    // Block channel (emitters) — sync, bounded AABB.
     PropagateBlock(grid, bx0, bx1, by0, by1, bz0, bz1);
 
-    // Sky/shadows: SetCell path only called PropagateBlockLightsLocal — never sky.
-    // Emitters looked fine; dig/place shadows and open-sky never moved until Init
-    // (app resume). PropagateSky here on the dirty columns + seam pad.
+    // Sky/shadows: enqueue (not full-volume PropagateSky). Sync prop on ±15+16×Y
+    // was the remaining place/break hitch. ProcessLightQueue re-queues until done;
+    // seed no longer eats the whole budget.
     {
-        int sx0 = bx0 - 16; if (sx0 < 0) sx0 = 0;
-        int sx1 = bx1 + 16; if (sx1 > sizeX_) sx1 = sizeX_;
-        int sz0 = bz0 - 16; if (sz0 < 0) sz0 = 0;
-        int sz1 = bz1 + 16; if (sz1 > sizeZ_) sz1 = sizeZ_;
-        PropagateSky(grid, sx0, sx1, 0, sizeY_, sz0, sz1);
+        int wx0 = bx0 + ox_ - 16, wz0 = bz0 + oz_ - 16;
+        int wx1 = bx1 + ox_ + 15, wz1 = bz1 + oz_ + 15;
+        Enqueue(LightLayer::Sky, wx0, oy_, wz0, wx1, oy_ + sizeY_ - 1, wz1);
     }
 
     // Remesh only XZ columns that intersect the box — stride 16, once
@@ -882,8 +879,7 @@ void LightMap::PropagateBlockLightsLocal(GridData& grid, int minX, int maxX, int
 }
 
 void LightMap::RefreshColumnSky(GridData& grid, int worldOx, int worldOz, int colsX, int colsZ) {
-    // Async: enqueue expanded sky box (seam pad ±16). Never run full PropagateSky
-    // synchronously from the mesh path — that was the FPS cliff after the seam fix.
+    // Enqueue expanded sky (seam pad). Prefer UpdateColumnSunRays after stream-in.
     const int pad = 16;
     const int spanX = (colsX > 0 ? colsX * 16 : 16);
     const int spanZ = (colsZ > 0 ? colsZ * 16 : 16);
@@ -893,6 +889,27 @@ void LightMap::RefreshColumnSky(GridData& grid, int worldOx, int worldOz, int co
     int z1 = worldOz + spanZ + pad - 1;
     Enqueue(LightLayer::Sky, x0, oy_, z0, x1, oy_ + sizeY_ - 1, z1);
     (void)grid;
+}
+
+// kiloblocks InitRegions → UpdateSunRays(rx,rz): light one 16-column after load/gen.
+// Pad ±16 so BFS crosses the chunk seam (no phantom wall). Sync — one column/frame
+// matches ProcessStreaming budget; cheaper than world Init, correct unlike empty queue.
+void LightMap::UpdateColumnSunRays(GridData& grid, int worldOx, int worldOz) {
+    if (data_.empty() || sizeX_ <= 0) return;
+    int lx0 = (worldOx - ox_) - 16;
+    int lz0 = (worldOz - oz_) - 16;
+    int lx1 = (worldOx - ox_) + 32;
+    int lz1 = (worldOz - oz_) + 32;
+    if (lx0 < 0) lx0 = 0;
+    if (lz0 < 0) lz0 = 0;
+    if (lx1 > sizeX_) lx1 = sizeX_;
+    if (lz1 > sizeZ_) lz1 = sizeZ_;
+    PropagateSky(grid, lx0, lx1, 0, sizeY_, lz0, lz1);
+    PropagateBlock(grid, lx0, lx1, 0, sizeY_, lz0, lz1);
+    // Remesh this column + faces so baked vertex colours pick up sky
+    for (int z = lz0; z < lz1; z += 16)
+        for (int x = lx0; x < lx1; x += 16)
+            grid.MarkRegionDirty(x + ox_, 0, z + oz_);
 }
 
 void LightMap::UpdateSunRays(GridData& grid) {

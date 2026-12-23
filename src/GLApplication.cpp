@@ -1,3 +1,4 @@
+#include <vector>
 #include <cstdio>
 #include "GLApplication.h"
 #include "Assets.h"
@@ -335,9 +336,19 @@ void GLApplication::EnsureRegionMeshes() {
             lightMap_.PropagateBlockLightsLocal(grid, lx0, lx1, ly0, ly1, lz0, lz1);
         }
     }
+    // Streamed columns: kiloblocks InitRegions → UpdateSunRays(rx,rz) after load/gen.
+    // Rebase only zeroed light; content arrives in ProcessStreaming (Game::Update).
+    if (!lightMap_.Empty()) {
+        std::vector<std::pair<int,int>> cols;
+        grid.TakeStreamedLightColumns(cols);
+        // One column/frame — matches ProcessStreaming budget, avoids multi-col hitch.
+        if (!cols.empty()) {
+            lightMap_.UpdateColumnSunRays(grid, cols[0].first, cols[0].second);
+            for (size_t i = 1; i < cols.size(); ++i)
+                lightMap_.RefreshColumnSky(grid, cols[i].first, cols[i].second, 1, 1);
+        }
+    }
     if (!lightMap_.Empty() && lightMap_.HasPendingLight()) {
-        // ~800–1500 cell evals/frame: smooth on weak devices, catches up in 1–3 frames.
-        // Higher budget when queue pending after dig — black holes must fill same session.
         lightMap_.ProcessLightQueue(grid, 4000);
     }
 
