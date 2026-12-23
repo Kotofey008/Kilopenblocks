@@ -540,7 +540,8 @@ public:
     int ProcessStreaming(int budget = 2);
 
     bool HasPendingStreaming() const {
-        return !pendingLoads_.empty() || !pendingSaves_.empty();
+        return !pendingLoads_.empty() || !pendingSaves_.empty()
+            || !pendingBlobSaves_.empty();
     }
 
     // Columns whose cells were just load/gen'd (kiloblocks InitRegions → UpdateSunRays).
@@ -593,6 +594,15 @@ private:
     std::vector<PendingColumn> pendingSaves_;
     std::vector<PendingColumn> pendingLoads_;
     std::vector<std::pair<int,int>> streamedLightCols_; // worldX, worldZ after load/gen
+    // Leave-strip snapshots: LZ4 payload ready for WriteObject (same EXP1 format).
+    // Built in SetView *before* bias shift / ClearColumnCells so grid data is still
+    // at old local indices; ProcessStreaming drains 1 blob/frame (no multi-column
+    // disk hitch on the boundary frame itself).
+    struct PendingBlobSave {
+        int worldX = 0, worldZ = 0;
+        std::vector<uint8_t> bytes;
+    };
+    std::vector<PendingBlobSave> pendingBlobSaves_;
 
     // Per XZ-column dirty for EXP1 save skip (kiloblocks ChunkColumn.modified)
     std::vector<uint8_t> columnModified_; // rxCount * rzCount, 1 if edited since load/save

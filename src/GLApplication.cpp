@@ -367,34 +367,42 @@ void GLApplication::EnsureRegionMeshes() {
     if (grid.AnyRegionDirty()) {
         int dirtyOx[16], dirtyOz[16];
         int nDirty = grid.CollectDirtyRegions(dirtyOx, dirtyOz, 16);
-        // Prefer snappy place/break (few dirty) over day/night bulk drain.
+        // Prefer snappy place/break (few dirty) over day/night / stream bulk.
         int kMaxDirtyCols = (nDirty <= 4) ? 4 : ((nDirty > 12) ? 2 : 3);
         int nRebuild = nDirty < kMaxDirtyCols ? nDirty : kMaxDirtyCols;
+        // Stream-in often marks 5 columns at once. Full-resident Y (8 slabs at
+        // sizeY=128) × 2–4 columns was a multi-ms hitch on every chunk step.
+        // Place/break (nDirty small) still gets full-height coverage; bulk dirty
+        // only rebuilds the camera Y band — view-ring fill covers the rest.
+        const bool bulkDirty = (nDirty > 4);
+        const int yBand = bulkDirty ? (rad < 2 ? 2 : rad) : 999;
 
         for (int i = 0; i < nRebuild; ++i) {
             const int ox = dirtyOx[i];
             const int oz = dirtyOz[i];
-            // Do NOT RefreshColumnSky here. That ran full PropagateSky over
-            // 48×48×sizeY (pad±16) per dirty column — multi-ms hitch on enter,
-            // day/night wave, and every place/break. Sky is updated by
-            // ProcessLightQueue / stream Init / explicit enqueue only.
-            // Rebuild every existing Y-slab for this XZ column.
+            // Rebuild existing Y-slabs in band (or all if place/break).
             for (size_t mi = 0; mi < regionMeshes_.size(); ++mi) {
-                if (regionMeshes_[mi].ox == ox && regionMeshes_[mi].oz == oz)
-                    rebuildOne(ox, regionMeshes_[mi].oy, oz);
+                if (regionMeshes_[mi].ox != ox || regionMeshes_[mi].oz != oz)
+                    continue;
+                int oy = regionMeshes_[mi].oy;
+                int dy = (oy - cy) / 16;
+                if (dy < 0) dy = -dy;
+                if (dy <= yBand)
+                    rebuildOne(ox, oy, oz);
             }
-            // Ensure view-ring Y slabs for this column (full height coverage).
+            // Ensure camera-ring Y slabs exist for this column.
             for (int dy = -rad; dy <= rad; ++dy) {
                 int oy = cy + dy * 16;
                 if (oy < wMinY || oy >= wMaxY) continue;
                 if (!hasMesh(ox, oy, oz))
                     rebuildOne(ox, oy, oz);
             }
-            // Also cover full world Y for this column (not only camera±rad) so
-            // low/high terrain is not left mesh-less when the player is mid-height.
-            for (int oy = wMinY; oy < wMaxY; oy += 16) {
-                if (!hasMesh(ox, oy, oz))
-                    rebuildOne(ox, oy, oz);
+            if (!bulkDirty) {
+                // Full vertical coverage only when the dirty set is small.
+                for (int oy = wMinY; oy < wMaxY; oy += 16) {
+                    if (!hasMesh(ox, oy, oz))
+                        rebuildOne(ox, oy, oz);
+                }
             }
             grid.ClearRegionDirtyAt(ox, oz);
         }

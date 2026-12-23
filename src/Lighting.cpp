@@ -940,6 +940,10 @@ void LightMap::RefreshColumnSky(GridData& grid, int worldOx, int worldOz, int co
 // matches ProcessStreaming budget; cheaper than world Init, correct unlike empty queue.
 void LightMap::UpdateColumnSunRays(GridData& grid, int worldOx, int worldOz) {
     if (data_.empty() || sizeX_ <= 0) return;
+    // Pad ±16 so sky BFS crosses the chunk seam (neighbour heightmap occlusion).
+    // Keep the light *compute* window; only remesh the column + 4 face neighbours
+    // (ProcessStreaming already MarkColumnAndNeighborsDirty). Marking every column
+    // in the 48×48 pad caused 9–15 full-Y mesh rebuilds per streamed column.
     int lx0 = (worldOx - ox_) - 16;
     int lz0 = (worldOz - oz_) - 16;
     int lx1 = (worldOx - ox_) + 32;
@@ -950,18 +954,13 @@ void LightMap::UpdateColumnSunRays(GridData& grid, int worldOx, int worldOz) {
     if (lz1 > sizeZ_) lz1 = sizeZ_;
     PropagateSky(grid, lx0, lx1, 0, sizeY_, lz0, lz1);
     PropagateBlock(grid, lx0, lx1, 0, sizeY_, lz0, lz1);
-    // Remesh this column + face neighbours so baked vertex colours pick up sky.
-    // Use world column origins (&~15) — not local loop which can miss when
-    // lx0 is not 16-aligned after clamp.
     const int cox = worldOx & ~15;
     const int coz = worldOz & ~15;
-    for (int dz = -16; dz <= 16; dz += 16)
-        for (int dx = -16; dx <= 16; dx += 16)
-            grid.MarkRegionDirty(cox + dx, 0, coz + dz);
-    // Also mark every 16-aligned column that was inside the light pad window.
-    for (int z = (lz0) & ~15; z < lz1; z += 16)
-        for (int x = (lx0) & ~15; x < lx1; x += 16)
-            grid.MarkRegionDirty(x + ox_, 0, z + oz_);
+    grid.MarkRegionDirty(cox, 0, coz);
+    grid.MarkRegionDirty(cox - 16, 0, coz);
+    grid.MarkRegionDirty(cox + 16, 0, coz);
+    grid.MarkRegionDirty(cox, 0, coz - 16);
+    grid.MarkRegionDirty(cox, 0, coz + 16);
 }
 
 void LightMap::UpdateSunRays(GridData& grid) {

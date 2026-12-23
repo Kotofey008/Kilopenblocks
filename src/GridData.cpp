@@ -132,10 +132,23 @@ void GridData::ClearColumnCells(int rx, int rz) {
     // Zero types/states only. Per-cell UpdateHierarchy4000 was O(sizeY*256) and
     // dominated SetView leave cost. Hierarchy for the strip is rebuilt cheaply
     // when the column is loaded again (or SyncHierarchyColumn after stream-in).
+    // Fast path: within one 16-wide local column, physical X is contiguous unless
+    // the ring wraps mid-column (rare at sizeX multiple of 16). Use memset spans.
     if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) return;
     const int lx0 = rx * 16, lz0 = rz * 16;
     for (int lz = 0; lz < 16; ++lz) {
+        const int pz = PosModGrid(lz0 + lz + biasZ_, sizeZ);
         for (int ly = 0; ly < sizeY; ++ly) {
+            const int px0 = PosModGrid(lx0 + biasX_, sizeX);
+            // Contiguous 16 cells in X when no wrap across sizeX boundary.
+            if (px0 + 16 <= sizeX) {
+                const size_t base = (size_t)px0 + (size_t)sizeX * ((size_t)ly + (size_t)sizeY * (size_t)pz);
+                if (base + 16 <= cellTypes.size()) {
+                    std::memset(cellTypes.data() + base, 0, 16);
+                    std::memset(cellStates.data() + base, 0, 16 * sizeof(unsigned short));
+                    continue;
+                }
+            }
             for (int lx = 0; lx < 16; ++lx) {
                 int idx = LocalToPhysicalIndex(lx0 + lx, ly, lz0 + lz);
                 if (idx < 0 || (size_t)idx >= cellTypes.size()) continue;
@@ -4010,6 +4023,30 @@ bool GridData::OpenStorage(const char* path, bool createIfMissing) {
 }
 
 void GridData::CloseStorage() {
+    // Flush deferred leave blobs before dropping the file handle.
+    if (storage_ && !pendingBlobSaves_.empty()) {
+        while (!pendingBlobSaves_.empty()) {
+            PendingBlobSave blob = std::move(pendingBlobSaves_.back());
+            pendingBlobSaves_.pop_back();
+            if (blob.bytes.empty()) continue;
+            EnsureChunkBuffers();
+            const int raw = ChunkDataSize();
+            if ((int)blob.bytes.size() < raw) continue;
+            const int bound = LZ4CompressBound(raw) + 0x10;
+            if ((int)compressed_.size() < bound) compressed_.assign((size_t)bound, 0);
+            const int n = LZ4Compress((const char*)blob.bytes.data(),
+                                     (char*)compressed_.data() + 0x10, raw);
+            uint8_t* h = compressed_.data();
+            int32_t wxi = blob.worldX, wzi = blob.worldZ, fl = 0, cn = n;
+            std::memcpy(h + 0, &wxi, 4);
+            std::memcpy(h + 4, &wzi, 4);
+            std::memcpy(h + 8, &fl, 4);
+            std::memcpy(h + 12, &cn, 4);
+            storage_->WriteObject(EncodeWorldPos(blob.worldX, blob.worldZ),
+                                  compressed_.data(), n + 0x10);
+        }
+    }
+    pendingBlobSaves_.clear();
     storage_ = nullptr;
     ownedStorage_.reset();
 }
@@ -4021,6 +4058,28 @@ bool GridData::SaveWorld(const char* path) {
     if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) return false;
     if (!storage_ || !storage_->IsOpen()) {
         if (!OpenStorage(path, true)) return false;
+    }
+
+    // Drain deferred leave-strip blobs first (same EXP1 objects as SaveColumn).
+    while (!pendingBlobSaves_.empty()) {
+        PendingBlobSave blob = std::move(pendingBlobSaves_.back());
+        pendingBlobSaves_.pop_back();
+        if (blob.bytes.empty()) continue;
+        EnsureChunkBuffers();
+        const int raw = ChunkDataSize();
+        if ((int)blob.bytes.size() < raw) continue;
+        const int bound = LZ4CompressBound(raw) + 0x10;
+        if ((int)compressed_.size() < bound) compressed_.assign((size_t)bound, 0);
+        const int n = LZ4Compress((const char*)blob.bytes.data(),
+                                 (char*)compressed_.data() + 0x10, raw);
+        uint8_t* h = compressed_.data();
+        int32_t wxi = blob.worldX, wzi = blob.worldZ, fl = 0, cn = n;
+        std::memcpy(h + 0, &wxi, 4);
+        std::memcpy(h + 4, &wzi, 4);
+        std::memcpy(h + 8, &fl, 4);
+        std::memcpy(h + 12, &cn, 4);
+        storage_->WriteObject(EncodeWorldPos(blob.worldX, blob.worldZ),
+                              compressed_.data(), n + 0x10);
     }
 
     const int rxCount = (sizeX + 15) / 16;
@@ -4348,6 +4407,29 @@ bool GridData::ResizeResidentWindow(int newSX, int newSY, int newSZ,
     }
     pendingLoads_.clear();
     pendingSaves_.clear();
+    // Leave blobs reference RAW cells of the *old* window — must be written
+    // before we drop the storage remap. Format unchanged (EXP1 WriteObject).
+    while (!pendingBlobSaves_.empty() && storage_) {
+        PendingBlobSave blob = std::move(pendingBlobSaves_.back());
+        pendingBlobSaves_.pop_back();
+        if (blob.bytes.empty()) continue;
+        EnsureChunkBuffers();
+        const int raw = ChunkDataSize();
+        if ((int)blob.bytes.size() < raw) continue;
+        const int bound = LZ4CompressBound(raw) + 0x10;
+        if ((int)compressed_.size() < bound) compressed_.assign((size_t)bound, 0);
+        const int n = LZ4Compress((const char*)blob.bytes.data(),
+                                 (char*)compressed_.data() + 0x10, raw);
+        uint8_t* h = compressed_.data();
+        int32_t wxi = blob.worldX, wzi = blob.worldZ, fl = 0, cn = n;
+        std::memcpy(h + 0, &wxi, 4);
+        std::memcpy(h + 4, &wzi, 4);
+        std::memcpy(h + 8, &fl, 4);
+        std::memcpy(h + 12, &cn, 4);
+        storage_->WriteObject(EncodeWorldPos(blob.worldX, blob.worldZ),
+                              compressed_.data(), n + 0x10);
+    }
+    pendingBlobSaves_.clear();
     storeTypes_.clear();
     storeStates_.clear();
 
@@ -4559,7 +4641,33 @@ int GridData::ProcessStreaming(int budget) {
         return done; // never gen+save same frame
     }
 
-    // 2) One deferred save (generated columns / residual)
+    // 2) One deferred leave-strip blob: RAW cells → LZ4 → WriteObject (EXP1 format)
+    if (!pendingBlobSaves_.empty()) {
+        PendingBlobSave blob = std::move(pendingBlobSaves_.back());
+        pendingBlobSaves_.pop_back();
+        if (storage_ && !blob.bytes.empty()) {
+            EnsureChunkBuffers();
+            const int raw = ChunkDataSize();
+            if ((int)blob.bytes.size() >= raw) {
+                const int bound = LZ4CompressBound(raw) + 0x10;
+                if ((int)compressed_.size() < bound) compressed_.assign((size_t)bound, 0);
+                const int n = LZ4Compress((const char*)blob.bytes.data(),
+                                         (char*)compressed_.data() + 0x10, raw);
+                uint8_t* h = compressed_.data();
+                int32_t wxi = blob.worldX, wzi = blob.worldZ, fl = 0, cn = n;
+                std::memcpy(h + 0, &wxi, 4);
+                std::memcpy(h + 4, &wzi, 4);
+                std::memcpy(h + 8, &fl, 4);
+                std::memcpy(h + 12, &cn, 4);
+                storage_->WriteObject(EncodeWorldPos(blob.worldX, blob.worldZ),
+                                      compressed_.data(), n + 0x10);
+            }
+        }
+        ++done;
+        return done;
+    }
+
+    // 3) One deferred save (generated columns still in resident window)
     if (!pendingSaves_.empty()) {
         PendingColumn pc = pendingSaves_.back();
         pendingSaves_.pop_back();
@@ -4603,34 +4711,36 @@ bool GridData::SetView(float worldX, float worldZ) {
 
     EnsureColumnModifiedSize();
 
-    // 1) Persist leaving columns while data still at old local indices.
-    // Only modified columns (kiloblocks ChunkColumn.modified) — skips disk for
-    // untouched terrain and removes a large part of the boundary hitch.
+    // 1) Snapshot leaving *modified* columns while data is still at old local
+    // indices — same EXP1 payload as SaveColumn/SaveChunk, but WriteObject is
+    // deferred to ProcessStreaming (1 blob/frame). Avoids multi-column LZ4+disk
+    // on the boundary frame without changing the on-disk format.
     {
-        bool anyLeave = false;
-        for (int rz = 0; rz < rzCount && !anyLeave; ++rz)
-            for (int rx = 0; rx < rxCount && !anyLeave; ++rx) {
+        for (int rz = 0; rz < rzCount; ++rz) {
+            for (int rx = 0; rx < rxCount; ++rx) {
                 const int wx = oldOx + rx * 16;
                 const int wz = oldOz + rz * 16;
-                if (wx < newOx || wx >= newOx + rsx || wz < newOz || wz >= newOz + rsz)
-                    anyLeave = true;
+                if (wx >= newOx && wx < newOx + rsx && wz >= newOz && wz < newOz + rsz)
+                    continue;
+                if (!IsColumnModified(rx, rz)) continue;
+                chunkWorldX_ = wx;
+                chunkWorldZ_ = wz;
+                CopyRegionsToChunk(rx, rz);
+                EnsureChunkBuffers();
+                // RAW snapshot only — LZ4+WriteObject in ProcessStreaming so the
+                // boundary frame pays memcpy, not N compressions + disk.
+                PendingBlobSave blob;
+                blob.worldX = wx;
+                blob.worldZ = wz;
+                blob.bytes = chunk_; // full uncompressed column payload
+                pendingBlobSaves_.push_back(std::move(blob));
+                ClearColumnModified(rx, rz);
             }
-        if (anyLeave) {
-            const bool txn = storage_->BeginTransaction();
-            for (int rz = 0; rz < rzCount; ++rz) {
-                for (int rx = 0; rx < rxCount; ++rx) {
-                    const int wx = oldOx + rx * 16;
-                    const int wz = oldOz + rz * 16;
-                    if (wx < newOx || wx >= newOx + rsx || wz < newOz || wz >= newOz + rsz) {
-                        if (IsColumnModified(rx, rz))
-                            SaveColumn(rx, rz, false);
-                    }
-                }
-            }
-            if (txn && !storage_->CommitTransaction())
-                storage_->CancelTransaction();
         }
     }
+    // Gen-deferred saves for columns still in the new window remain valid via
+    // columnModified_ (leave path already snapped modified leavers). Drop the
+    // rx/rz-based pendingSaves_ queue — those indices are about to shift.
     pendingSaves_.clear();
 
     // 2) Ring shift — no full-volume memmove (chunk-boundary hitch root cause).
@@ -4700,6 +4810,18 @@ bool GridData::SetView(float worldX, float worldZ) {
                 pendingLoads_.push_back(pc);
             }
         }
+    }
+    // Near-player columns first so visible holes fill before far strip edges.
+    {
+        const float fx = worldX, fz = worldZ;
+        std::sort(pendingLoads_.begin(), pendingLoads_.end(),
+                  [fx, fz](const PendingColumn& a, const PendingColumn& b) {
+                      float ax = (float)(a.worldX + 8) - fx;
+                      float az = (float)(a.worldZ + 8) - fz;
+                      float bx = (float)(b.worldX + 8) - fx;
+                      float bz = (float)(b.worldZ + 8) - fz;
+                      return (ax * ax + az * az) < (bx * bx + bz * bz);
+                  });
     }
 
     if (hasOverlap && (dColX != 0 || dColZ != 0)) {
