@@ -844,20 +844,23 @@ void LightMap::PropagateBlockLights(GridData& grid) {
 
 void LightMap::PropagateBlockLightsLocal(GridData& grid, int minX, int maxX, int minY, int maxY,
                                          int minZ, int maxZ) {
-    // Place/break / local dirty AABB. Block light is sync in a ±15 box.
-    // Sky/shadows MUST also be sync here — same path as UpdateColumnSunRays and
-    // full Init on resume. The previous design only Enqueue(Sky) into a budgeted
-    // ProcessLightQueue; that path either:
-    //   - wiped the enqueue (updates_.clear after Enqueue), or
-    //   - left sky=15 under newly placed solids when seed kept "cur", or
-    //   - never finished a full-height ±16 box under cell budget
-    // → vertex colours stayed unshadowed until app resume forced Init.
+    // Place/break / toggle local dirty AABB (from NoteLightDirty).
+    //
+    // Cost history:
+    //   - Sky over (block±15 then +16) ≈ 63×Y×63 + MarkRegionDirty on every
+    //     column in that pad → multi-ms hitch on every SetCell (place/break/
+    //     lamp toggle). Chunk streaming was fixed separately with column-local
+    //     UpdateColumnSunRays — do NOT widen this path back to that pad.
+    //   - Sky must still be sync on the edit columns so shadows update without
+    //     app resume (heightmap + shaft under the solid).
     int y0 = minY, y1 = maxY - 1;
     if (y1 < y0) y1 = y0;
 
     int cx = (minX + maxX) / 2;
     int cy = (y0 + y1) / 2;
     int cz = (minZ + maxZ) / 2;
+
+    // Block emitters (torch/lava): keep a ±15 cell box so light radius is correct.
     const int R = 15;
     int wx0 = cx - R, wx1 = cx + R + 1;
     int wy0 = cy - R, wy1 = cy + R + 1;
@@ -896,30 +899,40 @@ void LightMap::PropagateBlockLightsLocal(GridData& grid, int minX, int maxX, int
         updates_.swap(keep);
     }
 
-    // Block emitters — sync, bounded AABB.
     PropagateBlock(grid, bx0, bx1, by0, by1, bz0, bz1);
 
-    // Sky + block-cast shadows: sync PropagateSky over the edit pad (±16 columns).
-    // Unbounded BFS in this window matches Init / UpdateColumnSunRays; heightmap
-    // is recalculated inside PropagateSky so placing a solid darkens cells below
-    // and breaking one re-opens the sun shaft — no resume required.
-    int sx0 = bx0 - 16; if (sx0 < 0) sx0 = 0;
-    int sz0 = bz0 - 16; if (sz0 < 0) sz0 = 0;
-    int sx1 = bx1 + 16; if (sx1 > sizeX_) sx1 = sizeX_;
-    int sz1 = bz1 + 16; if (sz1 > sizeZ_) sz1 = sizeZ_;
-    PropagateSky(grid, sx0, sx1, 0, sizeY_, sz0, sz1);
+    // Sky / heightmap shadows: only the 16-aligned columns that cover the *edit*
+    // AABB (NoteLightDirty radius 2 for solids, 15 for emitters), plus one
+    // neighbour column each side for horizontal sky bleed — NOT the block ±15
+    // box expanded again by 16. Typical solid edit → ~3×3 columns full Y.
+    int skyWx0 = (minX & ~15) - 16;
+    int skyWz0 = (minZ & ~15) - 16;
+    int skyWx1 = ((maxX - 1) & ~15) + 32; // exclusive end: last col + one neighbour
+    int skyWz1 = ((maxZ - 1) & ~15) + 32;
+    if (skyWx1 <= skyWx0) skyWx1 = skyWx0 + 16;
+    if (skyWz1 <= skyWz0) skyWz1 = skyWz0 + 16;
+    int sx0 = skyWx0 - ox_; if (sx0 < 0) sx0 = 0;
+    int sz0 = skyWz0 - oz_; if (sz0 < 0) sz0 = 0;
+    int sx1 = skyWx1 - ox_; if (sx1 > sizeX_) sx1 = sizeX_;
+    int sz1 = skyWz1 - oz_; if (sz1 > sizeZ_) sz1 = sizeZ_;
+    if (sx0 < sx1 && sz0 < sz1)
+        PropagateSky(grid, sx0, sx1, 0, sizeY_, sz0, sz1);
 
-    // Remesh every XZ column whose light may have changed.
-    for (int z = sz0; z < sz1; z += 16)
-        for (int x = sx0; x < sx1; x += 16)
-            grid.MarkRegionDirty(x + ox_, 0, z + oz_);
-    // Corners of the exact box (in case pad loop alignment misses last edge)
-    if ((sz1 - 1) > sz0)
-        for (int x = sx0; x < sx1; x += 16)
-            grid.MarkRegionDirty(x + ox_, 0, (sz1 - 1) + oz_);
-    if ((sx1 - 1) > sx0)
+    // Remesh only those sky columns (and block-box columns for torch colour).
+    // Marking the entire old 63×63 pad forced bulk mesh rebuilds every place.
+    auto markCol = [&](int worldX, int worldZ) {
+        grid.MarkRegionDirty(worldX, 0, worldZ);
+    };
+    if (sx0 < sx1 && sz0 < sz1) {
         for (int z = sz0; z < sz1; z += 16)
-            grid.MarkRegionDirty((sx1 - 1) + ox_, 0, z + oz_);
+            for (int x = sx0; x < sx1; x += 16)
+                markCol(x + ox_, z + oz_);
+    }
+    // Torch/lava: also dirty columns covering the block-light AABB so vertex
+    // colours pick up emitter changes outside the tight sky window.
+    for (int z = bz0; z < bz1; z += 16)
+        for (int x = bx0; x < bx1; x += 16)
+            markCol(x + ox_, z + oz_);
 }
 
 void LightMap::RefreshColumnSky(GridData& grid, int worldOx, int worldOz, int colsX, int colsZ) {
