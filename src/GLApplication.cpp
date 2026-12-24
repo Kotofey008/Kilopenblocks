@@ -338,17 +338,38 @@ void GLApplication::EnsureRegionMeshes() {
     }
     // Streamed columns: kiloblocks InitRegions → UpdateSunRays(rx,rz) after load/gen.
     // Rebase only zeroed light; content arrives in ProcessStreaming (Game::Update).
+    //
+    // (A) Boundary hitch fix: do NOT run sync UpdateColumnSunRays on the same
+    // frame as LoadColumn/gen. That stacked with ProcessStreaming + mesh rebuild
+    // was the remaining chunk-edge spike. New columns join a deferred queue;
+    // we drain at most ONE full UpdateColumnSunRays per frame on later frames.
+    // Place/break still uses PropagateBlockLightsLocal (sync) and is unchanged.
+    // Mesh is already MarkColumnAndNeighborsDirty from ProcessStreaming — first
+    // build may be under-lit for 1 frame, then sun rays re-dirties for the
+    // correct shadow pass (acceptable vs a multi-ms hitch on every strip step).
     if (!lightMap_.Empty()) {
-        std::vector<std::pair<int,int>> cols;
+        static std::vector<std::pair<int, int>> s_deferredStreamSun;
+        std::vector<std::pair<int, int>> cols;
         grid.TakeStreamedLightColumns(cols);
-        // ProcessStreaming drains 1 col/frame so cols is usually 0–1. Cap sync
-        // UpdateColumnSunRays at 2 to bound hitch; rest enqueue sky for queue.
-        const size_t kSyncCols = 2;
-        for (size_t i = 0; i < cols.size(); ++i) {
-            if (i < kSyncCols)
-                lightMap_.UpdateColumnSunRays(grid, cols[i].first, cols[i].second);
-            else
-                lightMap_.RefreshColumnSky(grid, cols[i].first, cols[i].second, 1, 1);
+        const size_t deferredBefore = s_deferredStreamSun.size();
+        for (size_t i = 0; i < cols.size(); ++i)
+            s_deferredStreamSun.push_back(cols[i]);
+        // Soft cap: if the player sprints across many strips, keep a bounded
+        // backlog (oldest first). Excess still gets light via Refresh enqueue.
+        const size_t kMaxDeferredSun = 24;
+        while (s_deferredStreamSun.size() > kMaxDeferredSun) {
+            auto drop = s_deferredStreamSun.front();
+            s_deferredStreamSun.erase(s_deferredStreamSun.begin());
+            lightMap_.RefreshColumnSky(grid, drop.first, drop.second, 1, 1);
+        }
+        // Drain at most one FULL UpdateColumnSunRays only if something was
+        // already waiting from a prior frame. If deferredBefore==0, every
+        // entry was just streamed this frame — leave them for next frame so
+        // load/gen and sync sky never share the same tick.
+        if (deferredBefore > 0 && !s_deferredStreamSun.empty()) {
+            auto one = s_deferredStreamSun.front();
+            s_deferredStreamSun.erase(s_deferredStreamSun.begin());
+            lightMap_.UpdateColumnSunRays(grid, one.first, one.second);
         }
     }
     if (!lightMap_.Empty() && lightMap_.HasPendingLight()) {
@@ -367,28 +388,45 @@ void GLApplication::EnsureRegionMeshes() {
     if (grid.AnyRegionDirty()) {
         int dirtyOx[16], dirtyOz[16];
         int nDirty = grid.CollectDirtyRegions(dirtyOx, dirtyOz, 16);
+        // (C) Prioritize columns near the camera so place/break (player column)
+        // is rebuilt before a long stream/day-night dirty FIFO tail. Insertion
+        // order alone starved edits when light pad / stream marked many cols.
+        for (int a = 0; a < nDirty; ++a) {
+            int best = a;
+            int bestD = std::abs(dirtyOx[a] + 8 - (int)cam.x) + std::abs(dirtyOz[a] + 8 - (int)cam.z);
+            for (int b = a + 1; b < nDirty; ++b) {
+                int d = std::abs(dirtyOx[b] + 8 - (int)cam.x) + std::abs(dirtyOz[b] + 8 - (int)cam.z);
+                if (d < bestD) { bestD = d; best = b; }
+            }
+            if (best != a) {
+                int tx = dirtyOx[a], tz = dirtyOz[a];
+                dirtyOx[a] = dirtyOx[best]; dirtyOz[a] = dirtyOz[best];
+                dirtyOx[best] = tx; dirtyOz[best] = tz;
+            }
+        }
         // Prefer snappy place/break (few dirty) over day/night / stream bulk.
-        int kMaxDirtyCols = (nDirty <= 4) ? 4 : ((nDirty > 12) ? 2 : 3);
+        // Bulk: at most 2 columns — each may rebuild every *existing* Y slab.
+        int kMaxDirtyCols = (nDirty <= 4) ? 4 : 2;
         int nRebuild = nDirty < kMaxDirtyCols ? nDirty : kMaxDirtyCols;
-        // Stream-in often marks 5 columns at once. Full-resident Y (8 slabs at
-        // sizeY=128) × 2–4 columns was a multi-ms hitch on every chunk step.
-        // Place/break (nDirty small) still gets full-height coverage; bulk dirty
-        // only rebuilds the camera Y band — view-ring fill covers the rest.
+        // Stream-in often marks 5 columns at once. Creating full-resident Y for
+        // several columns in one frame was a multi-ms hitch. Place/break
+        // (nDirty small) still gets full-height *create*. Bulk only *creates*
+        // the camera Y band (ring fill covers the rest) but always rebuilds
+        // every *existing* slab for the column so light/shadow updates are not
+        // left on stale high/low meshes after ClearRegionDirtyAt.
         const bool bulkDirty = (nDirty > 4);
         const int yBand = bulkDirty ? (rad < 2 ? 2 : rad) : 999;
 
         for (int i = 0; i < nRebuild; ++i) {
             const int ox = dirtyOx[i];
             const int oz = dirtyOz[i];
-            // Rebuild existing Y-slabs in band (or all if place/break).
+            // Rebuild ALL existing Y-slabs for this column (not only the camera
+            // band). Partial-band rebuild + clear left out-of-band slabs with
+            // stale light after stream/light-pad bulk dirty sets.
             for (size_t mi = 0; mi < regionMeshes_.size(); ++mi) {
                 if (regionMeshes_[mi].ox != ox || regionMeshes_[mi].oz != oz)
                     continue;
-                int oy = regionMeshes_[mi].oy;
-                int dy = (oy - cy) / 16;
-                if (dy < 0) dy = -dy;
-                if (dy <= yBand)
-                    rebuildOne(ox, oy, oz);
+                rebuildOne(ox, regionMeshes_[mi].oy, oz);
             }
             // Ensure camera-ring Y slabs exist for this column.
             for (int dy = -rad; dy <= rad; ++dy) {
