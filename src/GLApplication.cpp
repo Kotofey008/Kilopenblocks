@@ -336,41 +336,20 @@ void GLApplication::EnsureRegionMeshes() {
             lightMap_.PropagateBlockLightsLocal(grid, lx0, lx1, ly0, ly1, lz0, lz1);
         }
     }
-    // Streamed columns: kiloblocks InitRegions → UpdateSunRays(rx,rz) after load/gen.
-    // Rebase only zeroed light; content arrives in ProcessStreaming (Game::Update).
-    //
-    // (A) Boundary hitch fix: do NOT run sync UpdateColumnSunRays on the same
-    // frame as LoadColumn/gen. That stacked with ProcessStreaming + mesh rebuild
-    // was the remaining chunk-edge spike. New columns join a deferred queue;
-    // we drain at most ONE full UpdateColumnSunRays per frame on later frames.
-    // Place/break still uses PropagateBlockLightsLocal (sync) and is unchanged.
-    // Mesh is already MarkColumnAndNeighborsDirty from ProcessStreaming — first
-    // build may be under-lit for 1 frame, then sun rays re-dirties for the
-    // correct shadow pass (acceptable vs a multi-ms hitch on every strip step).
+    // Streamed columns: light after load/gen (ProcessStreaming → streamedLightCols_).
+    // UpdateColumnSunRays is column-local (16×Y×16 + rim seed) — not the old ±16
+    // pad mini-Init. ProcessStreaming already MarkColumnAndNeighborsDirty; sun
+    // rays no longer re-mark, so mesh runs once with correct light same frame.
+    // Place/break still uses PropagateBlockLightsLocal (full pad, unchanged).
     if (!lightMap_.Empty()) {
-        static std::vector<std::pair<int, int>> s_deferredStreamSun;
         std::vector<std::pair<int, int>> cols;
         grid.TakeStreamedLightColumns(cols);
-        const size_t deferredBefore = s_deferredStreamSun.size();
-        for (size_t i = 0; i < cols.size(); ++i)
-            s_deferredStreamSun.push_back(cols[i]);
-        // Soft cap: if the player sprints across many strips, keep a bounded
-        // backlog (oldest first). Excess still gets light via Refresh enqueue.
-        const size_t kMaxDeferredSun = 24;
-        while (s_deferredStreamSun.size() > kMaxDeferredSun) {
-            auto drop = s_deferredStreamSun.front();
-            s_deferredStreamSun.erase(s_deferredStreamSun.begin());
-            lightMap_.RefreshColumnSky(grid, drop.first, drop.second, 1, 1);
-        }
-        // Drain at most one FULL UpdateColumnSunRays only if something was
-        // already waiting from a prior frame. If deferredBefore==0, every
-        // entry was just streamed this frame — leave them for next frame so
-        // load/gen and sync sky never share the same tick.
-        if (deferredBefore > 0 && !s_deferredStreamSun.empty()) {
-            auto one = s_deferredStreamSun.front();
-            s_deferredStreamSun.erase(s_deferredStreamSun.begin());
-            lightMap_.UpdateColumnSunRays(grid, one.first, one.second);
-        }
+        // Usually 0–1 col/frame (ProcessStreaming budget). Cap 2 as safety.
+        const size_t kMax = 2;
+        for (size_t i = 0; i < cols.size() && i < kMax; ++i)
+            lightMap_.UpdateColumnSunRays(grid, cols[i].first, cols[i].second);
+        for (size_t i = kMax; i < cols.size(); ++i)
+            lightMap_.RefreshColumnSky(grid, cols[i].first, cols[i].second, 1, 1);
     }
     if (!lightMap_.Empty() && lightMap_.HasPendingLight()) {
         // Higher budget when sky jobs pending so place/break + stream shadows
@@ -405,28 +384,26 @@ void GLApplication::EnsureRegionMeshes() {
             }
         }
         // Prefer snappy place/break (few dirty) over day/night / stream bulk.
-        // Bulk: at most 2 columns — each may rebuild every *existing* Y slab.
+        // Camera-distance sort above keeps player edits first. Bulk caps columns
+        // and only rebuilds/creates the camera Y band (full existing-Y rebuild
+        // on bulk made continuous strip walking *worse* than before A+C).
         int kMaxDirtyCols = (nDirty <= 4) ? 4 : 2;
         int nRebuild = nDirty < kMaxDirtyCols ? nDirty : kMaxDirtyCols;
-        // Stream-in often marks 5 columns at once. Creating full-resident Y for
-        // several columns in one frame was a multi-ms hitch. Place/break
-        // (nDirty small) still gets full-height *create*. Bulk only *creates*
-        // the camera Y band (ring fill covers the rest) but always rebuilds
-        // every *existing* slab for the column so light/shadow updates are not
-        // left on stale high/low meshes after ClearRegionDirtyAt.
         const bool bulkDirty = (nDirty > 4);
         const int yBand = bulkDirty ? (rad < 2 ? 2 : rad) : 999;
 
         for (int i = 0; i < nRebuild; ++i) {
             const int ox = dirtyOx[i];
             const int oz = dirtyOz[i];
-            // Rebuild ALL existing Y-slabs for this column (not only the camera
-            // band). Partial-band rebuild + clear left out-of-band slabs with
-            // stale light after stream/light-pad bulk dirty sets.
+            // Rebuild existing Y-slabs in band (or all if place-scale dirty set).
             for (size_t mi = 0; mi < regionMeshes_.size(); ++mi) {
                 if (regionMeshes_[mi].ox != ox || regionMeshes_[mi].oz != oz)
                     continue;
-                rebuildOne(ox, regionMeshes_[mi].oy, oz);
+                int oy = regionMeshes_[mi].oy;
+                int dy = (oy - cy) / 16;
+                if (dy < 0) dy = -dy;
+                if (dy <= yBand)
+                    rebuildOne(ox, oy, oz);
             }
             // Ensure camera-ring Y slabs exist for this column.
             for (int dy = -rad; dy <= rad; ++dy) {

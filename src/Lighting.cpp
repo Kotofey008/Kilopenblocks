@@ -940,27 +940,66 @@ void LightMap::RefreshColumnSky(GridData& grid, int worldOx, int worldOz, int co
 // matches ProcessStreaming budget; cheaper than world Init, correct unlike empty queue.
 void LightMap::UpdateColumnSunRays(GridData& grid, int worldOx, int worldOz) {
     if (data_.empty() || sizeX_ <= 0) return;
-    // Pad ±16 so sky BFS crosses the chunk seam (neighbour heightmap occlusion).
-    // Keep the light *compute* window; only remesh the column + 4 face neighbours
-    // (ProcessStreaming already MarkColumnAndNeighborsDirty). Marking every column
-    // in the 48×48 pad caused 9–15 full-Y mesh rebuilds per streamed column.
-    int lx0 = (worldOx - ox_) - 16;
-    int lz0 = (worldOz - oz_) - 16;
-    int lx1 = (worldOx - ox_) + 32;
-    int lz1 = (worldOz - oz_) + 32;
+    // Stream-in path (ProcessStreaming → TakeStreamedLightColumns).
+    // Previous ±16 pad (48×Y×48) + PropagateBlock + re-MarkRegionDirty×5 was the
+    // dominant chunk-boundary cost under continuous walking: every strip step paid
+    // a near-Init sky BFS and forced a second mesh wave on the same neighbours
+    // ProcessStreaming already marked. Outdoor columns light correctly from the
+    // heightmap inside the 16×Y×16 window; edge cells then pull one step of sky
+    // from already-lit resident neighbours without resetting those neighbours.
+    const int cox = worldOx & ~15;
+    const int coz = worldOz & ~15;
+    int lx0 = cox - ox_;
+    int lz0 = coz - oz_;
+    int lx1 = lx0 + 16;
+    int lz1 = lz0 + 16;
     if (lx0 < 0) lx0 = 0;
     if (lz0 < 0) lz0 = 0;
     if (lx1 > sizeX_) lx1 = sizeX_;
     if (lz1 > sizeZ_) lz1 = sizeZ_;
+    if (lx0 >= lx1 || lz0 >= lz1) return;
+
     PropagateSky(grid, lx0, lx1, 0, sizeY_, lz0, lz1);
-    PropagateBlock(grid, lx0, lx1, 0, sizeY_, lz0, lz1);
-    const int cox = worldOx & ~15;
-    const int coz = worldOz & ~15;
-    grid.MarkRegionDirty(cox, 0, coz);
-    grid.MarkRegionDirty(cox - 16, 0, coz);
-    grid.MarkRegionDirty(cox + 16, 0, coz);
-    grid.MarkRegionDirty(cox, 0, coz - 16);
-    grid.MarkRegionDirty(cox, 0, coz + 16);
+
+    // Seam seed: neighbour columns stay as-is (already lit). Raise rim cells of
+    // the new column when a face-neighbour outside the window is brighter.
+    static const int edx[4] = { -1, 1, 0, 0 };
+    static const int edz[4] = { 0, 0, -1, 1 };
+    for (int e = 0; e < 4; ++e) {
+        for (int t = 0; t < 16; ++t) {
+            int lx = lx0, lz = lz0;
+            if (e == 0) { lx = lx0; lz = lz0 + t; }
+            else if (e == 1) { lx = lx1 - 1; lz = lz0 + t; }
+            else if (e == 2) { lx = lx0 + t; lz = lz0; }
+            else { lx = lx0 + t; lz = lz1 - 1; }
+            if (lx < lx0 || lx >= lx1 || lz < lz0 || lz >= lz1) continue;
+            int nx = lx + edx[e], nz = lz + edz[e];
+            if (nx < 0 || nz < 0 || nx >= sizeX_ || nz >= sizeZ_) continue;
+            // outside the column window
+            if (nx >= lx0 && nx < lx1 && nz >= lz0 && nz < lz1) continue;
+            for (int ly = 0; ly < sizeY_; ++ly) {
+                int wi = Index(lx + ox_, ly + oy_, lz + oz_);
+                int ni = Index(nx + ox_, ly + oy_, nz + oz_);
+                if (wi < 0 || ni < 0) continue;
+                int nSky = LightPack::Sky(data_[(size_t)ni]);
+                if (nSky <= 1) continue;
+                int op = LightRules::OpacityAt(grid, lx + ox_, ly + oy_, lz + oz_);
+                if (op >= 15) continue;
+                int step = (op <= 0) ? 1 : op;
+                int nl = LightPack::SaturateSub(nSky, step);
+                int cur = LightPack::Sky(data_[(size_t)wi]);
+                if (nl > cur) {
+                    int blk = LightPack::Block(data_[(size_t)wi]);
+                    data_[(size_t)wi] = LightPack::Make(nl, blk);
+                }
+            }
+        }
+    }
+    // No PropagateBlock here — stream columns rarely need a full emitter BFS;
+    // place/break still runs PropagateBlockLightsLocal. No MarkRegionDirty —
+    // ProcessStreaming already MarkColumnAndNeighborsDirty before light runs;
+    // re-marking forced a second mesh wave and amplified boundary stutter.
+    (void)grid;
 }
 
 void LightMap::UpdateSunRays(GridData& grid) {
