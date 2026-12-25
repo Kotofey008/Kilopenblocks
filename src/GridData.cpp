@@ -3574,37 +3574,36 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
     const bool hasHorizFeed = (minLevel < 8);
 
     // ---- WATER ----
-    // kiloblocks L30c8 / L3114:
-    //   • sourceNeigh>=2 + supported → source (with OR without waterAbove)
-    //   • existing source without 2 neighbours, no waterAbove, unsupported → dry
-    //   • flowing with no feed → dry immediately (not age+1)
-    //   • waterAbove forces level 1 then promotion may still make source
+    // 1.3.3 / sandbox rules (2026-12-25):
+    //   • sourceNeigh>=2 + supported → promote to source (infinite water plains)
+    //   • placed/floating source NEVER demotes just for lack of support — sandbox
+    //   • flowing with no feed → level+1 per water-deadline (age), then dry at 8
+    //   • waterAbove forces level 1; promotion may still make source
+    //   • one logical step per cell per deadline (see UpdateWater single pass)
     if (kind == 1) {
+        const int curLevel = isWater ? LiquidLevel(st) : -1;
         int newLevel;
         if (waterAbove) {
             newLevel = 1;
         } else if (!isWater) {
-            // air → water from feed
+            // air → water from feed only
             newLevel = (minLevel < 7) ? (minLevel + 1) : 8;
-        } else if (LiquidLevel(st) == 0) {
-            // Provisional source; may demote below.
+        } else if (curLevel == 0) {
+            // Source: keep unless promote path rewrites; no unsupported demote.
             newLevel = 0;
         } else if (minLevel < 7) {
+            // Still fed by a stronger neighbour — take minLevel+1
             newLevel = minLevel + 1;
             if (newLevel > 7) newLevel = 8;
         } else {
-            // No horizontal feed and not a source path → dry this tick.
-            newLevel = 8;
+            // No horizontal/above feed: age one step toward dry (not instant 8).
+            newLevel = curLevel + 1;
+            if (newLevel > 7) newLevel = 8;
         }
 
         // Promote: 2+ source neighbours on a supported cell (flat infinite water).
         if (newLevel < 8 && sourceNeigh >= 2 && supported)
             newLevel = 0;
-
-        // Demote unsupported source (kiloblocks: canFall + no feed + no waterAbove).
-        // supported==false means empty below with open YN/YP flow (floating).
-        if (newLevel == 0 && sourceNeigh < 2 && !waterAbove && !supported)
-            newLevel = 8;
 
         if (newLevel >= 8) {
             writeLiquid(0, true);
@@ -3613,7 +3612,6 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
                 if (ni >= 0 && (cellStates[ni] & STATE_BIT_2000))
                     SetState(ni, (unsigned short)(cellStates[ni] | STATE_BIT_4000));
             }
-            // Always wake below on dry-out so a 1×1 shaft continues settling
             if (below >= 0) {
                 unsigned char bt = cellTypes[below];
                 bool can = (bt == 0);
@@ -3634,27 +3632,24 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
         writeLiquid(makeWater(newLevel, flowN), false);
         if (newLevel < 7)
             SpreadWater(x, y, z, newLevel);
-        // Keep dirty while drying / settling with no feed so pit water finishes.
-        bool deadEndDrying = (newLevel > 0 && newLevel < 8
-                              && !waterAbove && !hasHorizFeed
-                              && newLevel != 0);
-        if (deadEndDrying) {
+        // Clear this cell's 0x4000 so it is not re-processed in a cascade pass.
+        // If still aging without feed, re-arm for the *next* water-deadline only.
+        clearUpdate();
+        if (newLevel > 0 && !waterAbove && !hasHorizFeed) {
             unsigned short s = cellStates[idx];
-            if ((s & STATE_BIT_4000) == 0)
-                SetState(idx, (unsigned short)(s | STATE_BIT_4000));
-        } else {
-            clearUpdate();
+            SetState(idx, (unsigned short)(s | STATE_BIT_4000));
         }
         return;
     }
 
     // ---- LAVA ----
-    // Same source promote/demote rules; max horizontal level 6; only on lavaTick_.
+    // Same as water: no floating-source demote; age level when unfed; lavaTick gate.
     if (kind == 2) {
         // kiloblocks: !lavaTick_ → keep dirty, do NOT clear 0x4000
         if (!lavaTick_) {
             return;
         }
+        const int curLevel = isLava ? LiquidLevel(st) : -1;
         int newLevel;
         if (lavaAbove) {
             newLevel = 1;
@@ -3664,20 +3659,19 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
                 newLevel = minLevel + 1 + (minLevel != 1 ? 1 : 0);
             else
                 newLevel = 8;
-        } else if (LiquidLevel(st) == 0) {
-            newLevel = 0;
+        } else if (curLevel == 0) {
+            newLevel = 0; // floating source stays
         } else if (minLevel < 6) {
             newLevel = minLevel + 1 + (minLevel != 1 ? 1 : 0);
             if (newLevel > 6) newLevel = 8;
         } else {
-            newLevel = 8;
+            // Unfed flowing lava: age toward dry (one step per lavaTick)
+            newLevel = curLevel + 1 + (curLevel != 1 ? 1 : 0);
+            if (newLevel > 6) newLevel = 8;
         }
 
         if (newLevel < 8 && sourceNeigh >= 2 && supported)
             newLevel = 0;
-
-        if (newLevel == 0 && sourceNeigh < 2 && !lavaAbove && !supported)
-            newLevel = 8;
 
         if (newLevel >= 8) {
             writeLiquid(0, true);
@@ -3708,14 +3702,10 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
         writeLiquid(makeLava(newLevel, flowN), false);
         if (newLevel < 6)
             SpreadLava(x, y, z, newLevel);
-        bool lavaDeadEnd = (newLevel > 0 && newLevel < 8
-                            && !lavaAbove && !hasHorizFeed);
-        if (lavaDeadEnd) {
+        clearUpdate();
+        if (newLevel > 0 && !lavaAbove && !hasHorizFeed) {
             unsigned short s = cellStates[idx];
-            if ((s & STATE_BIT_4000) == 0)
-                SetState(idx, (unsigned short)(s | STATE_BIT_4000));
-        } else {
-            clearUpdate();
+            SetState(idx, (unsigned short)(s | STATE_BIT_4000));
         }
         return;
     }
@@ -3742,34 +3732,30 @@ void GridData::TickWater(int deltaMs, int maxSteps) {
 }
 
 void GridData::UpdateWater(int maxSteps) {
-    // kiloblocks ScanTrackedCells + FlushStateBuffer cascade:
-    // process dirty, Spreads mark new cells, re-scan until budget or stable.
+    // One logical step per dirty cell per water-deadline (1.3.3 cadence).
+    // Snapshot 0x4000 cells once; Spread* only wakes neighbours for the *next*
+    // deadline — no multi-pass cascade (that made flow far faster than original).
     if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) return;
     if (cellStates.empty()) return;
     if (maxSteps <= 0) maxSteps = 256;
 
     const int total = (int)cellStates.size();
+    std::vector<int> dirty;
+    dirty.reserve(256);
+    for (int idx = 0; idx < total; ++idx) {
+        if (cellStates[idx] & STATE_BIT_4000)
+            dirty.push_back(idx);
+    }
     int processed = 0;
-    // Multiple passes so same-tick Spread→empty→fill works (FlushStateBuffer)
-    for (int pass = 0; pass < 8 && processed < maxSteps; ++pass) {
-        std::vector<int> dirty;
-        dirty.reserve(256);
-        for (int idx = 0; idx < total; ++idx) {
-            if (cellStates[idx] & STATE_BIT_4000)
-                dirty.push_back(idx);
-        }
-        if (dirty.empty()) break;
-        int before = processed;
-        for (size_t di = 0; di < dirty.size() && processed < maxSteps; ++di) {
-            int idx = dirty[di];
-            if (idx < 0 || idx >= total) continue;
-            if ((cellStates[idx] & STATE_BIT_4000) == 0) continue;
-            int wx = 0, wy = 0, wz = 0;
-            IndexToWorldImpl(*this, idx, wx, wy, wz);
-            UpdateOneWaterState(wx, wy, wz);
-            ++processed;
-        }
-        if (processed == before) break; // no progress
+    for (size_t di = 0; di < dirty.size() && processed < maxSteps; ++di) {
+        int idx = dirty[di];
+        if (idx < 0 || idx >= total) continue;
+        // Skip if a prior cell in this snapshot already cleared us (rare).
+        if ((cellStates[idx] & STATE_BIT_4000) == 0) continue;
+        int wx = 0, wy = 0, wz = 0;
+        IndexToWorldImpl(*this, idx, wx, wy, wz);
+        UpdateOneWaterState(wx, wy, wz);
+        ++processed;
     }
 }
 
