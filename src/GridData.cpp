@@ -3174,15 +3174,19 @@ Vector GridData::GetWaterFlowDirectionVec(const Vector& p) const {
 // ============================================================================
 
 void GridData::SpreadWater(int x, int y, int z, int level) {
-    // kiloblocks SpreadWater — wake only (set 0x4000)
-    // Horizontal: also WaterThresholdTest / MinWaterHeight so partial BH (BMT0)
-    // blocks whose floor is above this flow do not get woken.
+    // Wake-only (OR 0x4000). Never clears existing liquid — established horizontal
+    // arms are not pruned when this cell later gains canFall (children age via
+    // their own L3114/L3180 when woken).
+    // Fall-first + slope preference (neoMCPE getSpread / classic pre-1.13 feel):
+    //   • canFall → only wake down (no NEW horizontal from this cell)
+    //   • else → wake dirs toward nearest fall (FindFlow bits); if none, all 4
     static const int Hoff[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};
+    // FindFlow / binary nibble: 0x40=+X 0x100=-X 0x80=+Z 0x200=-Z
+    static const unsigned FlowMask[4] = {0x40u, 0x100u, 0x80u, 0x200u};
     int srcIdx = CoordToIndex(x, y, z);
     auto wake = [&](int ni, bool down) {
         if (ni < 0 || ni >= (int)cellTypes.size()) return;
         unsigned char t = cellTypes[ni];
-        // kiloblocks: only flowFlags (FTW) gates wake — waterlog hosts included
         if (!materials.empty() && t < materials.size()) {
             if (materials[t].flowFlags() == 0)
                 return;
@@ -3197,8 +3201,6 @@ void GridData::SpreadWater(int x, int y, int z, int level) {
         } else {
             ok = ((s & STATE_LIQUID_ANY) == 0 && level < 7)
               || ((s & STATE_BIT_2000) != 0 && level < LiquidLevel(s));
-            // Partial-height BMT0/stairs: flow must clear destination floor
-            // (kiloblocks WaterThresholdTest + MinWaterHeight).
             if (ok && srcIdx >= 0 && !WaterThresholdTest(srcIdx, ni, level))
                 ok = false;
         }
@@ -3206,14 +3208,36 @@ void GridData::SpreadWater(int x, int y, int z, int level) {
         if ((s & STATE_BIT_4000) == 0)
             SetState(ni, (unsigned short)(s | STATE_BIT_4000));
     };
-    for (int d = 0; d < 4; ++d)
+
+    int below = (y > originY) ? CoordToIndex(x, y - 1, z) : -1;
+    int fY = (srcIdx >= 0) ? IsFlowAllowed(srcIdx, FlowYN) : 0;
+    const bool canFall = (below >= 0 && fY != 0
+                          && (IsFlowAllowed(below, FlowYP) & fY) != 0);
+
+    if (below >= 0)
+        wake(below, true);
+
+    // Fall-first: do not open NEW horizontal fronts from a cell that can drop.
+    if (canFall)
+        return;
+
+    unsigned flow = 0;
+    if (srcIdx >= 0) {
+        int depth = (level > 0 && level < 7) ? (7 - level) : 7;
+        flow = FindFlow(x, y, z, srcIdx, depth) & 0x3c0u;
+    }
+    const bool prefer = flow != 0;
+    for (int d = 0; d < 4; ++d) {
+        if (prefer && (flow & FlowMask[d]) == 0)
+            continue;
         wake(CoordToIndex(x + Hoff[d][0], y, z + Hoff[d][1]), false);
-    if (y > originY)
-        wake(CoordToIndex(x, y - 1, z), true);
+    }
 }
 
 void GridData::SpreadLava(int x, int y, int z, int level) {
+    // Same fall-first + FindFlow preference as SpreadWater. Wake-only.
     static const int Hoff[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};
+    static const unsigned FlowMask[4] = {0x40u, 0x100u, 0x80u, 0x200u};
     int srcIdx = CoordToIndex(x, y, z);
     auto isLava = [](unsigned short s) {
         return (s & STATE_BIT_3C0) != 0 && (s & STATE_BIT_2000) == 0;
@@ -3243,11 +3267,30 @@ void GridData::SpreadLava(int x, int y, int z, int level) {
         if ((s & STATE_BIT_4000) == 0)
             SetState(ni, (unsigned short)(s | STATE_BIT_4000));
     };
-    for (int d = 0; d < 4; ++d)
+
+    int below = (y > originY) ? CoordToIndex(x, y - 1, z) : -1;
+    int fY = (srcIdx >= 0) ? IsFlowAllowed(srcIdx, FlowYN) : 0;
+    const bool canFall = (below >= 0 && fY != 0
+                          && (IsFlowAllowed(below, FlowYP) & fY) != 0);
+
+    if (below >= 0)
+        wake(below, true);
+    if (canFall)
+        return;
+
+    unsigned flow = 0;
+    if (srcIdx >= 0) {
+        int depth = (level > 0 && level < 6) ? (7 - level) : 7;
+        flow = FindFlow(x, y, z, srcIdx, depth) & 0x3c0u;
+    }
+    const bool prefer = flow != 0;
+    for (int d = 0; d < 4; ++d) {
+        if (prefer && (flow & FlowMask[d]) == 0)
+            continue;
         wake(CoordToIndex(x + Hoff[d][0], y, z + Hoff[d][1]), false);
-    if (y > originY)
-        wake(CoordToIndex(x, y - 1, z), true);
+    }
 }
+
 
 void GridData::UpdateOneWaterState(int x, int y, int z) {
     // kiloblocks UpdateOneWaterState — cells with flowFlags≠0 can hold liquid
