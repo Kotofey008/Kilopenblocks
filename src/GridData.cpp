@@ -290,10 +290,11 @@ void GridData::SetCell(int x, int y, int z, unsigned char type, unsigned short s
             // kiloblocks: lava state → block light 15
             if (IsLavaFluidState(newState) || IsLavaFluidState(oldState))
                 emit = 15;
-            // Mesh remesh for lit columns happens when light nibbles change
-            // (LightMap::RunUpdate → MarkRegionDirty). Do not pre-dirty ±16
-            // region grid here — that + sync prop was the torch-toggle lag spike.
-            NoteLightDirty(x, y, z, emit > 0 ? 15 : 2);
+            // Mesh remesh for lit columns happens after light prop marks dirty.
+            // Use actual emission L as radius (torch ~14), not hard-coded 15 —
+            // PropagateBlockLightsLocal sizes the block box from this AABB.
+            // Radius 2 for non-emitters (solid sky/occlusion neighbourhood).
+            NoteLightDirty(x, y, z, emit > 0 ? emit : 2);
         }
     }
 
