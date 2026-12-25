@@ -3537,7 +3537,7 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
     if (lavaAbove && (kind == 0 || kind == 2)) {
         // only absorb lava-above on lavaTick; else keep dirty
         if (!lavaTick_ && kind != 2) {
-            // empty under lava: wait for lavaTick
+            // empty under lava: wait for lavaTick (kiloblocks keep=false)
             return; // keep 0x4000
         }
         if (lavaTick_) {
@@ -3545,6 +3545,24 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
             level = 1;
             minLevel = 0;
         }
+    }
+
+    // kiloblocks: empty/non-lava cell adjacent to lava while !lavaTick_ → keep=false
+    // (do NOT clear 0x4000). Horizontal SpreadLava wakes these; without this they
+    // were clearUpdate()'d on the next water deadline and never filled on lavaTick.
+    if (kind == 0 && !lavaTick_) {
+        bool waitLava = false;
+        for (int d = 0; d < 4; ++d) {
+            int ni = CoordToIndex(x + Hoff[d][0], y, z + Hoff[d][1]);
+            if (ni < 0) continue;
+            unsigned short s = cellStates[ni];
+            if ((s & STATE_BIT_3C0) == 0 || (s & STATE_BIT_2000) != 0) continue;
+            if (!mutual(idx, ni, OutF[d], InF[d])) continue;
+            waitLava = true;
+            break;
+        }
+        if (waitLava)
+            return; // keep 0x4000
     }
 
     // Support under cell: solid or same-liquid source
@@ -3574,34 +3592,41 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
     const bool hasHorizFeed = (minLevel < 8);
 
     // ---- WATER ----
-    // 1.3.3 / sandbox rules (2026-12-25):
-    //   • sourceNeigh>=2 + supported → promote to source (infinite water plains)
-    //   • placed/floating source NEVER demotes just for lack of support — sandbox
-    //   • flowing with no feed → level+1 per water-deadline (age), then dry at 8
-    //   • waterAbove forces level 1; promotion may still make source
-    //   • one logical step per cell per deadline (see UpdateWater single pass)
+    // binary/kiloblocks L30c8 / L3114 / L3180 + 1.3.3 source stability:
+    //   • sourceNeigh>=2 + supported → promote to source
+    //   • source (level 0) stays source when processed; 0x4000 cleared after so
+    //     it is not re-ticked until woken (placed/hanging sources persist in 1.3.3)
+    //   • no horiz feed + no water above + canFall → dry immediately (L3180)
+    //   • no feed + !canFall → level+1 age (L37d0 shelf)
+    //   • one logical step per cell per deadline (UpdateWater single pass)
     if (kind == 1) {
         const int curLevel = isWater ? LiquidLevel(st) : -1;
+        int fY = IsFlowAllowed(idx, FlowYN);
+        const bool canFall = (below >= 0 && y > originY
+            && fY != 0 && (IsFlowAllowed(below, FlowYP) & fY) != 0);
+
         int newLevel;
         if (waterAbove) {
             newLevel = 1;
         } else if (!isWater) {
-            // air → water from feed only
             newLevel = (minLevel < 7) ? (minLevel + 1) : 8;
         } else if (curLevel == 0) {
-            // Source: keep unless promote path rewrites; no unsupported demote.
+            // Existing source: keep (1.3.3 hanging/placed source). Promote below
+            // may still force source on non-source cells.
             newLevel = 0;
         } else if (minLevel < 7) {
-            // Still fed by a stronger neighbour — take minLevel+1
             newLevel = minLevel + 1;
             if (newLevel > 7) newLevel = 8;
         } else {
-            // No horizontal/above feed: age one step toward dry (not instant 8).
-            newLevel = curLevel + 1;
-            if (newLevel > 7) newLevel = 8;
+            // L3114 / L3180: no accepted horiz feed, no water above path.
+            if (canFall)
+                newLevel = 8; // L3180 — drop into fall / remove
+            else {
+                newLevel = curLevel + 1; // shelf age
+                if (newLevel > 7) newLevel = 8;
+            }
         }
 
-        // Promote: 2+ source neighbours on a supported cell (flat infinite water).
         if (newLevel < 8 && sourceNeigh >= 2 && supported)
             newLevel = 0;
 
@@ -3625,15 +3650,15 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
 
         unsigned flowN = 0;
         if (newLevel > 0) {
-            int f8 = IsFlowAllowed(idx, FlowYN);
-            if (f8 == 0 || below < 0 || (IsFlowAllowed(below, FlowYP) & f8) == 0)
+            if (!canFall)
                 flowN = FindFlow(x, y, z, idx, 7 - newLevel);
         }
         writeLiquid(makeWater(newLevel, flowN), false);
         if (newLevel < 7)
             SpreadWater(x, y, z, newLevel);
-        // Clear this cell's 0x4000 so it is not re-processed in a cascade pass.
-        // If still aging without feed, re-arm for the *next* water-deadline only.
+        // Stable source: clear 0x4000 (only re-run when a neighbour wakes us).
+        // Aging shelf flow: re-arm for next deadline (kiloblocks keeps update via
+        // written state bits / tracked set; we re-set 0x4000 explicitly).
         clearUpdate();
         if (newLevel > 0 && !waterAbove && !hasHorizFeed) {
             unsigned short s = cellStates[idx];
@@ -3643,31 +3668,38 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
     }
 
     // ---- LAVA ----
-    // Same as water: no floating-source demote; age level when unfed; lavaTick gate.
+    // kiloblocks: only mutate on lavaTick_; !lavaTick_ → keep 0x4000 (return).
+    // L3114/L3180-style: unfed + canFall → dry; unfed + !canFall → age.
+    // level-0 source persists (clear 0x4000 after write; re-run only when woken).
     if (kind == 2) {
-        // kiloblocks: !lavaTick_ → keep dirty, do NOT clear 0x4000
         if (!lavaTick_) {
-            return;
+            return; // keep=false
         }
         const int curLevel = isLava ? LiquidLevel(st) : -1;
+        int fY = IsFlowAllowed(idx, FlowYN);
+        const bool canFall = (below >= 0 && y > originY
+            && fY != 0 && (IsFlowAllowed(below, FlowYP) & fY) != 0);
+
         int newLevel;
         if (lavaAbove) {
             newLevel = 1;
         } else if (!isLava) {
-            // air → lava (kiloblocks: level+1+(level!=1))
             if (minLevel < 6)
                 newLevel = minLevel + 1 + (minLevel != 1 ? 1 : 0);
             else
                 newLevel = 8;
         } else if (curLevel == 0) {
-            newLevel = 0; // floating source stays
+            newLevel = 0;
         } else if (minLevel < 6) {
             newLevel = minLevel + 1 + (minLevel != 1 ? 1 : 0);
             if (newLevel > 6) newLevel = 8;
         } else {
-            // Unfed flowing lava: age toward dry (one step per lavaTick)
-            newLevel = curLevel + 1 + (curLevel != 1 ? 1 : 0);
-            if (newLevel > 6) newLevel = 8;
+            if (canFall)
+                newLevel = 8;
+            else {
+                newLevel = curLevel + 1 + (curLevel != 1 ? 1 : 0);
+                if (newLevel > 6) newLevel = 8;
+            }
         }
 
         if (newLevel < 8 && sourceNeigh >= 2 && supported)
