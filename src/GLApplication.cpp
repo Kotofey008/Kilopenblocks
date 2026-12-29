@@ -680,13 +680,60 @@ void GLApplication::RenderWorld() {
     drawLayer(2);
 #endif
 
+    // --- Clouds BEFORE water ---
+    // Root cause of "clouds in front of water when looking up through water":
+    // water was drawn with depthMask=0 (no Z write) and clouds AFTER it with
+    // depth test. Z-buffer had no water surface, so cloud fragments always
+    // passed and overwrote water in the colour buffer.
+    // Fix: draw clouds first (kiloblocks: opaque-ish, depthMask=1, GL_LESS),
+    // then water with a depth pre-pass so the surface occupies Z; colour
+    // blends over clouds/world. Looking down from above clouds still works
+    // because cloud Z rejects farther water under the cloud volume.
+    {
+        Vector eye = game_.GetCamera().GetPosition();
+        clouds_.SetEnabled(game_.CloudsEnabled());
+        if (clouds_.IsEnabled()) {
 #if defined(__ANDROID__)
-    // Water last: blend, depthMask off (composites over world + lava).
+            glEnable(GL_DEPTH_TEST);
+            glDepthFunc(GL_LESS);
+            glDepthMask(GL_TRUE);
+            glEnable(GL_CULL_FACE);
+            glCullFace(GL_BACK);
+            // kiloblocks Clouds::Render3D uses blend ONE/ZERO (opaque write);
+            // alpha test drops empty texels. Soft alpha blend here is fine for
+            // edges but depth must still be written for water occlusion.
+            glDisable(GL_BLEND);
+            glAlphaFunc(GL_GREATER, 0.01f);
+            glEnable(GL_ALPHA_TEST);
+#endif
+            glEnable(GL_TEXTURE_2D);
+            glTexEnvf(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+            glColor4f(1.f, 1.f, 1.f, 1.f);
+            clouds_.Bind();
+            clouds_.UpdateMesh(eye.x, eye.z);
+            const MeshBuffer& cm = clouds_.GetMesh();
+            if (cm.IndexCount() > 0) {
+                DrawPrimitive(0x0004, cm.Vertices().data(), cm.Indices().data(), cm.IndexCount(), 0);
+            }
+#if defined(__ANDROID__)
+            glDisable(GL_ALPHA_TEST);
+            glDepthMask(GL_TRUE);
+            glEnable(GL_CULL_FACE);
+#endif
+            blocksAtlas_.Bind();
+        }
+    }
+
+#if defined(__ANDROID__)
+    // Water: depth pre-pass then colour blend (same pattern as MBI=2).
+    // Pre-pass fills Z so geometry drawn earlier (clouds) stays behind the
+    // surface when the eye is under/through water; colour composites over them.
     // Polygon offset toward camera ≈ binary waterOffset +0.001.
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    glDepthMask(GL_FALSE);
+    glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
+    glDepthMask(GL_TRUE);
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    glDisable(GL_BLEND);
     glDisable(GL_CULL_FACE);
     glEnable(GL_POLYGON_OFFSET_FILL);
     glPolygonOffset(-1.f, -1.f);
@@ -698,6 +745,30 @@ void GLApplication::RenderWorld() {
     glLoadIdentity();
     glMatrixMode(GL_MODELVIEW);
 #endif
+    // depth-only
+    drawLayer(3);
+#if defined(__ANDROID__)
+    {
+        float vo = game_.fluidAnim.waterOffsetV;
+        glMatrixMode(GL_TEXTURE);
+        glLoadIdentity();
+        glTranslatef(0.f, -vo, 0.f);
+        glMatrixMode(GL_MODELVIEW);
+    }
+#endif
+    drawLayer(4);
+#if defined(__ANDROID__)
+    // colour + blend, no further depth writes
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDepthMask(GL_FALSE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glMatrixMode(GL_TEXTURE);
+    glLoadIdentity();
+    glMatrixMode(GL_MODELVIEW);
+#endif
+    if (waterTex_.GLId()) waterTex_.Bind();
+    else blocksAtlas_.Bind();
     drawLayer(3);
 #if defined(__ANDROID__)
     {
@@ -751,43 +822,6 @@ void GLApplication::RenderWorld() {
     glDisable(GL_BLEND);
     glDisable(GL_ALPHA_TEST);
 #endif
-
-    // Clouds AFTER liquids. Depth test + write so cells occlude each other
-    // (inside a cloud you no longer see every distant cell through the volume).
-    // Cull back faces — mesh windings are outward CCW.
-    {
-        Vector eye = game_.GetCamera().GetPosition();
-        clouds_.SetEnabled(game_.CloudsEnabled());
-        if (clouds_.IsEnabled()) {
-#if defined(__ANDROID__)
-            glEnable(GL_DEPTH_TEST);
-            glDepthMask(GL_TRUE);
-            glEnable(GL_CULL_FACE);
-            glCullFace(GL_BACK);
-            glEnable(GL_BLEND);
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-            glAlphaFunc(GL_GREATER, 0.01f);
-            glEnable(GL_ALPHA_TEST);
-#endif
-            glEnable(GL_TEXTURE_2D);
-            glTexEnvf(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
-            glColor4f(1.f, 1.f, 1.f, 1.f);
-            clouds_.Bind();
-            clouds_.UpdateMesh(eye.x, eye.z);
-            const MeshBuffer& cm = clouds_.GetMesh();
-            if (cm.IndexCount() > 0) {
-                DrawPrimitive(0x0004, cm.Vertices().data(), cm.Indices().data(), cm.IndexCount(), 0);
-            }
-#if defined(__ANDROID__)
-            glDisable(GL_ALPHA_TEST);
-            glDisable(GL_BLEND);
-            glDepthMask(GL_TRUE);
-            glEnable(GL_CULL_FACE);
-#endif
-            // Restore atlas bind so later HUD/UI paths don't inherit clouds.png
-            blocksAtlas_.Bind();
-        }
-    }
 
     // Underwater plane tint — start.scene WaterPlaneColor (ARGB 64 232 144 5).
     // When the eye sample is underwater, full-screen translucent quad modulates
