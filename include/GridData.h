@@ -373,8 +373,11 @@ public:
     int waterClockMs_ = 0;           // accumulated scene time (ms) for gate
     uint8_t waterWasDue_ = 0;        // +0x2d0 setle result
     bool lavaTick_ = false;         // +0x2d1: true when long deadline fires (period*8)
-    // Round-robin start index for UpdateWater dirty scan. Full scans from 0 starve
-    // high indices when oceans leave thousands of 0x4000 cells (place lag).
+    // While UpdateWater runs, SetState that raises 0x4000 pushes into this queue
+    // so same-tick cascade can process newly woken cells (kiloblocks Flush path).
+    bool waterUpdateActive_ = false;
+    std::vector<int> waterWakeQueue_;
+    // Hierarchical scan resume (aux4000*) — avoid restarting from 0 every tick.
     int waterScanCursor_ = 0;
 
     void InitRegions();

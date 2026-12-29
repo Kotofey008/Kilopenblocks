@@ -1165,9 +1165,12 @@ void GLApplication::Frame() {
     }
     // Binary UpdateWaterState @ 0xa1040: gate on +0x2d8 vs now; period +0x2d4=200.
     // Advance water/SAU clocks by real frame ms so sim rate is Hz-independent.
+    // maxSteps was 200 — only 200 dirty cells/deadline with one-hop cascade made
+    // flow fronts stutter (cells "think" for seconds). Kiloblocks processes the
+    // full tracked set; 8192 is a soft safety for huge oceans, not a throttle.
     const int frameMs = (int)(frameDt * 1000.f + 0.5f);
     const int tickMs = frameMs > 0 ? (frameMs < 100 ? frameMs : 100) : 16;
-    game_.GetGrid().TickWater(tickMs, 200);
+    game_.GetGrid().TickWater(tickMs, 8192);
     // SELF-MADE SAU fall (not in binary): one cell / 100ms, budget 32.
     game_.GetGrid().TickSau(tickMs, 100, 32);
     // Stream/rebuild: dirty is per-Region +0x1f; GC always runs (no global stop).
