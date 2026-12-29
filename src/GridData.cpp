@@ -2022,8 +2022,12 @@ void GridData::ScheduleLiquidAfterPlace(int wx, int wy, int wz, unsigned short s
     else if (IsLavaFluidState(state))
         SpreadLava(wx, wy, wz, lvl);
     int idx = CoordToIndex(wx, wy, wz);
-    if (idx >= 0 && idx < (int)cellStates.size())
+    if (idx >= 0 && idx < (int)cellStates.size()) {
         SetState(idx, (unsigned short)(cellStates[idx] | STATE_BIT_4000));
+        // Next water deadline starts scan here so the new liquid is not stuck
+        // behind a long ocean of dirty cells at lower indices.
+        waterScanCursor_ = idx;
+    }
 }
 
 void GridData::ScheduleAllLiquidsDirty() {
@@ -2829,15 +2833,20 @@ bool GridData::WaterThresholdTest(int fromIdx, int toIdx, int levelHint) const {
 
 unsigned short GridData::FindFlow(int x, int y, int z, int cellIdx, int maxDepth) {
     // kiloblocks FindFlow — BFS; fall test = floor of current cell (YN/YP on cur-sy)
+    // maxDepth ≤ 7 → 15×15 = 225; stack buffers (no per-call heap).
     if (maxDepth <= 0 || y <= originY) return 0;
     if (maxDepth > 7) maxDepth = 7;
     const int base = 7 - maxDepth;
     const int w = maxDepth * 2 + 1;
-    const int area = w * w;
-    std::vector<int> queue((size_t)area);
-    std::vector<uint8_t> qx((size_t)area), qz((size_t)area);
-    std::vector<signed char> dist((size_t)area, -1);
-    std::vector<uint8_t> dir((size_t)area, 0);
+    const int area = w * w; // ≤ 225
+    int queue[225];
+    uint8_t qx[225], qz[225];
+    signed char dist[225];
+    uint8_t dir[225];
+    for (int i = 0; i < area; ++i) {
+        dist[i] = -1;
+        dir[i] = 0;
+    }
 
     int index = cellIdx;
     if (index < 0) index = CoordToIndex(x, y, z);
@@ -3174,14 +3183,16 @@ Vector GridData::GetWaterFlowDirectionVec(const Vector& p) const {
 // ============================================================================
 
 void GridData::SpreadWater(int x, int y, int z, int level) {
-    // Wake-only (OR 0x4000). Never clears existing liquid — established horizontal
-    // arms are not pruned when this cell later gains canFall (children age via
-    // their own L3114/L3180 when woken).
-    // Fall-first + slope preference (neoMCPE getSpread / classic pre-1.13 feel):
-    //   • canFall → only wake down (no NEW horizontal from this cell)
-    //   • else → wake dirs toward nearest fall (FindFlow bits); if none, all 4
+    // Wake-only (OR 0x4000). Rules:
+    //   • always wake down (priority vertical fall)
+    //   • if this cell canFall → NO new horizontal wakes (do not spread into air)
+    //   • else if FindFlow finds a fall within radius → wake ONLY those dirs
+    //     (cliff north → only +Z/-Z/… toward it; SW cliff → south+west)
+    //   • else no fall in radius → wake all 4 (flat flood)
+    // Existing horizontal arms are not cleared here; they age/maintain via
+    // UpdateOneWaterState feed rules.
     static const int Hoff[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};
-    // FindFlow / binary nibble: 0x40=+X 0x100=-X 0x80=+Z 0x200=-Z
+    // FindFlow nibble: 0x40=+X 0x100=-X 0x80=+Z 0x200=-Z
     static const unsigned FlowMask[4] = {0x40u, 0x100u, 0x80u, 0x200u};
     int srcIdx = CoordToIndex(x, y, z);
     auto wake = [&](int ni, bool down) {
@@ -3217,7 +3228,7 @@ void GridData::SpreadWater(int x, int y, int z, int level) {
     if (below >= 0)
         wake(below, true);
 
-    // Fall-first: do not open NEW horizontal fronts from a cell that can drop.
+    // canFall: vertical only — do not open NEW horizontal into air.
     if (canFall)
         return;
 
@@ -3235,7 +3246,8 @@ void GridData::SpreadWater(int x, int y, int z, int level) {
 }
 
 void GridData::SpreadLava(int x, int y, int z, int level) {
-    // Same fall-first + FindFlow preference as SpreadWater. Wake-only.
+    // Same rules as SpreadWater. Lava radius uses depth 7-level but max horiz
+    // level 6 (two-step effective reach vs water).
     static const int Hoff[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};
     static const unsigned FlowMask[4] = {0x40u, 0x100u, 0x80u, 0x200u};
     int srcIdx = CoordToIndex(x, y, z);
@@ -3511,6 +3523,11 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
         selfWaterLevel = (int)selfM.raw[0x04];
     }
 
+    // DirBit[d] = flow-nibble bit on the NEIGHBOUR that points toward this cell.
+    // Hoff: +X,-X,+Z,-Z → neighbour must carry 0x100,0x40,0x200,0x80 respectively
+    // (kiloblocks UpdateOneWaterState feed gates).
+    static const unsigned short TowardUs[4] = {0x100, 0x40, 0x200, 0x80};
+
     for (int d = 0; d < 4; ++d) {
         int nx = x + Hoff[d][0], nz = z + Hoff[d][1];
         int ni = CoordToIndex(nx, y, nz);
@@ -3525,8 +3542,6 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
 
         // kiloblocks feed height gate (UpdateOneWaterState):
         //   accept if nl <= self.waterLevel OR minH <= neigh.MinWaterHeight
-        // Bottom slab (BH=8 → minH≈8, waterLevel≈3): only near-source levels
-        // can flood the top of the slab; weaker flow is blocked by the solid.
         int neighMinH = 0;
         if (!materials.empty() && cellTypes[ni] < materials.size()) {
             const Material& nm = materials[cellTypes[ni]];
@@ -3534,10 +3549,27 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
         }
         bool heightOk = (nl <= selfWaterLevel) || (minH <= neighMinH);
 
+        // Flow-nibble direction (kiloblocks): source (nl==0) always ok; flowing
+        // feeds this side only if nibble is empty (flat flood) OR points at us.
+        auto nibbleOk = [&]() -> bool {
+            if (nl == 0) return true;
+            unsigned short nib = (unsigned short)(s & STATE_BIT_3C0);
+            return nib == 0 || (nib & TowardUs[d]) != 0;
+        };
+
+        // canFall on neighbour: blocks NEW horizontal into empty cells, but must
+        // NOT destroy an arm that already exists (self already same liquid).
+        const bool selfHasWater = isWater;
+        const bool selfHasLava  = isLava;
+        auto fallGate = [&](bool selfHas) -> bool {
+            if (cannotFall(ni, nx, y, nz)) return true;
+            return selfHas; // maintain existing horizontal arm
+        };
+
         if (kind == 0 || kind == 1) {
             if (neighWater) {
                 bool ok = (nl == 0);
-                if (!ok && nl != 7 && cannotFall(ni, nx, y, nz)) ok = true;
+                if (!ok && nl != 7 && nibbleOk() && fallGate(selfHasWater)) ok = true;
                 if (ok && !heightOk) ok = false;
                 if (ok) {
                     if (nl == 0) ++sourceNeigh;
@@ -3549,11 +3581,10 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
         }
         if (kind == 0 || kind == 2) {
             if (neighLava) {
-                // lava feed only consumed on lavaTick (kiloblocks)
                 if (!lavaTick_) continue;
                 if (nl >= 6) continue;
                 bool ok = (nl == 0);
-                if (!ok && cannotFall(ni, nx, y, nz)) ok = true;
+                if (!ok && nibbleOk() && fallGate(selfHasLava)) ok = true;
                 if (ok && !heightOk) ok = false;
                 if (ok) {
                     if (nl == 0) ++sourceNeigh;
@@ -3661,13 +3692,14 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
             newLevel = minLevel + 1;
             if (newLevel > 7) newLevel = 8;
         } else {
-            // L3114 / L3180: no accepted horiz feed, no water above path.
-            if (canFall)
-                newLevel = 8; // L3180 — drop into fall / remove
-            else {
-                newLevel = curLevel + 1; // shelf age
-                if (newLevel > 7) newLevel = 8;
-            }
+            // No accepted horiz feed, no water above.
+            // Binary L3180 dries immediately when canFall — that snaps off the
+            // whole horizontal arm the moment support under a parent is removed.
+            // Instead age level+1 every deadline (shelf and unsupported alike).
+            // SpreadWater still wakes down so residual liquid falls while the
+            // cell ages; children age on their own ticks instead of vanishing.
+            newLevel = (curLevel < 0 ? 1 : curLevel + 1);
+            if (newLevel > 7) newLevel = 8;
         }
 
         if (newLevel < 8 && sourceNeigh >= 2 && supported)
@@ -3693,15 +3725,20 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
 
         unsigned flowN = 0;
         if (newLevel > 0) {
-            if (!canFall)
+            if (!canFall) {
                 flowN = FindFlow(x, y, z, idx, 7 - newLevel);
+            } else {
+                // Keep prior horizontal nibble so already-built arms still see a
+                // direction toward them for feed maintenance; Spread will not
+                // open NEW horizontal while canFall.
+                flowN = (unsigned)(st & STATE_BIT_3C0);
+            }
         }
         writeLiquid(makeWater(newLevel, flowN), false);
         if (newLevel < 7)
             SpreadWater(x, y, z, newLevel);
         // Stable source: clear 0x4000 (only re-run when a neighbour wakes us).
-        // Aging shelf flow: re-arm for next deadline (kiloblocks keeps update via
-        // written state bits / tracked set; we re-set 0x4000 explicitly).
+        // Aging shelf with no feed: re-arm so we keep stepping.
         clearUpdate();
         if (newLevel > 0 && !waterAbove && !hasHorizFeed) {
             unsigned short s = cellStates[idx];
@@ -3737,12 +3774,10 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
             newLevel = minLevel + 1 + (minLevel != 1 ? 1 : 0);
             if (newLevel > 6) newLevel = 8;
         } else {
-            if (canFall)
-                newLevel = 8;
-            else {
-                newLevel = curLevel + 1 + (curLevel != 1 ? 1 : 0);
-                if (newLevel > 6) newLevel = 8;
-            }
+            // Same as water: no feed → age (do not instant-dry on canFall).
+            int step = (curLevel < 0 ? 1 : curLevel + 1 + (curLevel != 1 ? 1 : 0));
+            newLevel = step;
+            if (newLevel > 6) newLevel = 8;
         }
 
         if (newLevel < 8 && sourceNeigh >= 2 && supported)
@@ -3768,10 +3803,11 @@ void GridData::UpdateOneWaterState(int x, int y, int z) {
 
         unsigned flowN = 0;
         if (newLevel > 0 && newLevel < 6) {
-            int f8 = IsFlowAllowed(idx, FlowYN);
-            if (f8 == 0 || below < 0 || (IsFlowAllowed(below, FlowYP) & f8) == 0) {
+            if (!canFall) {
                 unsigned short fl = FindFlow(x, y, z, idx, 7 - newLevel);
                 if (fl) flowN = fl;
+            } else {
+                flowN = (unsigned)(st & STATE_BIT_3C0);
             }
         }
         writeLiquid(makeLava(newLevel, flowN), false);
@@ -3808,30 +3844,34 @@ void GridData::TickWater(int deltaMs, int maxSteps) {
 
 void GridData::UpdateWater(int maxSteps) {
     // One logical step per dirty cell per water-deadline (1.3.3 cadence).
-    // Snapshot 0x4000 cells once; Spread* only wakes neighbours for the *next*
-    // deadline — no multi-pass cascade (that made flow far faster than original).
+    // Spread* only wakes neighbours for the *next* deadline.
+    //
+    // Round-robin from waterScanCursor_: a full scan always starting at index 0
+    // starves high indices when oceans leave thousands of 0x4000 cells — newly
+    // placed liquid near the player (often high index) waited many seconds.
     if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) return;
     if (cellStates.empty()) return;
     if (maxSteps <= 0) maxSteps = 256;
 
     const int total = (int)cellStates.size();
-    std::vector<int> dirty;
-    dirty.reserve(256);
-    for (int idx = 0; idx < total; ++idx) {
-        if (cellStates[idx] & STATE_BIT_4000)
-            dirty.push_back(idx);
-    }
+    if (waterScanCursor_ < 0 || waterScanCursor_ >= total)
+        waterScanCursor_ = 0;
+
     int processed = 0;
-    for (size_t di = 0; di < dirty.size() && processed < maxSteps; ++di) {
-        int idx = dirty[di];
-        if (idx < 0 || idx >= total) continue;
-        // Skip if a prior cell in this snapshot already cleared us (rare).
-        if ((cellStates[idx] & STATE_BIT_4000) == 0) continue;
-        int wx = 0, wy = 0, wz = 0;
-        IndexToWorldImpl(*this, idx, wx, wy, wz);
-        UpdateOneWaterState(wx, wy, wz);
-        ++processed;
+    int visited = 0;
+    int idx = waterScanCursor_;
+    while (visited < total && processed < maxSteps) {
+        if (cellStates[idx] & STATE_BIT_4000) {
+            int wx = 0, wy = 0, wz = 0;
+            IndexToWorldImpl(*this, idx, wx, wy, wz);
+            UpdateOneWaterState(wx, wy, wz);
+            ++processed;
+        }
+        ++visited;
+        ++idx;
+        if (idx >= total) idx = 0;
     }
+    waterScanCursor_ = idx;
 }
 
 int GridData::ChunkDataSize() const {
