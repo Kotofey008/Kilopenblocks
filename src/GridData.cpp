@@ -3844,19 +3844,19 @@ void GridData::TickWater(int deltaMs, int maxSteps) {
 }
 
 void GridData::UpdateWater(int maxSteps) {
-    // Architecture (matches kiloblocks UpdateWaterState + FlushStateBuffer):
-    //   1. Walk tracked 0x4000 cells (hierarchy skip empty 16-blocks).
-    //   2. UpdateOneWaterState may Spread* → SetState raises 0x4000 on neighbours.
-    //   3. Those wakes are queued and processed in the SAME deadline (cascade).
+    // Default (release / binary+kiloblocks cadence):
+    //   waterPeriod_ = 200 ms; each deadline processes every cell that was
+    //   already 0x4000 at scan start. Spread* only marks neighbours for the
+    //   *next* deadline → one hop per period (visible classic flow speed).
     //
-    // Previous bug: maxSteps=200 + one-hop-per-deadline + linear full-grid scan.
-    // Each ring of flow waited a full waterPeriod_ (and competed for 200 slots
-    // with any other dirty liquid) → cells "think" then hop slowly; game FPS
-    // stayed fine because the work was spread across many frames, not one hitch.
+    // Debug instant (debugInstantLiquid_): same-tick wake-queue cascade so a
+    // whole flood can resolve in one deadline. Not for release; toggle via
+    // SetDebugInstantLiquid / future debug menu (docs/DEBUG.md).
+    //
+    // Hierarchy scan + high maxSteps: process the full active set (no old
+    // maxSteps=200 starvation). Soft cap only for pathological oceans.
     if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) return;
     if (cellStates.empty()) return;
-    // Soft safety only — kiloblocks processes the entire tracked set each tick.
-    // 8k is enough for a large active front without multi-second ocean drains.
     if (maxSteps <= 0) maxSteps = 8192;
 
     const int total = (int)cellStates.size();
@@ -3864,7 +3864,8 @@ void GridData::UpdateWater(int maxSteps) {
         waterScanCursor_ = 0;
 
     waterWakeQueue_.clear();
-    waterUpdateActive_ = true;
+    // Only enqueue same-tick wakes when instant debug is on.
+    waterUpdateActive_ = debugInstantLiquid_;
 
     auto processOne = [&](int idx) {
         if (idx < 0 || idx >= total) return;
@@ -3876,10 +3877,10 @@ void GridData::UpdateWater(int maxSteps) {
 
     int processed = 0;
 
-    // --- Pass 1: hierarchical scan of cells already dirty at deadline start ---
+    // Hierarchical scan of cells dirty at deadline start.
     // aux4000L0_[b] != 0 ⇒ at least one dirty in [b<<4, (b<<4)+16).
     const int n0 = (int)aux4000L0_.size();
-    if (n0 > 0 && !aux4000L0_.empty()) {
+    if (n0 > 0) {
         int startBlock = waterScanCursor_ >> 4;
         if (startBlock >= n0) startBlock = 0;
         int blocksVisited = 0;
@@ -3901,7 +3902,6 @@ void GridData::UpdateWater(int maxSteps) {
         }
         waterScanCursor_ = (b << 4) % (total > 0 ? total : 1);
     } else {
-        // Hierarchy empty (e.g. after bulk load before Sync) — linear fallback.
         int visited = 0;
         int idx = waterScanCursor_;
         while (visited < total && processed < maxSteps) {
@@ -3916,16 +3916,16 @@ void GridData::UpdateWater(int maxSteps) {
         waterScanCursor_ = idx;
     }
 
-    // --- Pass 2+: same-tick cascade for cells woken by Spread during pass 1 ---
-    // kiloblocks FlushStateBuffer marks 0x4000; later scan indices see them in
-    // the same UpdateWaterState. We explicitly drain the wake queue.
-    size_t qh = 0;
-    while (qh < waterWakeQueue_.size() && processed < maxSteps) {
-        int idx = waterWakeQueue_[qh++];
-        if (idx < 0 || idx >= total) continue;
-        if ((cellStates[idx] & STATE_BIT_4000) == 0) continue;
-        processOne(idx);
-        ++processed;
+    // Debug only: drain wakes raised during this deadline (multi-hop flood).
+    if (debugInstantLiquid_) {
+        size_t qh = 0;
+        while (qh < waterWakeQueue_.size() && processed < maxSteps) {
+            int idx = waterWakeQueue_[qh++];
+            if (idx < 0 || idx >= total) continue;
+            if ((cellStates[idx] & STATE_BIT_4000) == 0) continue;
+            processOne(idx);
+            ++processed;
+        }
     }
 
     waterUpdateActive_ = false;

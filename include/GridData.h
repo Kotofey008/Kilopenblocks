@@ -257,6 +257,12 @@ public:
     void ClearMeshesDirty() { meshesDirty_ = false; }
     void UpdateWater(int maxSteps = 64);
 
+    // Debug: same-tick multi-hop liquid cascade (instant flood). Default off —
+    // release path is one hop per waterPeriod_ (200 ms), binary/kiloblocks cadence.
+    // Wire to future debug-menu screen; see docs/DEBUG.md.
+    void SetDebugInstantLiquid(bool on) { debugInstantLiquid_ = on; }
+    bool IsDebugInstantLiquid() const { return debugInstantLiquid_; }
+
     // Binary liquid pipeline (UpdateWaterState @ 0xa1040):
     //   UpdateOneWaterState → queue 0xFE SpreadWater / 0xFF SpreadLava / SetCell
     //   Spread* mark-only receive gates; SetCell applies state.
@@ -373,8 +379,9 @@ public:
     int waterClockMs_ = 0;           // accumulated scene time (ms) for gate
     uint8_t waterWasDue_ = 0;        // +0x2d0 setle result
     bool lavaTick_ = false;         // +0x2d1: true when long deadline fires (period*8)
-    // While UpdateWater runs, SetState that raises 0x4000 pushes into this queue
-    // so same-tick cascade can process newly woken cells (kiloblocks Flush path).
+    // Debug instant liquid: while UpdateWater runs, SetState that raises 0x4000
+    // pushes into waterWakeQueue_ for same-tick cascade. Default off.
+    bool debugInstantLiquid_ = false;
     bool waterUpdateActive_ = false;
     std::vector<int> waterWakeQueue_;
     // Hierarchical scan resume (aux4000*) — avoid restarting from 0 every tick.

@@ -1,6 +1,6 @@
 # Progress — Kilopenblocks (ExplorationLite_RE)
 
-**Last updated:** 2026-12-16 (void columns + Flat ground + spawn)  
+**Last updated:** 2026-12-29 (liquid cadence + debug instant cascade)  
 **Baseline:** Exploration Lite 1.3.3 (`libExplorationLite.so`) + cross-checks vs Kiloblocks 2.0 reconstruction  
 **Target package:** `ir.explorationbase.Kilopenblocks` (configurable via `APP_ID`)
 
@@ -58,7 +58,9 @@ Not a line-for-line binary clone everywhere — several systems are binary-align
 - Sky + block channels; `GetFaceLight` mode map from face; material opacity via MBI (not FTL); day/night marks loaded columns dirty; torch/active torch emit + BFS propagate.
 
 ### Liquids
-- Type-0 + liquid **state** bits (not “type==5 only”); source / flow / dry rules from binary `UpdateOneWaterState`; multi-pass cascade; FTW/flowFlags waterlogging; lava separate tick/anim (`TextureEffects` + palette, not UV scroll).
+- Type-0 + liquid **state** bits (not “type==5 only”); source / flow / dry rules from binary `UpdateOneWaterState`; FTW/flowFlags waterlogging; lava separate tick/anim (`TextureEffects` + palette, not UV scroll).
+- **Cadence (default):** `waterPeriod_ = 200` ms (binary `+0x2d4` / kiloblocks `liquidInterval_`); one hop per deadline; hierarchical `aux4000*` scan of full dirty set (no maxSteps=200 starvation).
+- **Debug:** `GridData::SetDebugInstantLiquid(true)` enables same-tick wake-queue cascade (instant flood). Not in UI yet — wire from future debug screen; see `docs/DEBUG.md`.
 - Mesh and sim cooperate on seam dirty marks when the streaming window shifts.
 
 ### Player & input
