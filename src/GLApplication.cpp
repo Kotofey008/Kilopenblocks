@@ -725,16 +725,25 @@ void GLApplication::RenderWorld() {
     }
 
 #if defined(__ANDROID__)
-    // Water: depth pre-pass then colour blend (same pattern as MBI=2).
-    // Pre-pass fills Z so geometry drawn earlier (clouds) stays behind the
-    // surface when the eye is under/through water; colour composites over them.
+    // Water: depth pre-pass then colour blend.
+    //
+    // Z-fighting root cause after enabling depth writes:
+    // EmitWaterFace YP for water (not lava) pushes TWO coplanar quads (front +
+    // reversed back) so the surface is visible from both sides with blend and
+    // depthMask=0. With depthMask=1 those twins fight for the same Z → flicker
+    // and extra fill. Lava has no dual YP — hence no fight there.
+    //
+    // Pre-pass: CULL_FACE ON so only the camera-facing half of each dual pair
+    // writes depth (stable Z). Colour pass: CULL off again for dual-sided look,
+    // depthMask off so both sides still composite without rewriting Z.
     // Polygon offset toward camera ≈ binary waterOffset +0.001.
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
     glDepthMask(GL_TRUE);
     glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
     glDisable(GL_BLEND);
-    glDisable(GL_CULL_FACE);
+    glEnable(GL_CULL_FACE);
+    glCullFace(GL_BACK);
     glEnable(GL_POLYGON_OFFSET_FILL);
     glPolygonOffset(-1.f, -1.f);
 #endif
@@ -745,7 +754,7 @@ void GLApplication::RenderWorld() {
     glLoadIdentity();
     glMatrixMode(GL_MODELVIEW);
 #endif
-    // depth-only
+    // depth-only (culled)
     drawLayer(3);
 #if defined(__ANDROID__)
     {
@@ -758,9 +767,10 @@ void GLApplication::RenderWorld() {
 #endif
     drawLayer(4);
 #if defined(__ANDROID__)
-    // colour + blend, no further depth writes
+    // colour + blend, dual-sided tops, no further depth writes
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glDepthMask(GL_FALSE);
+    glDisable(GL_CULL_FACE);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glMatrixMode(GL_TEXTURE);
