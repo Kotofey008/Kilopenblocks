@@ -615,9 +615,10 @@ void GLApplication::RenderWorld() {
     glDepthMask(GL_TRUE);
     glDepthFunc(GL_LEQUAL);
     glDisable(GL_CULL_FACE);
-    // Slight depth bias toward the far plane (binary lavaOffset ≈ −0.001).
-    glEnable(GL_POLYGON_OFFSET_FILL);
-    glPolygonOffset(1.f, 1.f);
+    // kiloblocks lavaOffset = (−0.001)³ via modelview translate, not PolygonOffset.
+    glMatrixMode(GL_MODELVIEW);
+    glPushMatrix();
+    glTranslatef(-0.001f, -0.001f, -0.001f);
 #endif
     if (lavaTex_.GLId()) lavaTex_.Bind();
     else blocksAtlas_.Bind();
@@ -641,7 +642,7 @@ void GLApplication::RenderWorld() {
     glMatrixMode(GL_TEXTURE);
     glLoadIdentity();
     glMatrixMode(GL_MODELVIEW);
-    glDisable(GL_POLYGON_OFFSET_FILL);
+    glPopMatrix(); // drop lavaOffset
     glEnable(GL_CULL_FACE);
 #endif
 
@@ -725,27 +726,29 @@ void GLApplication::RenderWorld() {
     }
 
 #if defined(__ANDROID__)
-    // Water: depth pre-pass then colour blend.
+    // Water — match kiloblocks GridData::Draw (pass 3/4):
+    //   glDisable(CULL); optional depth pre-pass; blend + depthMask=0 colour.
     //
-    // Z-fighting root cause after enabling depth writes:
-    // EmitWaterFace YP for water (not lava) pushes TWO coplanar quads (front +
-    // reversed back) so the surface is visible from both sides with blend and
-    // depthMask=0. With depthMask=1 those twins fight for the same Z → flicker
-    // and extra fill. Lava has no dual YP — hence no fight there.
+    // Z-fighting root cause (not dual faces alone):
+    // We used glPolygonOffset(-1,-1). Offset bias depends on triangle depth
+    // *slope*; dual YP pushes front + reversed-winding back on the same plane,
+    // so the two faces get *opposite* bias and no longer share Z → flicker in
+    // the depth pre-pass and a soft fight on the colour pass (LEQUAL vs biased
+    // prepass Z). Lava has no dual YP, so it looked fine.
     //
-    // Pre-pass: CULL_FACE ON so only the camera-facing half of each dual pair
-    // writes depth (stable Z). Colour pass: CULL off again for dual-sided look,
-    // depthMask off so both sides still composite without rewriting Z.
-    // Polygon offset toward camera ≈ binary waterOffset +0.001.
+    // kiloblocks applies a *uniform* modelview translate waterOffset=(0.001)³
+    // to every water vertex (DrawRegions). Same shift for both windings → one
+    // stable depth. No glPolygonOffset on water.
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
     glDepthMask(GL_TRUE);
-    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
     glDisable(GL_BLEND);
-    glEnable(GL_CULL_FACE);
-    glCullFace(GL_BACK);
-    glEnable(GL_POLYGON_OFFSET_FILL);
-    glPolygonOffset(-1.f, -1.f);
+    glDisable(GL_CULL_FACE);
+    glMatrixMode(GL_MODELVIEW);
+    glPushMatrix();
+    glTranslatef(0.001f, 0.001f, 0.001f);
+    // depth pre-pass (kiloblocks depthPrepass_ default true)
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
 #endif
     if (waterTex_.GLId()) waterTex_.Bind();
     else blocksAtlas_.Bind();
@@ -754,23 +757,11 @@ void GLApplication::RenderWorld() {
     glLoadIdentity();
     glMatrixMode(GL_MODELVIEW);
 #endif
-    // depth-only (culled)
     drawLayer(3);
-#if defined(__ANDROID__)
-    {
-        float vo = game_.fluidAnim.waterOffsetV;
-        glMatrixMode(GL_TEXTURE);
-        glLoadIdentity();
-        glTranslatef(0.f, -vo, 0.f);
-        glMatrixMode(GL_MODELVIEW);
-    }
-#endif
     drawLayer(4);
 #if defined(__ANDROID__)
-    // colour + blend, dual-sided tops, no further depth writes
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glDepthMask(GL_FALSE);
-    glDisable(GL_CULL_FACE);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glMatrixMode(GL_TEXTURE);
@@ -794,7 +785,7 @@ void GLApplication::RenderWorld() {
     glMatrixMode(GL_TEXTURE);
     glLoadIdentity();
     glMatrixMode(GL_MODELVIEW);
-    glDisable(GL_POLYGON_OFFSET_FILL);
+    glPopMatrix(); // drop waterOffset translate
     glDepthMask(GL_TRUE);
     glDepthFunc(GL_LESS);
     glEnable(GL_CULL_FACE);
