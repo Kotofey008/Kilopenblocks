@@ -682,14 +682,16 @@ void GLApplication::RenderWorld() {
 #endif
 
     // --- Clouds BEFORE water ---
-    // Root cause of "clouds in front of water when looking up through water":
-    // water was drawn with depthMask=0 (no Z write) and clouds AFTER it with
-    // depth test. Z-buffer had no water surface, so cloud fragments always
-    // passed and overwrote water in the colour buffer.
-    // Fix: draw clouds first (kiloblocks: opaque-ish, depthMask=1, GL_LESS),
-    // then water with a depth pre-pass so the surface occupies Z; colour
-    // blends over clouds/world. Looking down from above clouds still works
-    // because cloud Z rejects farther water under the cloud volume.
+    // Looking up through water: clouds must already be in the colour buffer so
+    // water can blend over them. Looking down from above clouds: cloud Z
+    // (depthMask=1) rejects farther water under the volume.
+    //
+    // Do NOT depth-prepass water to "occupy Z" for this. Water mesh has many
+    // coplanar pairs that only tolerate depthMask=0:
+    //   • dual YP (front + reversed winding on the same plane)
+    //   • YP surface perimeter coplanar with top edges of side faces
+    // Depth writes on those pairs are the z-fight that appeared when the
+    // pre-pass was added; offset/cull tweaks cannot separate shared edges.
     {
         Vector eye = game_.GetCamera().GetPosition();
         clouds_.SetEnabled(game_.CloudsEnabled());
@@ -700,9 +702,7 @@ void GLApplication::RenderWorld() {
             glDepthMask(GL_TRUE);
             glEnable(GL_CULL_FACE);
             glCullFace(GL_BACK);
-            // kiloblocks Clouds::Render3D uses blend ONE/ZERO (opaque write);
-            // alpha test drops empty texels. Soft alpha blend here is fine for
-            // edges but depth must still be written for water occlusion.
+            // kiloblocks Clouds::Render3D: opaque-ish (ONE/ZERO), depth write on.
             glDisable(GL_BLEND);
             glAlphaFunc(GL_GREATER, 0.01f);
             glEnable(GL_ALPHA_TEST);
@@ -726,44 +726,20 @@ void GLApplication::RenderWorld() {
     }
 
 #if defined(__ANDROID__)
-    // Water — match kiloblocks GridData::Draw (pass 3/4):
-    //   glDisable(CULL); optional depth pre-pass; blend + depthMask=0 colour.
-    //
-    // Z-fighting root cause (not dual faces alone):
-    // We used glPolygonOffset(-1,-1). Offset bias depends on triangle depth
-    // *slope*; dual YP pushes front + reversed-winding back on the same plane,
-    // so the two faces get *opposite* bias and no longer share Z → flicker in
-    // the depth pre-pass and a soft fight on the colour pass (LEQUAL vs biased
-    // prepass Z). Lava has no dual YP, so it looked fine.
-    //
-    // kiloblocks applies a *uniform* modelview translate waterOffset=(0.001)³
-    // to every water vertex (DrawRegions). Same shift for both windings → one
-    // stable depth. No glPolygonOffset on water.
+    // Water colour only — binary/kiloblocks colour path:
+    //   cull off, blend on, depthMask=0, depth test on (LEQUAL).
+    // No depth pre-pass (see clouds comment). Optional world-space bias matches
+    // kiloblocks waterOffset=(0.001)³ so water sits slightly off solid faces
+    // without slope-dependent PolygonOffset.
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
-    glDepthMask(GL_TRUE);
-    glDisable(GL_BLEND);
+    glDepthMask(GL_FALSE);
     glDisable(GL_CULL_FACE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glMatrixMode(GL_MODELVIEW);
     glPushMatrix();
     glTranslatef(0.001f, 0.001f, 0.001f);
-    // depth pre-pass (kiloblocks depthPrepass_ default true)
-    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
-#endif
-    if (waterTex_.GLId()) waterTex_.Bind();
-    else blocksAtlas_.Bind();
-#if defined(__ANDROID__)
-    glMatrixMode(GL_TEXTURE);
-    glLoadIdentity();
-    glMatrixMode(GL_MODELVIEW);
-#endif
-    drawLayer(3);
-    drawLayer(4);
-#if defined(__ANDROID__)
-    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glDepthMask(GL_FALSE);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glMatrixMode(GL_TEXTURE);
     glLoadIdentity();
     glMatrixMode(GL_MODELVIEW);
@@ -785,7 +761,7 @@ void GLApplication::RenderWorld() {
     glMatrixMode(GL_TEXTURE);
     glLoadIdentity();
     glMatrixMode(GL_MODELVIEW);
-    glPopMatrix(); // drop waterOffset translate
+    glPopMatrix();
     glDepthMask(GL_TRUE);
     glDepthFunc(GL_LESS);
     glEnable(GL_CULL_FACE);
