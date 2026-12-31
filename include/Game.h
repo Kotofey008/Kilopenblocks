@@ -372,6 +372,7 @@ private:
     int pendingScreenSize_ = 0;     // binary +0xd28
     bool screenSizeDirty_ = false;  // binary +0x98
     float timeMultiplier_ = 1.f; // Globals.TimeMultiplier from start.scene
+    int maxTimestepMs_ = 200;    // Globals.MaxTimestep (ms); 0 = no clamp
     long long worldTimeMs_ = 0;  // Game+0x40 clock accumulator (binary UpdateTime)
     // Physics fixed-step accumulator (binary SimplePlayer::Update uses 0.02 substeps).
     float physicsAccum_ = 0.f;

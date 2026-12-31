@@ -886,6 +886,10 @@ void Game::ApplySceneConfigs() {
     }
     timeMultiplier_ = scene_.globals.timeMultiplier;
     if (timeMultiplier_ < 0.01f) timeMultiplier_ = 0.01f;
+    // Globals.MaxTimestep (ms). Binary Scene::Update: if elapsed > MaxTimestep &&
+    // MaxTimestep != 0 → elapsed = MaxTimestep. 0 disables the clamp.
+    maxTimestepMs_ = scene_.globals.maxTimestep;
+    if (maxTimestepMs_ < 0) maxTimestepMs_ = 0;
 }
 
 void Game::InitSceneConnections() {
@@ -1193,9 +1197,13 @@ void Game::Update(float frameDt) {
             RequestScreenshotCapture();
     }
 
-    // Cap frame dt (Scene MaxTimestep-style); avoid spiral after resume/hitch.
+    // Cap frame dt from Globals.MaxTimestep (ms → seconds). Same rule as binary
+    // Scene::Update: MaxTimestep == 0 means do not clamp.
     if (frameDt < 0.f) frameDt = 0.f;
-    if (frameDt > 0.1f) frameDt = 0.1f;
+    if (maxTimestepMs_ > 0) {
+        const float maxDt = (float)maxTimestepMs_ * 0.001f;
+        if (frameDt > maxDt) frameDt = maxDt;
+    }
 
     // Binary SimplePlayer::Update @ 0xec9b0: while remaining >= 0.02 run fixed
     // substep, then one residual step. Display Hz must NOT change walk/jump speed.
@@ -2579,8 +2587,8 @@ void Game::UpdateTime() {
     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - s_prev).count();
     s_prev = now;
     if (ms < 0) ms = 0;
-    // Binary Scene MaxTimestep = 200 (start.scene); clamp spike after resume
-    if (ms > 200) ms = 200;
+    // Globals.MaxTimestep (start.scene); clamp spike after resume. 0 = no clamp.
+    if (maxTimestepMs_ > 0 && ms > maxTimestepMs_) ms = maxTimestepMs_;
     // TimeMultiplier from Globals (default 1)
     float scale = timeMultiplier_;
     if (scale < 0.01f) scale = 0.01f;
