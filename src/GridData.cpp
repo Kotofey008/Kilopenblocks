@@ -1817,6 +1817,24 @@ bool GridData::GetAddingPosition(const GridDataTraceResult& tr, unsigned char bl
         }
     }
 
+    // Binary / kiloblocks GetAddingPosition: upright log → lying variant when
+    // placing against a side face (XP/XN/ZP/ZN). Types are fixed aliases in
+    // blocks.txt (S-Index -1, not in palette) for EXPS world compatibility:
+    //   4  Oak Wood   + side → 42 Lying Oak Wood   (UVR=7)
+    //   16 Birch Wood + side → 43 Lying Birch Wood (UVR=7)
+    // YP/YN keep upright 4/16. Remap applies to the type written into the
+    // neighbour cell (outType), before face step.
+    {
+        const int face = tr.face;
+        const bool side = (face == 0 || face == 2 || face == 3 || face == 5);
+        if (side && outType) {
+            if (blockType == 4)
+                *outType = 42;       // 0x2a
+            else if (blockType == 16)
+                *outType = 43;      // 0x2b
+        }
+    }
+
     // Binary face → neighbour (jumptable verified via rizin @ 0x99320)
     int x = tr.cellX, y = tr.cellY, z = tr.cellZ;
     switch (tr.face) {
