@@ -151,37 +151,96 @@ static void IndexToWorldImpl(const GridData& g, int cellIndex, int& x, int& y, i
     g.CellToWorld(cellIndex, x, y, z);
 }
 
-void GridData::EnsureColumnModifiedSize() {
+void GridData::EnsureColumnsSize() {
     const int rxCount = sizeX > 0 ? (sizeX + 15) / 16 : 0;
     const int rzCount = sizeZ > 0 ? (sizeZ + 15) / 16 : 0;
     const size_t n = (size_t)rxCount * (size_t)rzCount;
-    if (columnModified_.size() != n)
-        columnModified_.assign(n, 0);
+    if (columns_.size() != n) {
+        columns_.assign(n, ChunkColumn());
+        StampColumnWorldCoords();
+    }
+}
+
+void GridData::StampColumnWorldCoords() {
+    const int rxCount = sizeX > 0 ? (sizeX + 15) / 16 : 0;
+    const int rzCount = sizeZ > 0 ? (sizeZ + 15) / 16 : 0;
+    if (columns_.size() != (size_t)rxCount * (size_t)rzCount)
+        columns_.assign((size_t)rxCount * (size_t)rzCount, ChunkColumn());
+    for (int rz = 0; rz < rzCount; ++rz) {
+        for (int rx = 0; rx < rxCount; ++rx) {
+            ChunkColumn& c = columns_[(size_t)rx + (size_t)rz * (size_t)rxCount];
+            c.worldX = originX + rx * 16;
+            c.worldZ = originZ + rz * 16;
+            // pending/modified left as-is when size unchanged; callers clear as needed
+        }
+    }
+}
+
+GridData::ChunkColumn& GridData::ColumnAt(int rx, int rz) {
+    EnsureColumnsSize();
+    const int rxCount = (sizeX + 15) / 16;
+    return columns_[(size_t)rx + (size_t)rz * (size_t)rxCount];
+}
+
+const GridData::ChunkColumn& GridData::ColumnAt(int rx, int rz) const {
+    static const ChunkColumn kEmpty;
+    const int rxCount = sizeX > 0 ? (sizeX + 15) / 16 : 0;
+    const int rzCount = sizeZ > 0 ? (sizeZ + 15) / 16 : 0;
+    if (rx < 0 || rz < 0 || rx >= rxCount || rz >= rzCount) return kEmpty;
+    if (columns_.size() != (size_t)rxCount * (size_t)rzCount) return kEmpty;
+    return columns_[(size_t)rx + (size_t)rz * (size_t)rxCount];
 }
 
 void GridData::MarkColumnModified(int rx, int rz) {
-    EnsureColumnModifiedSize();
+    EnsureColumnsSize();
     const int rxCount = (sizeX + 15) / 16;
-    if (rx < 0 || rz < 0 || rx >= rxCount) return;
     const int rzCount = (sizeZ + 15) / 16;
-    if (rz >= rzCount) return;
-    columnModified_[(size_t)rz * (size_t)rxCount + (size_t)rx] = 1;
+    if (rx < 0 || rz < 0 || rx >= rxCount || rz >= rzCount) return;
+    columns_[(size_t)rx + (size_t)rz * (size_t)rxCount].modified = true;
 }
 
 bool GridData::IsColumnModified(int rx, int rz) const {
     const int rxCount = sizeX > 0 ? (sizeX + 15) / 16 : 0;
     const int rzCount = sizeZ > 0 ? (sizeZ + 15) / 16 : 0;
     if (rx < 0 || rz < 0 || rx >= rxCount || rz >= rzCount) return true;
-    if (columnModified_.size() != (size_t)rxCount * (size_t)rzCount) return true;
-    return columnModified_[(size_t)rz * (size_t)rxCount + (size_t)rx] != 0;
+    if (columns_.size() != (size_t)rxCount * (size_t)rzCount) return true;
+    return columns_[(size_t)rx + (size_t)rz * (size_t)rxCount].modified;
 }
 
 void GridData::ClearColumnModified(int rx, int rz) {
-    EnsureColumnModifiedSize();
+    EnsureColumnsSize();
     const int rxCount = (sizeX + 15) / 16;
     const int rzCount = (sizeZ + 15) / 16;
     if (rx < 0 || rz < 0 || rx >= rxCount || rz >= rzCount) return;
-    columnModified_[(size_t)rz * (size_t)rxCount + (size_t)rx] = 0;
+    columns_[(size_t)rx + (size_t)rz * (size_t)rxCount].modified = false;
+}
+
+void GridData::SetColumnPending(int rx, int rz, bool pending) {
+    EnsureColumnsSize();
+    const int rxCount = (sizeX + 15) / 16;
+    const int rzCount = (sizeZ + 15) / 16;
+    if (rx < 0 || rz < 0 || rx >= rxCount || rz >= rzCount) return;
+    columns_[(size_t)rx + (size_t)rz * (size_t)rxCount].pending = pending;
+}
+
+bool GridData::IsColumnPending(int rx, int rz) const {
+    const int rxCount = sizeX > 0 ? (sizeX + 15) / 16 : 0;
+    const int rzCount = sizeZ > 0 ? (sizeZ + 15) / 16 : 0;
+    if (rx < 0 || rz < 0 || rx >= rxCount || rz >= rzCount) return false;
+    if (columns_.size() != (size_t)rxCount * (size_t)rzCount) return false;
+    return columns_[(size_t)rx + (size_t)rz * (size_t)rxCount].pending;
+}
+
+int GridData::ColumnWorldX(int rx, int rz) const {
+    const ChunkColumn& c = ColumnAt(rx, rz);
+    if (c.worldX != 0x7fffffff) return c.worldX;
+    return originX + rx * 16;
+}
+
+int GridData::ColumnWorldZ(int rx, int rz) const {
+    const ChunkColumn& c = ColumnAt(rx, rz);
+    if (c.worldZ != 0x7fffffff) return c.worldZ;
+    return originZ + rz * 16;
 }
 
 void GridData::ClearColumnCells(int rx, int rz) {
@@ -1366,6 +1425,8 @@ bool GridData::Resize(int minX, int minY, int minZ, int maxX, int maxY, int maxZ
     aux4000L1_.assign((n >> 8) + 1, 0);
     aux4000L2_.assign((n >> 12) + 1, 0);
     aux4000L3_.assign((n >> 16) + 1, 0);
+    columns_.clear();
+    EnsureColumnsSize(); // fresh worldX/Z for new resident window
     InitRegions();
     SyncHierarchyFromStates();
     meshesDirty_ = true;
@@ -4198,9 +4259,9 @@ bool GridData::LoadChunk(int worldX, int worldZ, bool& loaded) {
 
 bool GridData::SaveColumn(int rx, int rz, bool useTransaction) {
     if (!storage_ || sizeX <= 0 || sizeZ <= 0) return false;
-    // world origin of this column inside the resident grid
-    chunkWorldX_ = originX + rx * 16;
-    chunkWorldZ_ = originZ + rz * 16;
+    // Prefer column meta world (stable across future ring remaps)
+    chunkWorldX_ = ColumnWorldX(rx, rz);
+    chunkWorldZ_ = ColumnWorldZ(rx, rz);
     CopyRegionsToChunk(rx, rz);
     // SetView leaving-strip used to Begin/Commit per column → multi-ms hitch
     // every chunk boundary (rxCount or rzCount disk txns). Batch under one txn.
@@ -4223,11 +4284,18 @@ bool GridData::LoadColumn(int rx, int rz, int worldX, int worldZ) {
     bool loaded = false;
     if (!LoadChunk(worldX, worldZ, loaded) || !loaded) return false;
     CopyChunkToRegions(rx, rz);
-    ClearColumnModified(rx, rz);
+    EnsureColumnsSize();
+    {
+        ChunkColumn& c = ColumnAt(rx, rz);
+        c.worldX = worldX;
+        c.worldZ = worldZ;
+        c.modified = false;
+        c.pending = false;
+    }
     // Saved liquid often has no 0x4000; wake flow without SetState side-effects
     // (SetState was MarkColumnModified + mesh dirty → boundary hitch cascade).
-    const int x0 = originX + rx * 16;
-    const int z0 = originZ + rz * 16;
+    const int x0 = worldX;
+    const int z0 = worldZ;
     for (int lz = 0; lz < 16; ++lz) {
         for (int lx = 0; lx < 16; ++lx) {
             for (int ly = 0; ly < sizeY; ++ly) {
@@ -4325,7 +4393,7 @@ bool GridData::SaveWorld(const char* path) {
 
     const int rxCount = (sizeX + 15) / 16;
     const int rzCount = (sizeZ + 15) / 16;
-    EnsureColumnModifiedSize();
+    EnsureColumnsSize();
     const bool txn = storage_->BeginTransaction();
     for (int rz = 0; rz < rzCount; ++rz) {
         for (int rx = 0; rx < rxCount; ++rx) {
@@ -4600,8 +4668,8 @@ void GridData::AllocateResident(int sx, int sy, int sz, int ox, int oy, int oz) 
     aux4000L1_.assign((n >> 8) + 1, 0);
     aux4000L2_.assign((n >> 12) + 1, 0);
     aux4000L3_.assign((n >> 16) + 1, 0);
-    columnModified_.clear();
-    EnsureColumnModifiedSize();
+    columns_.clear();
+    EnsureColumnsSize(); // stamps worldX/Z for new window
     InitRegions();
     meshesDirty_ = true;
 }
@@ -4779,6 +4847,7 @@ int GridData::FillMissingResidentColumns(bool saveToStorage) {
     if (!streamGenFn_ || sizeX < 16 || sizeZ < 16 || sizeY <= 0) return 0;
     const int rxCount = sizeX / 16;
     const int rzCount = sizeZ / 16;
+    EnsureColumnsSize();
     int filled = 0;
     SetBatchFlag(1);
     for (int rz = 0; rz < rzCount; ++rz) {
@@ -4789,6 +4858,12 @@ int GridData::FillMissingResidentColumns(bool saveToStorage) {
                 if (wx < logicalMinX_ || wx >= logicalMaxX_ ||
                     wz < logicalMinZ_ || wz >= logicalMaxZ_)
                     continue;
+            }
+            {
+                ChunkColumn& c = ColumnAt(rx, rz);
+                c.worldX = wx;
+                c.worldZ = wz;
+                c.pending = false;
             }
             // Prefer disk when present, but all-air objects (saved from a
             // still-pending stream strip) must be regenerated.
@@ -4838,11 +4913,21 @@ int GridData::ProcessStreaming(int budget) {
     if (!pendingLoads_.empty()) {
         PendingColumn pc = pendingLoads_.front();
         pendingLoads_.erase(pendingLoads_.begin());
-        const int rx = (pc.worldX - originX) / 16;
-        const int rz = (pc.worldZ - originZ) / 16;
+        // Prefer slot recorded at queue time; fall back to world→local.
+        int rx = pc.rx, rz = pc.rz;
+        if (rx < 0 || rz < 0 || rx * 16 >= sizeX || rz * 16 >= sizeZ) {
+            rx = (pc.worldX - originX) / 16;
+            rz = (pc.worldZ - originZ) / 16;
+        }
         if (rx >= 0 && rz >= 0 && rx * 16 < sizeX && rz * 16 < sizeZ
             && pc.worldX >= logicalMinX_ && pc.worldX < logicalMaxX_
             && pc.worldZ >= logicalMinZ_ && pc.worldZ < logicalMaxZ_) {
+            // Skip if slot was remapped away from this world (stale queue entry).
+            if (ColumnWorldX(rx, rz) != pc.worldX || ColumnWorldZ(rx, rz) != pc.worldZ) {
+                SetColumnPending(rx, rz, false);
+                ++done;
+                return done;
+            }
             bool needGen = !LoadColumn(rx, rz, pc.worldX, pc.worldZ);
             if (!needGen && streamGenFn_ && sizeY > 0) {
                 bool anySolid = false;
@@ -4874,6 +4959,7 @@ int GridData::ProcessStreaming(int budget) {
                 pendingSaves_.push_back(savePc);
                 MarkColumnModified(rx, rz);
             }
+            SetColumnPending(rx, rz, false);
             MarkColumnAndNeighborsDirty(pc.worldX, pc.worldZ);
             // Content is present only now — light was zeroed at SetView/Rebase.
             streamedLightCols_.push_back({pc.worldX, pc.worldZ});
@@ -4950,38 +5036,37 @@ bool GridData::SetView(float worldX, float worldZ) {
     const int dColX = (newOx - oldOx) / 16;
     const int dColZ = (newOz - oldOz) / 16;
 
-    EnsureColumnModifiedSize();
+    EnsureColumnsSize();
 
     // 1) Snapshot leaving *modified* columns while data is still at old local
     // indices — same EXP1 payload as SaveColumn/SaveChunk, but WriteObject is
-    // deferred to ProcessStreaming (1 blob/frame). Avoids multi-column LZ4+disk
-    // on the boundary frame without changing the on-disk format.
+    // deferred to ProcessStreaming (1 blob/frame). Use column meta.worldX/Z.
     {
         for (int rz = 0; rz < rzCount; ++rz) {
             for (int rx = 0; rx < rxCount; ++rx) {
-                const int wx = oldOx + rx * 16;
-                const int wz = oldOz + rz * 16;
+                ChunkColumn& col = ColumnAt(rx, rz);
+                const int wx = (col.worldX != 0x7fffffff) ? col.worldX : (oldOx + rx * 16);
+                const int wz = (col.worldZ != 0x7fffffff) ? col.worldZ : (oldOz + rz * 16);
                 if (wx >= newOx && wx < newOx + rsx && wz >= newOz && wz < newOz + rsz)
                     continue;
-                if (!IsColumnModified(rx, rz)) continue;
+                if (!col.modified) continue;
                 chunkWorldX_ = wx;
                 chunkWorldZ_ = wz;
                 CopyRegionsToChunk(rx, rz);
                 EnsureChunkBuffers();
-                // RAW snapshot only — LZ4+WriteObject in ProcessStreaming so the
-                // boundary frame pays memcpy, not N compressions + disk.
                 PendingBlobSave blob;
                 blob.worldX = wx;
                 blob.worldZ = wz;
-                blob.bytes = chunk_; // full uncompressed column payload
+                blob.bytes = chunk_;
                 pendingBlobSaves_.push_back(std::move(blob));
-                ClearColumnModified(rx, rz);
+                col.modified = false;
+                col.pending = false;
+                col.worldX = 0x7fffffff;
+                col.worldZ = 0x7fffffff;
             }
         }
     }
-    // Gen-deferred saves for columns still in the new window remain valid via
-    // columnModified_ (leave path already snapped modified leavers). Drop the
-    // rx/rz-based pendingSaves_ queue — those indices are about to shift.
+    // Drop rx/rz-based pendingSaves_ — slot indices are about to be restamped.
     pendingSaves_.clear();
 
     // 2) Ring shift — no full-volume memmove (chunk-boundary hitch root cause).
@@ -4994,23 +5079,28 @@ bool GridData::SetView(float worldX, float worldZ) {
     originZ = newOz;
     const bool hasOverlap = (std::abs(dColX) < rxCount && std::abs(dColZ) < rzCount);
 
+    // Remap column meta by world identity into new local slots.
     {
-        std::vector<uint8_t> mapped((size_t)rxCount * (size_t)rzCount, 0);
+        std::vector<ChunkColumn> mapped((size_t)rxCount * (size_t)rzCount);
         for (int rz = 0; rz < rzCount; ++rz) {
             for (int rx = 0; rx < rxCount; ++rx) {
-                const int wx = oldOx + rx * 16;
-                const int wz = oldOz + rz * 16;
+                const size_t oi = (size_t)rx + (size_t)rz * (size_t)rxCount;
+                ChunkColumn old = (oi < columns_.size()) ? columns_[oi] : ChunkColumn();
+                const int wx = (old.worldX != 0x7fffffff) ? old.worldX : (oldOx + rx * 16);
+                const int wz = (old.worldZ != 0x7fffffff) ? old.worldZ : (oldOz + rz * 16);
                 if (wx < newOx || wx >= newOx + rsx || wz < newOz || wz >= newOz + rsz)
-                    continue;
+                    continue; // leaving column — already snapped/cleared above
                 const int nrx = (wx - newOx) / 16;
                 const int nrz = (wz - newOz) / 16;
                 if (nrx < 0 || nrz < 0 || nrx >= rxCount || nrz >= rzCount) continue;
-                size_t oi = (size_t)rz * (size_t)rxCount + (size_t)rx;
-                if (oi < columnModified_.size() && columnModified_[oi])
-                    mapped[(size_t)nrz * (size_t)rxCount + (size_t)nrx] = 1;
+                ChunkColumn& dst = mapped[(size_t)nrx + (size_t)nrz * (size_t)rxCount];
+                dst.worldX = wx;
+                dst.worldZ = wz;
+                dst.modified = old.modified;
+                dst.pending = false;
             }
         }
-        columnModified_.swap(mapped);
+        columns_.swap(mapped);
     }
 
     for (int rz = 0; rz < rzCount; ++rz) {
@@ -5037,18 +5127,28 @@ bool GridData::SetView(float worldX, float worldZ) {
         }
     }
 
+    // Entering columns: stamp world + pending, queue ProcessStreaming loads.
     pendingLoads_.clear();
     for (int rz = 0; rz < rzCount; ++rz) {
         for (int rx = 0; rx < rxCount; ++rx) {
             const int wx = originX + rx * 16;
             const int wz = originZ + rz * 16;
+            ChunkColumn& col = ColumnAt(rx, rz);
             if (wx < oldOx || wx >= oldOx + rsx || wz < oldOz || wz >= oldOz + rsz) {
+                col.worldX = wx;
+                col.worldZ = wz;
+                col.modified = false;
+                col.pending = true;
                 PendingColumn pc;
                 pc.rx = rx;
                 pc.rz = rz;
                 pc.worldX = wx;
                 pc.worldZ = wz;
                 pendingLoads_.push_back(pc);
+            } else if (col.worldX == 0x7fffffff) {
+                // Overlap path should have stamped; defensive fill.
+                col.worldX = wx;
+                col.worldZ = wz;
             }
         }
     }

@@ -676,13 +676,29 @@ private:
     };
     std::vector<PendingBlobSave> pendingBlobSaves_;
 
-    // Per XZ-column dirty for EXP1 save skip (kiloblocks ChunkColumn.modified)
-    std::vector<uint8_t> columnModified_; // rxCount * rzCount, 1 if edited since load/save
-    void EnsureColumnModifiedSize();
+    // Per XZ resident slot — kiloblocks ChunkColumn (world identity + flags).
+    // worldX/Z = column origin in world (multiple of 16); 0x7fffffff = empty.
+    // modified = needs EXP1 save; pending = queued for load/gen (ProcessStreaming).
+    struct ChunkColumn {
+        int worldX = 0x7fffffff;
+        int worldZ = 0x7fffffff;
+        bool modified = false;
+        bool pending = false;
+    };
+    std::vector<ChunkColumn> columns_; // size = rxCount * rzCount, index = rx + rz*rxCount
+    void EnsureColumnsSize();
+    void StampColumnWorldCoords(); // set worldX/Z from origin for every slot
+    ChunkColumn& ColumnAt(int rx, int rz);
+    const ChunkColumn& ColumnAt(int rx, int rz) const;
     void MarkColumnModified(int rx, int rz);
     bool IsColumnModified(int rx, int rz) const;
     void ClearColumnModified(int rx, int rz);
+    void SetColumnPending(int rx, int rz, bool pending);
+    bool IsColumnPending(int rx, int rz) const;
     void ClearColumnCells(int rx, int rz); // zero 16×Y×16 physical cells
+    // Prefer meta.world when assigned; else origin + rx*16 (legacy).
+    int ColumnWorldX(int rx, int rz) const;
+    int ColumnWorldZ(int rx, int rz) const;
 
     ColumnGenFn streamGenFn_ = nullptr;
     void* streamGenUser_ = nullptr;

@@ -77,7 +77,7 @@ Not a line-for-line binary clone everywhere — several systems are binary-align
 
 ## Known limitations / open
 
-- **Chunk ring / PosMod**: resident window uses origin + bias PosMod; canonical `WorldToCell`/`CellToWorld`/`CoordToIndex` (2027-01-01). Resize/Store no longer use bare linear index (bias-aware). Full kiloblocks `ChunkColumn` meta + SetWindow still open; `PROGRESS` “linear memmove only” is outdated.
+- **Chunk ring / PosMod**: origin + bias PosMod; WorldToCell API; Resize/Store bias-aware. Column meta (2027-01-01): ChunkColumn{worldX,worldZ,modified,pending} per slot used by SetView/save/stream. Full kiloblocks SetWindow still open.
 - **Legacy `armeabi`**: not in NDK r25c; CI attempts and skips. x32 APK uses `armeabi-v7a` + `x86`.
 - **Binary parity gaps** (low priority unless gameplay breaks): some NeedFace jump-table edge cases, full column-map comments in older RE notes, rare BMT geometry edge cases, Lite upsell/`market://` flow not productized.
 - **Desktop**: no first-class Win32/Linux host target in this tree (Android-first).
