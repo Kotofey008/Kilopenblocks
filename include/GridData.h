@@ -323,9 +323,12 @@ public:
     std::vector<uint8_t> aux4000L0_, aux4000L1_, aux4000L2_, aux4000L3_;
     void UpdateHierarchy4000(int cellIndex, bool bitOn);
     int sizeX = 0, sizeY = 0, sizeZ = 0;     // dims used for index (orig +0x44 / +0x50 related)
-    int originX = 0, originY = 0, originZ = 0;
-    // Ring bias (kiloblocks PosMod-style): physical index = (local + bias) mod size.
-    // Lets SetView re-center without memmoving the entire resident volume (chunk lag).
+    int originX = 0, originY = 0, originZ = 0; // winX0/winZ0 (window min in world)
+    // Kiloblocks ring (GridDataChunk SetWindow): physical = PosMod(world, size).
+    // base* = world of ring-0; ring*0/1 = PosMod of window edges; bias kept as
+    // PosMod(origin, size) for LightMap sync and legacy LocalToPhysical callers.
+    int baseX_ = 0, baseZ_ = 0;
+    int ringX0_ = 0, ringZ0_ = 0, ringX1_ = 0, ringZ1_ = 0;
     int biasX_ = 0, biasZ_ = 0;
     // materials at binary +0xe8; capacity +0xe0 (=256)
     std::vector<Material> materials;
@@ -478,68 +481,37 @@ public:
     void InitDimensionsFromWorldBounds();
 
     // =========================================================================
-    // Canonical resident-window coordinate API (step toward kiloblocks ring)
+    // Kiloblocks-aligned resident ring (SetWindow + PosMod world)
     //
-    // Contract (all world access for cells in RAM must go through these):
-    //   • Resident window = [originX, originX+sizeX) × [originY, originY+sizeY)
-    //                       × [originZ, originZ+sizeZ) in WORLD coordinates.
-    //   • Physical storage may be rotated by biasX_/biasZ_ (PosMod ring).
-    //   • Outside the window → WorldTo* fails / CoordToIndex returns -1.
-    //   • FORBIDDEN for world cells: flat = (x-originX) + sizeX*((y-originY)+…)
-    //     without bias — that is the classic post-SetView collision/mesh bug.
-    //   • Allowed: CoordToIndex / WorldToCell / LocalToPhysicalIndex / CellToWorld,
-    //     or iteration already in physical (px,pz) space after WorldToCell.
-    //
-    // Naming:
-    //   WorldToCell / CellToWorld  — kiloblocks-aligned
-    //   CoordToIndex / IndexToWorld — existing RE names (thin wrappers)
+    //   window = [originX, originX+sizeX) × [originY, originY+sizeY) × [originZ, originZ+sizeZ)
+    //   physical X/Z = PosMod(world, size)   — NOT (world-origin) alone
+    //   column slot  = PosMod(world, size) >> 4
+    //   WorldX(px)   = (px < ringX0 ? sizeX : 0) + px + baseX
     // =========================================================================
 
-    /** True if world cell lies inside the current resident window. */
     bool IsInResidentWindow(int wx, int wy, int wz) const;
-
-    /**
-     * World → window-local coordinates (lx,ly,lz) in [0, size).
-     * Does not apply bias. False if outside the resident window.
-     */
     bool WorldToLocal(int wx, int wy, int wz, int& lx, int& ly, int& lz) const;
-
-    /**
-     * World → physical cell coordinates in the storage arrays (after bias PosMod).
-     * py == ly (Y is not ring-mapped). False if outside the resident window.
-     * Matches kiloblocks GridData::WorldToCell.
-     */
     bool WorldToCell(int wx, int wy, int wz, int& px, int& py, int& pz) const;
-
-    /**
-     * World → physical coords + flat index into cellTypes/cellStates.
-     * flatIndex = px + sizeX * (py + sizeY * pz). False if outside window.
-     */
     bool WorldToCell(int wx, int wy, int wz, int& px, int& py, int& pz, int& flatIndex) const;
-
-    /**
-     * Physical flat index → world coordinates (inverse of WorldToCell).
-     * Matches kiloblocks cell→world via PosMod inverse of bias.
-     */
     void CellToWorld(int flatIndex, int& wx, int& wy, int& wz) const;
-
-    /**
-     * World → flat storage index, or -1 if outside resident window.
-     * Preferred for Get/Set paths; equivalent to WorldToCell(..., flatIndex).
-     */
     int CoordToIndex(int x, int y, int z) const;
-
-    /** Same as CellToWorld (existing call sites). */
     void IndexToWorld(int cellIndex, int& x, int& y, int& z) const;
-
-    /**
-     * Window-local (lx,ly,lz) in [0,size) → flat physical index (applies bias).
-     * Returns -1 if local coords are out of range.
-     */
     int LocalToPhysicalIndex(int lx, int ly, int lz) const;
+
+    // Kiloblocks SetWindow — updates origin/base/ring/bias. No I/O.
+    void SetWindow(int x0, int z0);
+    int WorldXFromRing(int px) const;
+    int WorldZFromRing(int pz) const;
+    // Physical column indices for a world column origin (multiple of 16).
+    int WorldToColumnRx(int worldX) const;
+    int WorldToColumnRz(int worldZ) const;
 
     int BiasX() const { return biasX_; }
     int BiasZ() const { return biasZ_; }
+    int BaseX() const { return baseX_; }
+    int BaseZ() const { return baseZ_; }
+    int RingX0() const { return ringX0_; }
+    int RingZ0() const { return ringZ0_; }
 
     // Chunk key encoding (Ghidra EncodeWorldPos @ 0xb2300):
     // key = ((floor_div16(z)+0x8000)<<16) | (floor_div16(x)+0x8000)  — Z high, X low

@@ -73,42 +73,86 @@ static inline int PosModGrid(int v, int m) {
 }
 
 // -----------------------------------------------------------------------------
-// Canonical coordinate API — single place for world ↔ resident ↔ physical index.
-// SetView may change origin + bias; callers must not re-derive index without these.
+// Kiloblocks ring coordinate API (SetWindow + PosMod world → physical)
 // -----------------------------------------------------------------------------
 
 bool GridData::IsInResidentWindow(int wx, int wy, int wz) const {
     if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) return false;
-    const int lx = wx - originX;
-    const int ly = wy - originY;
-    const int lz = wz - originZ;
-    return lx >= 0 && ly >= 0 && lz >= 0 && lx < sizeX && ly < sizeY && lz < sizeZ;
+    return wx >= originX && wx < originX + sizeX
+        && wy >= originY && wy < originY + sizeY
+        && wz >= originZ && wz < originZ + sizeZ;
 }
 
 bool GridData::WorldToLocal(int wx, int wy, int wz, int& lx, int& ly, int& lz) const {
-    if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) return false;
+    if (!IsInResidentWindow(wx, wy, wz)) return false;
     lx = wx - originX;
     ly = wy - originY;
     lz = wz - originZ;
-    if (lx < 0 || ly < 0 || lz < 0 || lx >= sizeX || ly >= sizeY || lz >= sizeZ)
-        return false;
     return true;
 }
 
+void GridData::SetWindow(int x0, int z0) {
+    // kiloblocks GridData::SetWindow
+    originX = x0;
+    originZ = z0;
+    if (sizeX > 0) {
+        baseX_ = (x0 / sizeX) * sizeX;
+        if (x0 % sizeX < 0) baseX_ -= sizeX;
+        ringX0_ = PosModGrid(x0, sizeX);
+        ringX1_ = PosModGrid(x0 + sizeX - 1, sizeX);
+        biasX_ = ringX0_; // PosMod(origin, size) — LightMap + LocalToPhysical
+    } else {
+        baseX_ = ringX0_ = ringX1_ = biasX_ = 0;
+    }
+    if (sizeZ > 0) {
+        baseZ_ = (z0 / sizeZ) * sizeZ;
+        if (z0 % sizeZ < 0) baseZ_ -= sizeZ;
+        ringZ0_ = PosModGrid(z0, sizeZ);
+        ringZ1_ = PosModGrid(z0 + sizeZ - 1, sizeZ);
+        biasZ_ = ringZ0_;
+    } else {
+        baseZ_ = ringZ0_ = ringZ1_ = biasZ_ = 0;
+    }
+}
+
+int GridData::WorldXFromRing(int px) const {
+    // kiloblocks WorldX: (x < ringX0 ? sx : 0) + x + baseX
+    if (sizeX <= 0) return px;
+    return (px < ringX0_ ? sizeX : 0) + px + baseX_;
+}
+
+int GridData::WorldZFromRing(int pz) const {
+    if (sizeZ <= 0) return pz;
+    return (pz < ringZ0_ ? sizeZ : 0) + pz + baseZ_;
+}
+
+int GridData::WorldToColumnRx(int worldX) const {
+    if (sizeX <= 0) return 0;
+    return PosModGrid(worldX, sizeX) >> 4;
+}
+
+int GridData::WorldToColumnRz(int worldZ) const {
+    if (sizeZ <= 0) return 0;
+    return PosModGrid(worldZ, sizeZ) >> 4;
+}
+
 int GridData::LocalToPhysicalIndex(int lx, int ly, int lz) const {
+    // local (window-relative) → world → pure PosMod physical
     if (lx < 0 || ly < 0 || lz < 0 || lx >= sizeX || ly >= sizeY || lz >= sizeZ)
         return -1;
-    const int px = PosModGrid(lx + biasX_, sizeX);
-    const int pz = PosModGrid(lz + biasZ_, sizeZ);
+    const int wx = originX + lx;
+    const int wz = originZ + lz;
+    const int px = PosModGrid(wx, sizeX);
+    const int pz = PosModGrid(wz, sizeZ);
     return px + sizeX * (ly + sizeY * pz);
 }
 
 bool GridData::WorldToCell(int wx, int wy, int wz, int& px, int& py, int& pz) const {
-    int lx, ly, lz;
-    if (!WorldToLocal(wx, wy, wz, lx, ly, lz)) return false;
-    px = PosModGrid(lx + biasX_, sizeX);
-    py = ly;
-    pz = PosModGrid(lz + biasZ_, sizeZ);
+    // kiloblocks: x = PosMod(wx,sx), y = wy (window Y), z = PosMod(wz,sz)
+    if (!IsInResidentWindow(wx, wy, wz)) return false;
+    px = PosModGrid(wx, sizeX);
+    py = wy - originY;
+    pz = PosModGrid(wz, sizeZ);
     return true;
 }
 
@@ -123,17 +167,13 @@ void GridData::CellToWorld(int flatIndex, int& wx, int& wy, int& wz) const {
         wx = wy = wz = 0;
         return;
     }
-    // Layout: index = px + sizeX * (py + sizeY * pz)
     int px = flatIndex % sizeX;
     int t = flatIndex / sizeX;
     int py = t % sizeY;
     int pz = t / sizeY;
-    // Inverse of physical = PosMod(local + bias): local = PosMod(physical - bias)
-    int lx = PosModGrid(px - biasX_, sizeX);
-    int lz = PosModGrid(pz - biasZ_, sizeZ);
-    wx = lx + originX;
+    wx = WorldXFromRing(px);
     wy = py + originY;
-    wz = lz + originZ;
+    wz = WorldZFromRing(pz);
 }
 
 int GridData::CoordToIndex(int x, int y, int z) const {
@@ -146,7 +186,6 @@ void GridData::IndexToWorld(int cellIndex, int& x, int& y, int& z) const {
     CellToWorld(cellIndex, x, y, z);
 }
 
-// Legacy internal helper — all call sites funnel through CellToWorld.
 static void IndexToWorldImpl(const GridData& g, int cellIndex, int& x, int& y, int& z) {
     g.CellToWorld(cellIndex, x, y, z);
 }
@@ -162,16 +201,26 @@ void GridData::EnsureColumnsSize() {
 }
 
 void GridData::StampColumnWorldCoords() {
+    // columns_ indexed by PHYSICAL ring slot (PosMod(world,size)>>4), not window order.
     const int rxCount = sizeX > 0 ? (sizeX + 15) / 16 : 0;
     const int rzCount = sizeZ > 0 ? (sizeZ + 15) / 16 : 0;
     if (columns_.size() != (size_t)rxCount * (size_t)rzCount)
         columns_.assign((size_t)rxCount * (size_t)rzCount, ChunkColumn());
-    for (int rz = 0; rz < rzCount; ++rz) {
-        for (int rx = 0; rx < rxCount; ++rx) {
+    else {
+        for (size_t i = 0; i < columns_.size(); ++i) {
+            columns_[i].worldX = 0x7fffffff;
+            columns_[i].worldZ = 0x7fffffff;
+            columns_[i].pending = false;
+            // modified left so overlap can be remapped by caller
+        }
+    }
+    for (int wz = originZ; wz < originZ + sizeZ; wz += 16) {
+        for (int wx = originX; wx < originX + sizeX; wx += 16) {
+            const int rx = WorldToColumnRx(wx);
+            const int rz = WorldToColumnRz(wz);
             ChunkColumn& c = columns_[(size_t)rx + (size_t)rz * (size_t)rxCount];
-            c.worldX = originX + rx * 16;
-            c.worldZ = originZ + rz * 16;
-            // pending/modified left as-is when size unchanged; callers clear as needed
+            c.worldX = wx;
+            c.worldZ = wz;
         }
     }
 }
@@ -234,41 +283,29 @@ bool GridData::IsColumnPending(int rx, int rz) const {
 int GridData::ColumnWorldX(int rx, int rz) const {
     const ChunkColumn& c = ColumnAt(rx, rz);
     if (c.worldX != 0x7fffffff) return c.worldX;
-    return originX + rx * 16;
+    // Physical ring slot → world via SetWindow inverse
+    return WorldXFromRing(rx * 16);
 }
 
 int GridData::ColumnWorldZ(int rx, int rz) const {
     const ChunkColumn& c = ColumnAt(rx, rz);
     if (c.worldZ != 0x7fffffff) return c.worldZ;
-    return originZ + rz * 16;
+    return WorldZFromRing(rz * 16);
 }
 
 void GridData::ClearColumnCells(int rx, int rz) {
-    // Zero types/states only. Per-cell UpdateHierarchy4000 was O(sizeY*256) and
-    // dominated SetView leave cost. Hierarchy for the strip is rebuilt cheaply
-    // when the column is loaded again (or SyncHierarchyColumn after stream-in).
-    // Fast path: within one 16-wide local column, physical X is contiguous unless
-    // the ring wraps mid-column (rare at sizeX multiple of 16). Use memset spans.
+    // rx,rz are PHYSICAL ring column indices (PosMod(world,size)>>4).
+    // Cells at px=rx*16..+15, pz=rz*16..+15 are contiguous in X within the column.
     if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) return;
-    const int lx0 = rx * 16, lz0 = rz * 16;
+    const int px0 = rx * 16, pz0 = rz * 16;
+    if (px0 < 0 || pz0 < 0 || px0 + 16 > sizeX || pz0 + 16 > sizeZ) return;
     for (int lz = 0; lz < 16; ++lz) {
-        const int pz = PosModGrid(lz0 + lz + biasZ_, sizeZ);
+        const int pz = pz0 + lz;
         for (int ly = 0; ly < sizeY; ++ly) {
-            const int px0 = PosModGrid(lx0 + biasX_, sizeX);
-            // Contiguous 16 cells in X when no wrap across sizeX boundary.
-            if (px0 + 16 <= sizeX) {
-                const size_t base = (size_t)px0 + (size_t)sizeX * ((size_t)ly + (size_t)sizeY * (size_t)pz);
-                if (base + 16 <= cellTypes.size()) {
-                    std::memset(cellTypes.data() + base, 0, 16);
-                    std::memset(cellStates.data() + base, 0, 16 * sizeof(unsigned short));
-                    continue;
-                }
-            }
-            for (int lx = 0; lx < 16; ++lx) {
-                int idx = LocalToPhysicalIndex(lx0 + lx, ly, lz0 + lz);
-                if (idx < 0 || (size_t)idx >= cellTypes.size()) continue;
-                cellTypes[(size_t)idx] = 0;
-                cellStates[(size_t)idx] = 0;
+            const size_t base = (size_t)px0 + (size_t)sizeX * ((size_t)ly + (size_t)sizeY * (size_t)pz);
+            if (base + 16 <= cellTypes.size()) {
+                std::memset(cellTypes.data() + base, 0, 16);
+                std::memset(cellStates.data() + base, 0, 16 * sizeof(unsigned short));
             }
         }
     }
@@ -372,10 +409,8 @@ void GridData::SetCell(int x, int y, int z, unsigned char type, unsigned short s
         MarkRegionDirty(x, y, z);
         meshesDirty_ = true;
         // Track EXP1 column dirty so SetView can skip saves for untouched strips
-        if (streamingWorld_ && sizeX > 0) {
-            int lxc, lyc, lzc;
-            if (WorldToLocal(x, y, z, lxc, lyc, lzc))
-                MarkColumnModified(lxc >> 4, lzc >> 4);
+        if (streamingWorld_ && sizeX > 0 && IsInResidentWindow(x, y, z)) {
+            MarkColumnModified(WorldToColumnRx(x), WorldToColumnRz(z));
         }
 
         // Neighbour region dirty only on X/Z faces of the 16-column (binary XZ regions).
@@ -1378,11 +1413,9 @@ bool GridData::Resize(int minX, int minY, int minZ, int maxX, int maxY, int maxZ
     size_t n = (size_t)sizeX * (size_t)sizeY * (size_t)sizeZ;
     cellTypes.assign(n, 0);
     cellStates.assign(n, 0);
-    // Fresh buffers use identity ring mapping.
-    biasX_ = 0;
-    biasZ_ = 0;
+    SetWindow(originX, originZ); // base/ring/bias for new size
 
-    // Copy overlap via coordinate API — never bare (x-origin)+sizeX*… (ignores bias).
+    // Copy overlap via coordinate API (dest = pure PosMod; src uses snapshot bias/window).
     const std::vector<unsigned char>* srcT = storeTypes_.empty() ? &oldTypes : &storeTypes_;
     const std::vector<unsigned short>* srcS = storeStates_.empty() ? &oldStates : &storeStates_;
     int srcOX = storeTypes_.empty() ? ox : storeOriginX_;
@@ -1397,6 +1430,7 @@ bool GridData::Resize(int minX, int minY, int minZ, int maxX, int maxY, int maxZ
         int lx = wx - srcOX, ly = wy - srcOY, lz = wz - srcOZ;
         if (lx < 0 || ly < 0 || lz < 0 || lx >= srcSX || ly >= srcSY || lz >= srcSZ)
             return -1;
+        // Snapshot may be old bias or pure-mod (bias==PosMod(origin,size)).
         int px = PosModGrid(lx + srcBX, srcSX);
         int pz = PosModGrid(lz + srcBZ, srcSZ);
         return px + srcSX * (ly + srcSY * pz);
@@ -4657,14 +4691,11 @@ void GridData::AllocateResident(int sx, int sy, int sz, int ox, int oy, int oz) 
     if (sz < 16) sz = 16;
     sx = (sx + 15) & ~15;
     sz = (sz + 15) & ~15;
-    originX = ox;
     originY = oy;
-    originZ = oz;
-    biasX_ = 0;
-    biasZ_ = 0;
     sizeX = sx;
     sizeY = sy;
     sizeZ = sz;
+    SetWindow(ox, oz); // originX/Z + base/ring/bias (kiloblocks)
     size_t n = (size_t)sx * (size_t)sy * (size_t)sz;
     cellTypes.assign(n, 0);
     cellStates.assign(n, 0);
@@ -4673,7 +4704,7 @@ void GridData::AllocateResident(int sx, int sy, int sz, int ox, int oy, int oz) 
     aux4000L2_.assign((n >> 12) + 1, 0);
     aux4000L3_.assign((n >> 16) + 1, 0);
     columns_.clear();
-    EnsureColumnsSize(); // stamps worldX/Z for new window
+    EnsureColumnsSize(); // stamps worldX/Z on physical slots
     InitRegions();
     meshesDirty_ = true;
 }
@@ -4922,8 +4953,8 @@ int GridData::ProcessStreaming(int budget) {
         // Prefer slot recorded at queue time; fall back to world→local.
         int rx = pc.rx, rz = pc.rz;
         if (rx < 0 || rz < 0 || rx * 16 >= sizeX || rz * 16 >= sizeZ) {
-            rx = (pc.worldX - originX) / 16;
-            rz = (pc.worldZ - originZ) / 16;
+            rx = WorldToColumnRx(pc.worldX);
+            rz = WorldToColumnRz(pc.worldZ);
         }
         if (rx >= 0 && rz >= 0 && rx * 16 < sizeX && rz * 16 < sizeZ
             && pc.worldX >= logicalMinX_ && pc.worldX < logicalMaxX_
@@ -5006,8 +5037,8 @@ int GridData::ProcessStreaming(int budget) {
         pendingSaves_.pop_back();
         int rx = pc.rx, rz = pc.rz;
         if (rx < 0 || rz < 0 || rx * 16 >= sizeX || rz * 16 >= sizeZ) {
-            rx = (pc.worldX - originX) / 16;
-            rz = (pc.worldZ - originZ) / 16;
+            rx = WorldToColumnRx(pc.worldX);
+            rz = WorldToColumnRz(pc.worldZ);
         }
         if (rx >= 0 && rz >= 0 && rx * 16 < sizeX && rz * 16 < sizeZ
             && ColumnWorldX(rx, rz) == pc.worldX && ColumnWorldZ(rx, rz) == pc.worldZ)
@@ -5018,29 +5049,26 @@ int GridData::ProcessStreaming(int budget) {
 }
 
 bool GridData::SetView(float worldX, float worldZ) {
+    // kiloblocks SetView + SetWindow (GridDataChunk.cpp): pure PosMod ring.
+    // Physical slot for world W is always PosMod(W, size)>>4 — overlap keeps
+    // cells without memmove; leave/enter is by world AABB comparison.
     if (!streamingWorld_ || !storage_) return false;
-    // Don't start a new shift while loads are still draining — matches
-    // kiloblocks (SetView returns early when pendingChunks_ non-empty).
-    if (!pendingLoads_.empty()) return false;
+    if (!pendingLoads_.empty()) return false; // drain first (kiloblocks pendingChunks_)
 
-    int rsx = sizeX, rsy = sizeY, rsz = sizeZ;
+    int rsx = sizeX, rsz = sizeZ;
     if (rsx < 16 || rsz < 16) return false;
 
-    // Same clamp as PlaceResidentWindow (size fixed; only origin recentres).
-    // When worldExtent <= size (should not stream), Place pins origin = min and
-    // newOx stays equal to originX → early return below.
     int placedSX = 0, placedSZ = 0, newOx = 0, newOz = 0;
     PlaceResidentWindow(rsx, rsz, worldX, worldZ, placedSX, placedSZ, newOx, newOz);
-    // Size must not change mid-stream; only origin moves.
-    if (placedSX != rsx || placedSZ != rsz) {
-        // Defensive: streaming with mismatched size means placement rules
-        // changed — refuse rather than corrupt the linear buffers.
-        return false;
-    }
+    if (placedSX != rsx || placedSZ != rsz) return false;
     if (newOx == originX && newOz == originZ) return false;
 
     const int oldOx = originX;
     const int oldOz = originZ;
+    const int oldX1 = oldOx + rsx;
+    const int oldZ1 = oldOz + rsz;
+    const int newX1 = newOx + rsx;
+    const int newZ1 = newOz + rsz;
     const int rxCount = (rsx + 15) / 16;
     const int rzCount = (rsz + 15) / 16;
     const int dColX = (newOx - oldOx) / 16;
@@ -5048,18 +5076,15 @@ bool GridData::SetView(float worldX, float worldZ) {
 
     EnsureColumnsSize();
 
-    // 1) Snapshot leaving *modified* columns while data is still at old local
-    // indices — same EXP1 payload as SaveColumn/SaveChunk, but WriteObject is
-    // deferred to ProcessStreaming (1 blob/frame). Use column meta.worldX/Z.
-    {
-        for (int rz = 0; rz < rzCount; ++rz) {
-            for (int rx = 0; rx < rxCount; ++rx) {
-                ChunkColumn& col = ColumnAt(rx, rz);
-                const int wx = (col.worldX != 0x7fffffff) ? col.worldX : (oldOx + rx * 16);
-                const int wz = (col.worldZ != 0x7fffffff) ? col.worldZ : (oldOz + rz * 16);
-                if (wx >= newOx && wx < newOx + rsx && wz >= newOz && wz < newOz + rsz)
-                    continue;
-                if (!col.modified) continue;
+    // 1) Leave strip: snapshot modified columns still at old window (world key).
+    for (int rz = 0; rz < rzCount; ++rz) {
+        for (int rx = 0; rx < rxCount; ++rx) {
+            ChunkColumn& col = ColumnAt(rx, rz);
+            if (col.worldX == 0x7fffffff) continue;
+            const int wx = col.worldX, wz = col.worldZ;
+            if (wx >= newOx && wx < newX1 && wz >= newOz && wz < newZ1)
+                continue; // still in new window
+            if (col.modified) {
                 chunkWorldX_ = wx;
                 chunkWorldZ_ = wz;
                 CopyRegionsToChunk(rx, rz);
@@ -5069,59 +5094,62 @@ bool GridData::SetView(float worldX, float worldZ) {
                 blob.worldZ = wz;
                 blob.bytes = chunk_;
                 pendingBlobSaves_.push_back(std::move(blob));
-                col.modified = false;
-                col.pending = false;
-                col.worldX = 0x7fffffff;
-                col.worldZ = 0x7fffffff;
             }
+            ClearColumnCells(rx, rz);
+            col.modified = false;
+            col.pending = false;
+            col.worldX = 0x7fffffff;
+            col.worldZ = 0x7fffffff;
         }
     }
-    // Drop rx/rz-based pendingSaves_ — slot indices are about to be restamped.
     pendingSaves_.clear();
 
-    // 2) Ring shift — no full-volume memmove (chunk-boundary hitch root cause).
-    // Overlap keeps physical slots; IndexToWorld inverts bias for collision.
-    const int dOx = newOx - oldOx;
-    const int dOz = newOz - oldOz;
-    biasX_ = PosModGrid(biasX_ + dOx, rsx);
-    biasZ_ = PosModGrid(biasZ_ + dOz, rsz);
-    originX = newOx;
-    originZ = newOz;
+    // 2) SetWindow — origin/base/ring/bias (no cell memmove).
+    SetWindow(newOx, newOz);
     const bool hasOverlap = (std::abs(dColX) < rxCount && std::abs(dColZ) < rzCount);
 
-    // Remap column meta by world identity into new local slots.
-    {
-        std::vector<ChunkColumn> mapped((size_t)rxCount * (size_t)rzCount);
-        for (int rz = 0; rz < rzCount; ++rz) {
-            for (int rx = 0; rx < rxCount; ++rx) {
-                const size_t oi = (size_t)rx + (size_t)rz * (size_t)rxCount;
-                ChunkColumn old = (oi < columns_.size()) ? columns_[oi] : ChunkColumn();
-                const int wx = (old.worldX != 0x7fffffff) ? old.worldX : (oldOx + rx * 16);
-                const int wz = (old.worldZ != 0x7fffffff) ? old.worldZ : (oldOz + rz * 16);
-                if (wx < newOx || wx >= newOx + rsx || wz < newOz || wz >= newOz + rsz)
-                    continue; // leaving column — already snapped/cleared above
-                const int nrx = (wx - newOx) / 16;
-                const int nrz = (wz - newOz) / 16;
-                if (nrx < 0 || nrz < 0 || nrx >= rxCount || nrz >= rzCount) continue;
-                ChunkColumn& dst = mapped[(size_t)nrx + (size_t)nrz * (size_t)rxCount];
-                dst.worldX = wx;
-                dst.worldZ = wz;
-                dst.modified = old.modified;
-                dst.pending = false;
+    // 3) Keep overlap meta; queue enter columns at physical PosMod slots.
+    pendingLoads_.clear();
+    for (int wz = newOz; wz < newZ1; wz += 16) {
+        for (int wx = newOx; wx < newX1; wx += 16) {
+            const int rx = WorldToColumnRx(wx);
+            const int rz = WorldToColumnRz(wz);
+            ChunkColumn& col = ColumnAt(rx, rz);
+            const bool wasInOld = (wx >= oldOx && wx < oldX1 && wz >= oldOz && wz < oldZ1);
+            if (wasInOld && col.worldX == wx && col.worldZ == wz) {
+                col.pending = false;
+                continue; // overlap — cells already in physical slot
             }
-        }
-        columns_.swap(mapped);
-    }
-
-    for (int rz = 0; rz < rzCount; ++rz) {
-        for (int rx = 0; rx < rxCount; ++rx) {
-            const int wx = originX + rx * 16;
-            const int wz = originZ + rz * 16;
-            if (wx < oldOx || wx >= oldOx + rsx || wz < oldOz || wz >= oldOz + rsz)
+            // Entering (or stale slot): clear + load/gen
+            if (col.worldX != wx || col.worldZ != wz) {
+                if (col.worldX != 0x7fffffff && col.modified) {
+                    // Different world still in this physical slot (should have left)
+                    chunkWorldX_ = col.worldX;
+                    chunkWorldZ_ = col.worldZ;
+                    CopyRegionsToChunk(rx, rz);
+                    EnsureChunkBuffers();
+                    PendingBlobSave blob;
+                    blob.worldX = col.worldX;
+                    blob.worldZ = col.worldZ;
+                    blob.bytes = chunk_;
+                    pendingBlobSaves_.push_back(std::move(blob));
+                }
                 ClearColumnCells(rx, rz);
+            }
+            col.worldX = wx;
+            col.worldZ = wz;
+            col.modified = false;
+            col.pending = true;
+            PendingColumn pc;
+            pc.rx = rx;
+            pc.rz = rz;
+            pc.worldX = wx;
+            pc.worldZ = wz;
+            pendingLoads_.push_back(pc);
         }
     }
 
+    // Regions track world column origins for mesh dirty
     regionOriginRx_ = (originX & ~15) >> 4;
     regionOriginRz_ = (originZ & ~15) >> 4;
     dirtyRegionIndices_.clear();
@@ -5129,40 +5157,15 @@ bool GridData::SetView(float worldX, float worldZ) {
     for (int rz = 0; rz < regionCountZ_; ++rz) {
         for (int rx = 0; rx < regionCountX_; ++rx) {
             Region& r = regions_[(size_t)rz * (size_t)regionCountX_ + (size_t)rx];
-            int wx = (regionOriginRx_ + rx) * 16;
-            int wz = (regionOriginRz_ + rz) * 16;
+            // Region slots are still window-linear in our mesher; world = origin+rx*16
+            int wx = originX + rx * 16;
+            int wz = originZ + rz * 16;
             r.Init(wx, 0, wz);
             r.active() = 1;
-            r.dirty()  = 0;
+            r.dirty() = 0;
         }
     }
 
-    // Entering columns: stamp world + pending, queue ProcessStreaming loads.
-    pendingLoads_.clear();
-    for (int rz = 0; rz < rzCount; ++rz) {
-        for (int rx = 0; rx < rxCount; ++rx) {
-            const int wx = originX + rx * 16;
-            const int wz = originZ + rz * 16;
-            ChunkColumn& col = ColumnAt(rx, rz);
-            if (wx < oldOx || wx >= oldOx + rsx || wz < oldOz || wz >= oldOz + rsz) {
-                col.worldX = wx;
-                col.worldZ = wz;
-                col.modified = false;
-                col.pending = true;
-                PendingColumn pc;
-                pc.rx = rx;
-                pc.rz = rz;
-                pc.worldX = wx;
-                pc.worldZ = wz;
-                pendingLoads_.push_back(pc);
-            } else if (col.worldX == 0x7fffffff) {
-                // Overlap path should have stamped; defensive fill.
-                col.worldX = wx;
-                col.worldZ = wz;
-            }
-        }
-    }
-    // Near-player columns first so visible holes fill before far strip edges.
     {
         const float fx = worldX, fz = worldZ;
         std::sort(pendingLoads_.begin(), pendingLoads_.end(),
@@ -5178,21 +5181,21 @@ bool GridData::SetView(float worldX, float worldZ) {
     if (hasOverlap && (dColX != 0 || dColZ != 0)) {
         if (dColX > 0) {
             const int seamWx = newOx + (rxCount - 1 - std::abs(dColX)) * 16;
-            for (int rz = 0; rz < rzCount; ++rz)
-                MarkRegionDirty(seamWx, 0, originZ + rz * 16);
+            for (int wz = newOz; wz < newZ1; wz += 16)
+                MarkRegionDirty(seamWx, 0, wz);
         } else if (dColX < 0) {
             const int seamWx = newOx + std::abs(dColX) * 16;
-            for (int rz = 0; rz < rzCount; ++rz)
-                MarkRegionDirty(seamWx, 0, originZ + rz * 16);
+            for (int wz = newOz; wz < newZ1; wz += 16)
+                MarkRegionDirty(seamWx, 0, wz);
         }
         if (dColZ > 0) {
             const int seamWz = newOz + (rzCount - 1 - std::abs(dColZ)) * 16;
-            for (int rx = 0; rx < rxCount; ++rx)
-                MarkRegionDirty(originX + rx * 16, 0, seamWz);
+            for (int wx = newOx; wx < newX1; wx += 16)
+                MarkRegionDirty(wx, 0, seamWz);
         } else if (dColZ < 0) {
             const int seamWz = newOz + std::abs(dColZ) * 16;
-            for (int rx = 0; rx < rxCount; ++rx)
-                MarkRegionDirty(originX + rx * 16, 0, seamWz);
+            for (int wx = newOx; wx < newX1; wx += 16)
+                MarkRegionDirty(wx, 0, seamWz);
         }
     }
 

@@ -187,26 +187,29 @@ static inline int PosModLight(int v, int m) {
 
 // Inverse of LightMap::Index ring packing (physical → world).
 static void LightIndexToWorld(const LightMap& lm, int idx, int& x, int& y, int& z) {
+    // Inverse of PosMod(world,size) with window at ox_: same as GridData WorldXFromRing.
     const int sx = lm.SizeX(), sy = lm.SizeY(), sz = lm.SizeZ();
     if (sx <= 0 || sy <= 0 || sz <= 0) { x = y = z = 0; return; }
     int px = idx % sx;
     int t = idx / sx;
     int ly = t % sy;
     int pz = t / sy;
-    int lx = PosModLight(px - lm.BiasX(), sx);
-    int lz = PosModLight(pz - lm.BiasZ(), sz);
-    x = lx + lm.OriginX();
+    const int ringX0 = lm.BiasX(); // GridData keeps bias == PosMod(origin, size)
+    const int ringZ0 = lm.BiasZ();
+    const int baseX = lm.OriginX() - ringX0; // origin = base + ring0 when origin>=0
+    const int baseZ = lm.OriginZ() - ringZ0;
+    x = (px < ringX0 ? sx : 0) + px + baseX;
     y = ly + lm.OriginY();
-    z = lz + lm.OriginZ();
+    z = (pz < ringZ0 ? sz : 0) + pz + baseZ;
 }
 
 int LightMap::Index(int x, int y, int z) const {
+    // Match GridData kiloblocks ring: window check + PosMod(world, size).
     int lx = x - ox_, ly = y - oy_, lz = z - oz_;
     if (lx < 0 || ly < 0 || lz < 0 || lx >= sizeX_ || ly >= sizeY_ || lz >= sizeZ_)
         return -1;
-    // Match GridData ring bias so samples stay aligned after SetView without memmove.
-    const int px = PosModLight(lx + biasX_, sizeX_);
-    const int pz = PosModLight(lz + biasZ_, sizeZ_);
+    const int px = PosModLight(x, sizeX_);
+    const int pz = PosModLight(z, sizeZ_);
     return px + sizeX_ * (ly + sizeY_ * pz);
 }
 
