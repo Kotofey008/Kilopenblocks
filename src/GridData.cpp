@@ -4106,8 +4106,9 @@ void GridData::CopyRegionsToChunk(int rx, int rz) {
     uint8_t* sun = chunk_.data() + ry * 0x3000;
     std::memset(chunk_.data(), 0, (size_t)ChunkDataSize());
 
-    const int wx0 = originX + rx * 16;
-    const int wz0 = originZ + rz * 16;
+    // World key from column meta (not origin+rx*16) — ring-safe identity.
+    const int wx0 = ColumnWorldX(rx, rz);
+    const int wz0 = ColumnWorldZ(rx, rz);
     bool tracked = false;
 
     for (int lz = 0; lz < 16; ++lz) {
@@ -4204,8 +4205,9 @@ void GridData::CopyChunkToRegions(int rx, int rz) {
     const int ry = sizeY > 0 ? (sizeY + 15) / 16 : 0;
     const uint8_t* types = chunk_.data();
     const uint8_t* states = chunk_.data() + ry * 0x1000;
-    const int wx0 = originX + rx * 16;
-    const int wz0 = originZ + rz * 16;
+    // Prefer meta; LoadColumn stamps world before calling us.
+    const int wx0 = ColumnWorldX(rx, rz);
+    const int wz0 = ColumnWorldZ(rx, rz);
     for (int lz = 0; lz < 16; ++lz) {
         for (int ly = 0; ly < sizeY; ++ly) {
             const int row = lz * sizeY + ly;
@@ -4283,7 +4285,7 @@ bool GridData::LoadColumn(int rx, int rz, int worldX, int worldZ) {
     if (!storage_) return false;
     bool loaded = false;
     if (!LoadChunk(worldX, worldZ, loaded) || !loaded) return false;
-    CopyChunkToRegions(rx, rz);
+    // Stamp world key BEFORE CopyChunkToRegions (reads ColumnWorldX/Z).
     EnsureColumnsSize();
     {
         ChunkColumn& c = ColumnAt(rx, rz);
@@ -4292,6 +4294,7 @@ bool GridData::LoadColumn(int rx, int rz, int worldX, int worldZ) {
         c.modified = false;
         c.pending = false;
     }
+    CopyChunkToRegions(rx, rz);
     // Saved liquid often has no 0x4000; wake flow without SetState side-effects
     // (SetState was MarkColumnModified + mesh dirty → boundary hitch cascade).
     const int x0 = worldX;
@@ -4540,10 +4543,11 @@ bool GridData::LoadWorld(const char* path) {
 
     const int rxCount = (sizeX + 15) / 16;
     const int rzCount = (sizeZ + 15) / 16;
+    EnsureColumnsSize(); // world keys stamped from origin at AllocateResident
     for (int rz = 0; rz < rzCount; ++rz) {
         for (int rx = 0; rx < rxCount; ++rx) {
             // Missing objects stay air until Game sets streamGen + FillMissing.
-            LoadColumn(rx, rz, originX + rx * 16, originZ + rz * 16);
+            LoadColumn(rx, rz, ColumnWorldX(rx, rz), ColumnWorldZ(rx, rz));
         }
     }
     meshesDirty_ = true;
@@ -4698,8 +4702,8 @@ bool GridData::ResizeResidentWindow(int newSX, int newSY, int newSZ,
                     continue;
                 }
                 bool anySolid = false;
-                const int wx = originX + rx * 16;
-                const int wz = originZ + rz * 16;
+                const int wx = ColumnWorldX(rx, rz);
+                const int wz = ColumnWorldZ(rx, rz);
                 for (int lz = 0; lz < 16 && !anySolid; ++lz)
                     for (int lx = 0; lx < 16 && !anySolid; ++lx)
                         for (int ly = 0; ly < sizeY; ++ly) {
@@ -4772,11 +4776,12 @@ bool GridData::ResizeResidentWindow(int newSX, int newSY, int newSZ,
     // 4) Fill window from storage / generator — never leave permanent air holes
     const int rxCount = sizeX / 16;
     const int rzCount = sizeZ / 16;
+    EnsureColumnsSize();
     SetBatchFlag(1);
     for (int rz = 0; rz < rzCount; ++rz) {
         for (int rx = 0; rx < rxCount; ++rx) {
-            const int wx = originX + rx * 16;
-            const int wz = originZ + rz * 16;
+            const int wx = ColumnWorldX(rx, rz);
+            const int wz = ColumnWorldZ(rx, rz);
             if (logicalMaxX_ > logicalMinX_) {
                 if (wx < logicalMinX_ || wx >= logicalMaxX_ ||
                     wz < logicalMinZ_ || wz >= logicalMaxZ_)
@@ -4819,8 +4824,8 @@ bool GridData::ResizeResidentWindow(int newSX, int newSY, int newSZ,
 }
 
 void GridData::SyncHierarchyColumn(int rx, int rz) {
-    const int wx0 = originX + rx * 16;
-    const int wz0 = originZ + rz * 16;
+    const int wx0 = ColumnWorldX(rx, rz);
+    const int wz0 = ColumnWorldZ(rx, rz);
     for (int lz = 0; lz < 16; ++lz) {
         for (int ly = 0; ly < sizeY; ++ly) {
             for (int lx = 0; lx < 16; ++lx) {
@@ -4852,19 +4857,20 @@ int GridData::FillMissingResidentColumns(bool saveToStorage) {
     SetBatchFlag(1);
     for (int rz = 0; rz < rzCount; ++rz) {
         for (int rx = 0; rx < rxCount; ++rx) {
-            const int wx = originX + rx * 16;
-            const int wz = originZ + rz * 16;
+            // Stamp if empty (AllocateResident already set keys; keep defensive).
+            if (ColumnAt(rx, rz).worldX == 0x7fffffff) {
+                ChunkColumn& c = ColumnAt(rx, rz);
+                c.worldX = originX + rx * 16;
+                c.worldZ = originZ + rz * 16;
+            }
+            const int wx = ColumnWorldX(rx, rz);
+            const int wz = ColumnWorldZ(rx, rz);
             if (logicalMaxX_ > logicalMinX_) {
                 if (wx < logicalMinX_ || wx >= logicalMaxX_ ||
                     wz < logicalMinZ_ || wz >= logicalMaxZ_)
                     continue;
             }
-            {
-                ChunkColumn& c = ColumnAt(rx, rz);
-                c.worldX = wx;
-                c.worldZ = wz;
-                c.pending = false;
-            }
+            ColumnAt(rx, rz).pending = false;
             // Prefer disk when present, but all-air objects (saved from a
             // still-pending stream strip) must be regenerated.
             if (storage_)
@@ -4998,9 +5004,13 @@ int GridData::ProcessStreaming(int budget) {
     if (!pendingSaves_.empty()) {
         PendingColumn pc = pendingSaves_.back();
         pendingSaves_.pop_back();
-        const int rx = (pc.worldX - originX) / 16;
-        const int rz = (pc.worldZ - originZ) / 16;
-        if (rx >= 0 && rz >= 0 && rx * 16 < sizeX && rz * 16 < sizeZ)
+        int rx = pc.rx, rz = pc.rz;
+        if (rx < 0 || rz < 0 || rx * 16 >= sizeX || rz * 16 >= sizeZ) {
+            rx = (pc.worldX - originX) / 16;
+            rz = (pc.worldZ - originZ) / 16;
+        }
+        if (rx >= 0 && rz >= 0 && rx * 16 < sizeX && rz * 16 < sizeZ
+            && ColumnWorldX(rx, rz) == pc.worldX && ColumnWorldZ(rx, rz) == pc.worldZ)
             SaveColumn(rx, rz);
         ++done;
     }
@@ -5219,9 +5229,10 @@ bool GridData::GenerateWorldStreamingFn(ColumnGenFn fn, void* user, int centerX,
     AllocateResident(rsx, rsy, rsz, ox, y0, oz);
     const int rxCount = (sizeX + 15) / 16;
     const int rzCount = (sizeZ + 15) / 16;
+    EnsureColumnsSize();
     for (int rz = 0; rz < rzCount; ++rz)
         for (int rx = 0; rx < rxCount; ++rx)
-            LoadColumn(rx, rz, originX + rx * 16, originZ + rz * 16);
+            LoadColumn(rx, rz, ColumnWorldX(rx, rz), ColumnWorldZ(rx, rz));
     SyncHierarchyFromStates();
     ScheduleAllLiquidsDirty();
     meshesDirty_ = true;
