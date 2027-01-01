@@ -579,6 +579,10 @@ void Game::OpenMenu() {
         activeSaveSlot_ < kNumSaveSlots) {
         SaveWorld(activeSaveSlot_);
     }
+    // Leaving new_terrain without Create must not leave UI terrainType_ as the
+    // draft generator — stream/header identity stay on the open world.
+    if (state_ == GameState::Playing)
+        RestoreActiveWorldUiIdentity();
 
     // start.scene hud_menu message: hud_* SetVisible 0; menu_* SetVisible 1
     SetPanelVisiblePattern("hud_*", false);
@@ -602,6 +606,7 @@ void Game::CloseMenu() {
         ShowStartScreen();
         return;
     }
+    RestoreActiveWorldUiIdentity();
     SetPanelVisiblePattern("hud_*", true);
     SetPanelVisiblePattern("menu_*", false);
     SetPanelVisiblePattern("new_terrain_*", false);
@@ -1759,6 +1764,10 @@ void Game::EnterGameList() {
         activeSaveSlot_ < kNumSaveSlots) {
         SaveWorld(activeSaveSlot_);
     }
+    // new_terrain may have left a draft generator on terrainType_ — restore so
+    // list labels / any residual path match the open world, not the draft.
+    if (state_ == GameState::Playing)
+        RestoreActiveWorldUiIdentity();
     // And request a fresh one if still Playing (async → next Frame)
     RequestScreenshotCapture();
 
@@ -3456,6 +3465,17 @@ void Game::StampActiveWorldIdentity() {
     activeWorldIdentityValid_ = true;
 }
 
+void Game::RestoreActiveWorldUiIdentity() {
+    if (!activeWorldIdentityValid_) return;
+    // UI selection only — generators stay Init'd from Play/Stamp; stream uses
+    // activeWorldTerrainType_ in GenerateColumnRange while Playing.
+    terrainType_ = activeWorldTerrainType_;
+    worldSeed_ = activeWorldSeed_;
+    flatGroundLevel_ = activeWorldGroundLevel_;
+    testGroundLevel_ = activeWorldGroundLevel_;
+    testFlyingBlocks_ = activeWorldFlyingBlocks_;
+}
+
 void Game::UpdateAndSaveGameHeader() {
 
     // EXPS only inside save%02d.dat StorageFile header object — never a separate file.
@@ -3629,13 +3649,20 @@ unsigned char Game::GetSelectedBlockType() const {
 
 void Game::GenerateColumnRange(GridData& g, int x0, int z0, int x1, int z1, int slot) {
     (void)slot;
-    if (terrainType_ == TerrainType::Earth)
+    // On-demand columns for an *open* world must follow that world's EXPS identity.
+    // new_terrain UI calls SelectTerrainType → mutates terrainType_ only for Create.
+    // Using terrainType_ here mixed generators into existing saves when the player
+    // opened New Terrain, changed type, cancelled, then streamed new columns.
+    const TerrainType t = (activeWorldIdentityValid_ && state_ == GameState::Playing)
+                              ? activeWorldTerrainType_
+                              : terrainType_;
+    if (t == TerrainType::Earth)
         genEarth_.Generate(g, x0, z0, x1, z1);
-    else if (terrainType_ == TerrainType::Flat)
+    else if (t == TerrainType::Flat)
         genFlat_.Generate(g, x0, z0, x1, z1);
-    else if (terrainType_ == TerrainType::Test)
+    else if (t == TerrainType::Test)
         genTest_.Generate(g, x0, z0, x1, z1);
-    else if (terrainType_ == TerrainType::Shore)
+    else if (t == TerrainType::Shore)
         genShore_.Generate(g, x0, z0, x1, z1);
 }
 

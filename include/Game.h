@@ -215,6 +215,10 @@ public:
     void LoadGameSettings(GameSettings& settings, class Stream& stream);
     void UpdateAndSaveGameHeader();
     void StampActiveWorldIdentity();
+    // After cancelling new_terrain while Playing: put UI terrainType_/levels
+    // back to the open world's EXPS so later Create is intentional and stream
+    // never sees a stale UI selection (GenerateColumnRange also prefers identity).
+    void RestoreActiveWorldUiIdentity();
     void UpdateAndSaveGameSettings(GameState state);
     void LoadGameSettingsFile();  // game.dat
     // Used by streaming world gen (one column range)
