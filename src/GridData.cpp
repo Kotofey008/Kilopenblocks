@@ -72,7 +72,28 @@ static inline int PosModGrid(int v, int m) {
     return r;
 }
 
-static void IndexToWorldImpl(const GridData& g, int cellIndex, int& x, int& y, int& z);
+// -----------------------------------------------------------------------------
+// Canonical coordinate API — single place for world ↔ resident ↔ physical index.
+// SetView may change origin + bias; callers must not re-derive index without these.
+// -----------------------------------------------------------------------------
+
+bool GridData::IsInResidentWindow(int wx, int wy, int wz) const {
+    if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) return false;
+    const int lx = wx - originX;
+    const int ly = wy - originY;
+    const int lz = wz - originZ;
+    return lx >= 0 && ly >= 0 && lz >= 0 && lx < sizeX && ly < sizeY && lz < sizeZ;
+}
+
+bool GridData::WorldToLocal(int wx, int wy, int wz, int& lx, int& ly, int& lz) const {
+    if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) return false;
+    lx = wx - originX;
+    ly = wy - originY;
+    lz = wz - originZ;
+    if (lx < 0 || ly < 0 || lz < 0 || lx >= sizeX || ly >= sizeY || lz >= sizeZ)
+        return false;
+    return true;
+}
 
 int GridData::LocalToPhysicalIndex(int lx, int ly, int lz) const {
     if (lx < 0 || ly < 0 || lz < 0 || lx >= sizeX || ly >= sizeY || lz >= sizeZ)
@@ -82,17 +103,52 @@ int GridData::LocalToPhysicalIndex(int lx, int ly, int lz) const {
     return px + sizeX * (ly + sizeY * pz);
 }
 
+bool GridData::WorldToCell(int wx, int wy, int wz, int& px, int& py, int& pz) const {
+    int lx, ly, lz;
+    if (!WorldToLocal(wx, wy, wz, lx, ly, lz)) return false;
+    px = PosModGrid(lx + biasX_, sizeX);
+    py = ly;
+    pz = PosModGrid(lz + biasZ_, sizeZ);
+    return true;
+}
+
+bool GridData::WorldToCell(int wx, int wy, int wz, int& px, int& py, int& pz, int& flatIndex) const {
+    if (!WorldToCell(wx, wy, wz, px, py, pz)) return false;
+    flatIndex = px + sizeX * (py + sizeY * pz);
+    return true;
+}
+
+void GridData::CellToWorld(int flatIndex, int& wx, int& wy, int& wz) const {
+    if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) {
+        wx = wy = wz = 0;
+        return;
+    }
+    // Layout: index = px + sizeX * (py + sizeY * pz)
+    int px = flatIndex % sizeX;
+    int t = flatIndex / sizeX;
+    int py = t % sizeY;
+    int pz = t / sizeY;
+    // Inverse of physical = PosMod(local + bias): local = PosMod(physical - bias)
+    int lx = PosModGrid(px - biasX_, sizeX);
+    int lz = PosModGrid(pz - biasZ_, sizeZ);
+    wx = lx + originX;
+    wy = py + originY;
+    wz = lz + originZ;
+}
+
 int GridData::CoordToIndex(int x, int y, int z) const {
-    int lx = x - originX;
-    int ly = y - originY;
-    int lz = z - originZ;
-    if (lx < 0 || ly < 0 || lz < 0 || lx >= sizeX || ly >= sizeY || lz >= sizeZ)
-        return -1;
-    return LocalToPhysicalIndex(lx, ly, lz);
+    int px, py, pz, flat;
+    if (!WorldToCell(x, y, z, px, py, pz, flat)) return -1;
+    return flat;
 }
 
 void GridData::IndexToWorld(int cellIndex, int& x, int& y, int& z) const {
-    IndexToWorldImpl(*this, cellIndex, x, y, z);
+    CellToWorld(cellIndex, x, y, z);
+}
+
+// Legacy internal helper — all call sites funnel through CellToWorld.
+static void IndexToWorldImpl(const GridData& g, int cellIndex, int& x, int& y, int& z) {
+    g.CellToWorld(cellIndex, x, y, z);
 }
 
 void GridData::EnsureColumnModifiedSize() {
@@ -656,19 +712,6 @@ bool GridData::OnLadder(const Vector& feet, const Vector& bodySize, const Vector
         }
     }
     return false;
-}
-
-static void IndexToWorldImpl(const GridData& g, int cellIndex, int& x, int& y, int& z) {
-    if (g.sizeX <= 0 || g.sizeY <= 0 || g.sizeZ <= 0) { x = y = z = 0; return; }
-    int px = cellIndex % g.sizeX;
-    int t = cellIndex / g.sizeX;
-    int ly = t % g.sizeY;
-    int pz = t / g.sizeY;
-    int lx = PosModGrid(px - g.BiasX(), g.sizeX);
-    int lz = PosModGrid(pz - g.BiasZ(), g.sizeZ);
-    x = lx + g.originX;
-    y = ly + g.originY;
-    z = lz + g.originZ;
 }
 
 void GridData::GetCellSelectionBox(int cellIndex, Vector& outMin, Vector& outMax) {

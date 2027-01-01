@@ -221,8 +221,10 @@ jobs:
           cp build/base-nodex.apk build/base-with-dex.apk
           (cd build/dex && zip -u ../base-with-dex.apk classes.dex)
 
-          # ---- Signing material (same logic as before; one keystore for all variants) ----
-          SIGN_SUFFIX="reimpl"
+          # ---- Signing material (one keystore for all variants) ----
+          # Final APK names match artifact names: ${APP_ID}-android-{x32|x64|universal}.apk
+          # Ephemeral CI keystore → …-debug.apk so release vs debug is obvious.
+          NAME_DEBUG_SUFFIX=""
           if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
             echo "Using repository keystore from secrets"
             KEYSTORE=build/release.keystore
@@ -230,7 +232,6 @@ jobs:
             KS_PASS="${ANDROID_KEYSTORE_PASSWORD}"
             KEY_PASS="${ANDROID_KEY_PASSWORD}"
             ALIAS="${ANDROID_KEY_ALIAS}"
-            SIGN_SUFFIX="reimpl"
           else
             echo "WARNING: ANDROID_KEYSTORE_BASE64 secret not set — generating ephemeral debug keystore"
             KEYSTORE=build/debug.keystore
@@ -240,8 +241,12 @@ jobs:
             KS_PASS=android
             KEY_PASS=android
             ALIAS=androiddebugkey
-            SIGN_SUFFIX="reimpl-debug"
+            NAME_DEBUG_SUFFIX="-debug"
           fi
+
+          # Intermediates stay under build/apk-work/ and are deleted after each variant.
+          rm -rf build/apk-work
+          mkdir -p build/apk-work
 
           sign_apk() {
             local aligned="$1"
@@ -286,9 +291,11 @@ jobs:
               return 1
             fi
 
-            local unsigned="build/unsigned-${variant}.apk"
-            local aligned="build/aligned-${variant}.apk"
-            local out="build/${APP_ID}-${SIGN_SUFFIX}-${variant}.apk"
+            local work="build/apk-work"
+            local unsigned="${work}/unsigned-${variant}.apk"
+            local aligned="${work}/aligned-${variant}.apk"
+            # Same stem as the Actions artifact name (no "reimpl" leftover).
+            local out="build/${APP_ID}-android-${variant}${NAME_DEBUG_SUFFIX}.apk"
 
             cp build/base-with-dex.apk "$unsigned"
             # zip -0 = store only (uncompressed) for .so
@@ -296,18 +303,24 @@ jobs:
 
             if ! unzip -l "$unsigned" | grep -qE "lib/.*/lib${NATIVE_LIB_NAME}\\.so"; then
               echo "WARN: variant=$variant APK missing native lib after zip"
+              rm -f "$unsigned" "$aligned"
               return 1
             fi
             if ! unzip -l "$unsigned" | grep -qE 'classes\.dex'; then
               echo "WARN: variant=$variant APK missing classes.dex"
+              rm -f "$unsigned" "$aligned"
               return 1
             fi
 
             $ZIPALIGN -f 4 "$unsigned" "$aligned"
             if ! sign_apk "$aligned" "$out"; then
               echo "WARN: signing failed for variant=$variant"
+              rm -f "$unsigned" "$aligned" "$out"
               return 1
             fi
+
+            # Drop packaging intermediates — only the signed installable APK remains.
+            rm -f "$unsigned" "$aligned"
 
             echo "OK: $out"
             ls -la "$out"
@@ -329,50 +342,56 @@ jobs:
             PACKED=$((PACKED + 1))
           fi
 
-          # Never leave the keystore in the workspace / artifact
+          # Never leave the keystore or intermediate APKs in the workspace
           rm -f "$KEYSTORE"
+          rm -rf build/apk-work
+          rm -f build/unsigned-*.apk build/aligned-*.apk 2>/dev/null || true
 
           echo "======== package summary ========"
           echo "Successful APK variants: $PACKED"
-          ls -la build/${APP_ID}-${SIGN_SUFFIX}-*.apk 2>/dev/null || true
+          ls -la build/${APP_ID}-android-*.apk 2>/dev/null || true
 
           # Expose for upload steps / final gate
           echo "packed_count=$PACKED" >> "$GITHUB_OUTPUT"
-          echo "sign_suffix=$SIGN_SUFFIX" >> "$GITHUB_OUTPUT"
           echo "app_id=$APP_ID" >> "$GITHUB_OUTPUT"
+          echo "name_debug_suffix=$NAME_DEBUG_SUFFIX" >> "$GITHUB_OUTPUT"
 
           if [ "$PACKED" -lt 1 ]; then
             echo "ERROR: no APK variants were packaged"
             exit 1
           fi
 
-      # Separate uploads so a missing variant does not fail the whole upload.
-      # Artifacts contain only .apk files (no loose .so).
+      # One artifact per variant = one signed APK (no unsigned/aligned leftovers).
+      # GitHub still wraps each download as a .zip; inside is a single cleanly named APK.
+      # Both release and -debug stems listed; only the one that exists is uploaded.
       - name: Upload x32 APK
         if: always() && steps.package.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.package.outputs.app_id || 'Kilopenblocks' }}-android-x32
+          name: ${{ steps.package.outputs.app_id || 'Kilopenblocks' }}-android-x32${{ steps.package.outputs.name_debug_suffix || '' }}
           path: |
-            **/build/*-x32.apk
+            **/build/${{ steps.package.outputs.app_id || 'Kilopenblocks' }}-android-x32.apk
+            **/build/${{ steps.package.outputs.app_id || 'Kilopenblocks' }}-android-x32-debug.apk
           if-no-files-found: ignore
 
       - name: Upload x64 APK
         if: always() && steps.package.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.package.outputs.app_id || 'Kilopenblocks' }}-android-x64
+          name: ${{ steps.package.outputs.app_id || 'Kilopenblocks' }}-android-x64${{ steps.package.outputs.name_debug_suffix || '' }}
           path: |
-            **/build/*-x64.apk
+            **/build/${{ steps.package.outputs.app_id || 'Kilopenblocks' }}-android-x64.apk
+            **/build/${{ steps.package.outputs.app_id || 'Kilopenblocks' }}-android-x64-debug.apk
           if-no-files-found: ignore
 
       - name: Upload universal APK
         if: always() && steps.package.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.package.outputs.app_id || 'Kilopenblocks' }}-android-universal
+          name: ${{ steps.package.outputs.app_id || 'Kilopenblocks' }}-android-universal${{ steps.package.outputs.name_debug_suffix || '' }}
           path: |
-            **/build/*-universal.apk
+            **/build/${{ steps.package.outputs.app_id || 'Kilopenblocks' }}-android-universal.apk
+            **/build/${{ steps.package.outputs.app_id || 'Kilopenblocks' }}-android-universal-debug.apk
           if-no-files-found: ignore
 
       - name: Fail if nothing was packaged
@@ -382,11 +401,25 @@ jobs:
           ROOT=$(pwd)
           if [ -d ExplorationLite_RE ]; then ROOT=$ROOT/ExplorationLite_RE; fi
           cd "$ROOT"
-          count=$(ls build/*-x32.apk build/*-x64.apk build/*-universal.apk 2>/dev/null | wc -l || true)
-          echo "Found $count APK artifact(s) on disk"
-          ls -la build/*.apk 2>/dev/null || true
+          APP_ID="${{ steps.package.outputs.app_id || 'Kilopenblocks' }}"
+          DBG="${{ steps.package.outputs.name_debug_suffix || '' }}"
+          count=0
+          for v in x32 x64 universal; do
+            f="build/${APP_ID}-android-${v}${DBG}.apk"
+            if [ -f "$f" ]; then
+              count=$((count + 1))
+              ls -la "$f"
+            fi
+          done
+          echo "Found $count final APK(s) on disk"
+          # Refuse leftovers that used to pollute artifacts
+          if ls build/unsigned-*.apk build/aligned-*.apk 2>/dev/null | grep -q .; then
+            echo "ERROR: intermediate unsigned/aligned APKs still present:"
+            ls -la build/unsigned-*.apk build/aligned-*.apk 2>/dev/null || true
+            exit 1
+          fi
           if [ "${{ steps.package.outputs.packed_count || '0' }}" = "0" ] && [ "$count" -lt 1 ]; then
             echo "ERROR: no APK was produced — failing the job"
             exit 1
           fi
-          echo "At least one APK is available — job OK"
+          echo "At least one signed APK is available — job OK"

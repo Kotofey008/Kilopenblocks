@@ -8,16 +8,24 @@
 ## CI APK variants
 
 GitHub Actions (`.github/workflows/android.yml`) builds native libs **per ABI**
-(best-effort) and packages up to three signed APKs:
+(best-effort) and packages up to three **signed** APKs. Intermediates
+(`unsigned-*.apk`, `aligned-*.apk`) are deleted after signing and are **not**
+uploaded.
 
-| Artifact | ABIs included (when built) |
-|----------|----------------------------|
-| `*-android-x32` | `armeabi-v7a`, `armeabi` (if NDK supports), `x86` |
-| `*-android-x64` | `arm64-v8a`, `x86_64` |
-| `*-android-universal` | all of the above that succeeded |
+| Artifact name | File inside (after download unzip) | ABIs (when built) |
+|---------------|--------------------------------------|-------------------|
+| `Kilopenblocks-android-x32` | `Kilopenblocks-android-x32.apk` | `armeabi-v7a`, `armeabi` (if NDK supports), `x86` |
+| `Kilopenblocks-android-x64` | `Kilopenblocks-android-x64.apk` | `arm64-v8a`, `x86_64` |
+| `Kilopenblocks-android-universal` | `Kilopenblocks-android-universal.apk` | all of the above that succeeded |
 
-Each artifact is **APK only** (no loose `.so`). If one variant fails, the others
-are still uploaded; the job fails only when **no** APK was produced.
+With an ephemeral CI debug keystore the stem gains `-debug`
+(e.g. `Kilopenblocks-android-x64-debug.apk`). `APP_ID` from workflow inputs
+replaces the `Kilopenblocks` prefix.
+
+GitHub Actions always wraps each artifact in a zip for download; each zip
+contains **one** installable APK only (no loose `.so`, no packaging leftovers).
+If one variant fails, the others are still uploaded; the job fails only when
+**no** APK was produced.
 
 Signing is unchanged (repo keystore secrets, or ephemeral debug keystore).
 
@@ -78,7 +86,7 @@ cd ../..
 
 # 4. Align + sign
 zipalign -f 4 build/unsigned.apk build/aligned.apk
-apksigner sign --ks your.keystore --out Kilopenblocks-reimpl.apk build/aligned.apk
+apksigner sign --ks your.keystore --out Kilopenblocks-android-universal.apk build/aligned.apk
 ```
 
 ## GitHub Actions

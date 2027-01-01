@@ -474,11 +474,66 @@ public:
     bool IsLavaFluidCell(int x, int y, int z) const;
 
     void InitDimensionsFromWorldBounds();
+
+    // =========================================================================
+    // Canonical resident-window coordinate API (step toward kiloblocks ring)
+    //
+    // Contract (all world access for cells in RAM must go through these):
+    //   • Resident window = [originX, originX+sizeX) × [originY, originY+sizeY)
+    //                       × [originZ, originZ+sizeZ) in WORLD coordinates.
+    //   • Physical storage may be rotated by biasX_/biasZ_ (PosMod ring).
+    //   • Outside the window → WorldTo* fails / CoordToIndex returns -1.
+    //   • Do NOT compute flat indices as (x-origin)+sizeX*((y-originY)+…)
+    //     without bias — that breaks after SetView ring shifts.
+    //
+    // Naming:
+    //   WorldToCell / CellToWorld  — kiloblocks-aligned
+    //   CoordToIndex / IndexToWorld — existing RE names (thin wrappers)
+    // =========================================================================
+
+    /** True if world cell lies inside the current resident window. */
+    bool IsInResidentWindow(int wx, int wy, int wz) const;
+
+    /**
+     * World → window-local coordinates (lx,ly,lz) in [0, size).
+     * Does not apply bias. False if outside the resident window.
+     */
+    bool WorldToLocal(int wx, int wy, int wz, int& lx, int& ly, int& lz) const;
+
+    /**
+     * World → physical cell coordinates in the storage arrays (after bias PosMod).
+     * py == ly (Y is not ring-mapped). False if outside the resident window.
+     * Matches kiloblocks GridData::WorldToCell.
+     */
+    bool WorldToCell(int wx, int wy, int wz, int& px, int& py, int& pz) const;
+
+    /**
+     * World → physical coords + flat index into cellTypes/cellStates.
+     * flatIndex = px + sizeX * (py + sizeY * pz). False if outside window.
+     */
+    bool WorldToCell(int wx, int wy, int wz, int& px, int& py, int& pz, int& flatIndex) const;
+
+    /**
+     * Physical flat index → world coordinates (inverse of WorldToCell).
+     * Matches kiloblocks cell→world via PosMod inverse of bias.
+     */
+    void CellToWorld(int flatIndex, int& wx, int& wy, int& wz) const;
+
+    /**
+     * World → flat storage index, or -1 if outside resident window.
+     * Preferred for Get/Set paths; equivalent to WorldToCell(..., flatIndex).
+     */
     int CoordToIndex(int x, int y, int z) const;
-    // Physical cell index → world (ring-aware inverse of CoordToIndex).
+
+    /** Same as CellToWorld (existing call sites). */
     void IndexToWorld(int cellIndex, int& x, int& y, int& z) const;
-    // Window-local → physical (applies bias). lx,lz in [0,size).
+
+    /**
+     * Window-local (lx,ly,lz) in [0,size) → flat physical index (applies bias).
+     * Returns -1 if local coords are out of range.
+     */
     int LocalToPhysicalIndex(int lx, int ly, int lz) const;
+
     int BiasX() const { return biasX_; }
     int BiasZ() const { return biasZ_; }
 
