@@ -18,7 +18,7 @@ Not a line-for-line binary clone everywhere — several systems are binary-align
 |------|--------|
 | Core loop (android_main → GLApplication → Game) | Done |
 | World gen + trees | Done (binary-aligned TreeBuilder) |
-| Streaming / draw distance | Done (linear window; ring bias tried then reverted) |
+| Streaming / draw distance | Done (resident window + bias; canonical WorldToCell/CellToWorld API 2027-01-01) |
 | Meshing (BMT models, water, leaves) | Done (major cases) |
 | Lighting (sky + block, materials opacity) | Done (2026-12-16: L>0 additive LUT fix) |
 | Liquids (water/lava sim + anim) | Done (rewritten from binary + 2.0 cross-check) |
@@ -77,7 +77,7 @@ Not a line-for-line binary clone everywhere — several systems are binary-align
 
 ## Known limitations / open
 
-- **Chunk ring / PosMod** (kiloblocks-style modular window) was attempted for lag, then **reverted** — broke `IndexToWorld` / collision outside the spawn window. Linear memmove `SetView` remains; true ring needs inverse index everywhere.
+- **Chunk ring / PosMod**: resident window uses origin + bias PosMod; canonical `WorldToCell`/`CellToWorld`/`CoordToIndex` (2027-01-01). Resize/Store no longer use bare linear index (bias-aware). Full kiloblocks `ChunkColumn` meta + SetWindow still open; `PROGRESS` “linear memmove only” is outdated.
 - **Legacy `armeabi`**: not in NDK r25c; CI attempts and skips. x32 APK uses `armeabi-v7a` + `x86`.
 - **Binary parity gaps** (low priority unless gameplay breaks): some NeedFace jump-table edge cases, full column-map comments in older RE notes, rare BMT geometry edge cases, Lite upsell/`market://` flow not productized.
 - **Desktop**: no first-class Win32/Linux host target in this tree (Android-first).

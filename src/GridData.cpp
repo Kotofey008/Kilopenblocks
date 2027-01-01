@@ -314,9 +314,8 @@ void GridData::SetCell(int x, int y, int z, unsigned char type, unsigned short s
         meshesDirty_ = true;
         // Track EXP1 column dirty so SetView can skip saves for untouched strips
         if (streamingWorld_ && sizeX > 0) {
-            int lxc = x - originX;
-            int lzc = z - originZ;
-            if (lxc >= 0 && lzc >= 0 && lxc < sizeX && lzc < sizeZ)
+            int lxc, lyc, lzc;
+            if (WorldToLocal(x, y, z, lxc, lyc, lzc))
                 MarkColumnModified(lxc >> 4, lzc >> 4);
         }
 
@@ -1294,6 +1293,7 @@ bool GridData::Resize(int minX, int minY, int minZ, int maxX, int maxY, int maxZ
 
     int ox = originX, oy = originY, oz = originZ;
     int oldSX = sizeX, oldSY = sizeY, oldSZ = sizeZ;
+    int oldBiasX = biasX_, oldBiasZ = biasZ_;
     std::vector<unsigned char> oldTypes = cellTypes;
     std::vector<unsigned short> oldStates = cellStates;
 
@@ -1319,8 +1319,11 @@ bool GridData::Resize(int minX, int minY, int minZ, int maxX, int maxY, int maxZ
     size_t n = (size_t)sizeX * (size_t)sizeY * (size_t)sizeZ;
     cellTypes.assign(n, 0);
     cellStates.assign(n, 0);
+    // Fresh buffers use identity ring mapping.
+    biasX_ = 0;
+    biasZ_ = 0;
 
-    // Copy overlapping volume from previous storage (Store snapshot preferred when present)
+    // Copy overlap via coordinate API — never bare (x-origin)+sizeX*… (ignores bias).
     const std::vector<unsigned char>* srcT = storeTypes_.empty() ? &oldTypes : &storeTypes_;
     const std::vector<unsigned short>* srcS = storeStates_.empty() ? &oldStates : &storeStates_;
     int srcOX = storeTypes_.empty() ? ox : storeOriginX_;
@@ -1329,6 +1332,16 @@ bool GridData::Resize(int minX, int minY, int minZ, int maxX, int maxY, int maxZ
     int srcSX = storeTypes_.empty() ? oldSX : storeSizeX_;
     int srcSY = storeTypes_.empty() ? oldSY : storeSizeY_;
     int srcSZ = storeTypes_.empty() ? oldSZ : storeSizeZ_;
+    int srcBX = storeTypes_.empty() ? oldBiasX : storeBiasX_;
+    int srcBZ = storeTypes_.empty() ? oldBiasZ : storeBiasZ_;
+    auto srcPhysicalIndex = [&](int wx, int wy, int wz) -> int {
+        int lx = wx - srcOX, ly = wy - srcOY, lz = wz - srcOZ;
+        if (lx < 0 || ly < 0 || lz < 0 || lx >= srcSX || ly >= srcSY || lz >= srcSZ)
+            return -1;
+        int px = PosModGrid(lx + srcBX, srcSX);
+        int pz = PosModGrid(lz + srcBZ, srcSZ);
+        return px + srcSX * (ly + srcSY * pz);
+    };
     if (!srcT->empty() && srcSX > 0 && srcSY > 0 && srcSZ > 0) {
         int x0 = std::max(originX, srcOX);
         int y0 = std::max(originY, srcOY);
@@ -1339,11 +1352,13 @@ bool GridData::Resize(int minX, int minY, int minZ, int maxX, int maxY, int maxZ
         for (int z = z0; z < z1; ++z)
         for (int y = y0; y < y1; ++y)
         for (int x = x0; x < x1; ++x) {
-            size_t si = (size_t)(x - srcOX) + (size_t)srcSX * ((size_t)(y - srcOY) + (size_t)srcSY * (size_t)(z - srcOZ));
-            size_t di = (size_t)(x - originX) + (size_t)sizeX * ((size_t)(y - originY) + (size_t)sizeY * (size_t)(z - originZ));
-            if (si < srcT->size() && di < cellTypes.size()) {
-                cellTypes[di] = (*srcT)[si];
-                if (si < srcS->size()) cellStates[di] = (*srcS)[si];
+            int si = srcPhysicalIndex(x, y, z);
+            int di = CoordToIndex(x, y, z);
+            if (si < 0 || di < 0) continue;
+            if ((size_t)si < srcT->size() && (size_t)di < cellTypes.size()) {
+                cellTypes[(size_t)di] = (*srcT)[(size_t)si];
+                if ((size_t)si < srcS->size())
+                    cellStates[(size_t)di] = (*srcS)[(size_t)si];
             }
         }
     }
@@ -1368,6 +1383,8 @@ void GridData::Store() {
     storeSizeX_ = sizeX;
     storeSizeY_ = sizeY;
     storeSizeZ_ = sizeZ;
+    storeBiasX_ = biasX_;
+    storeBiasZ_ = biasZ_;
 }
 
 // GridData::Restore @ 0xa4d50 — re-materialize near player from stored snapshot
@@ -1379,6 +1396,9 @@ void GridData::Restore(const Vector& /*playerPos*/) {
         storeOriginX_ == originX && storeOriginY_ == originY && storeOriginZ_ == originZ) {
         cellTypes = storeTypes_;
         cellStates = storeStates_;
+        // Physical layout matches snapshot only with the same bias.
+        biasX_ = storeBiasX_;
+        biasZ_ = storeBiasZ_;
     }
     meshesDirty_ = true;
 }

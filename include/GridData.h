@@ -354,6 +354,8 @@ public:
     std::vector<unsigned short> storeStates_;
     int storeOriginX_ = 0, storeOriginY_ = 0, storeOriginZ_ = 0;
     int storeSizeX_ = 0, storeSizeY_ = 0, storeSizeZ_ = 0;
+    // Bias at Store() — physical layout of storeTypes_/storeStates_.
+    int storeBiasX_ = 0, storeBiasZ_ = 0;
 
     // Binary region array at GridData+0x80, stride 0xa4, indexed by XZ only.
     // SetCell writes region[rx,rz]+0x1f = 1; Region::Update clears after AddMesh.
@@ -483,8 +485,10 @@ public:
     //                       × [originZ, originZ+sizeZ) in WORLD coordinates.
     //   • Physical storage may be rotated by biasX_/biasZ_ (PosMod ring).
     //   • Outside the window → WorldTo* fails / CoordToIndex returns -1.
-    //   • Do NOT compute flat indices as (x-origin)+sizeX*((y-originY)+…)
-    //     without bias — that breaks after SetView ring shifts.
+    //   • FORBIDDEN for world cells: flat = (x-originX) + sizeX*((y-originY)+…)
+    //     without bias — that is the classic post-SetView collision/mesh bug.
+    //   • Allowed: CoordToIndex / WorldToCell / LocalToPhysicalIndex / CellToWorld,
+    //     or iteration already in physical (px,pz) space after WorldToCell.
     //
     // Naming:
     //   WorldToCell / CellToWorld  — kiloblocks-aligned
