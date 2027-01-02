@@ -315,6 +315,9 @@ public:
     bool IsColumnHiddenWorld(int worldX, int worldZ) const;
     uint8_t GetColumnHidden(int rx, int rz) const;
     void ProcessColumnVisibility(float dirX, float dirZ);
+    // World key of physical column slot (ring); safe for Game/GL
+    int ColumnWorldX(int rx, int rz) const;
+    int ColumnWorldZ(int rx, int rz) const;
 
     // Bounds (from scene Globals)
     Vector worldMin{-576.f, -64.f, -576.f};
@@ -683,23 +686,4 @@ private:
     bool IsColumnPending(int rx, int rz) const;
     void ClearColumnCells(int rx, int rz); // zero 16×Y×16 physical cells
     // Prefer meta.world when assigned; else origin + rx*16 (legacy).
-    int ColumnWorldX(int rx, int rz) const;
-    int ColumnWorldZ(int rx, int rz) const;
-
-    // Ring edge limits (physical cell indices) — kiloblocks rowLimits_/colLimits_
-    void InitRowColLimits();
-    void SetRowLimits(int ringZ, int minX, int maxX);
-
-    ColumnGenFn streamGenFn_ = nullptr;
-    void* streamGenUser_ = nullptr;
-
-    // View / hide state (kiloblocks viewX_/viewZ_/drawDistance_/showQueue_)
-    int viewX_ = 0x7fffffff;
-    int viewZ_ = 0x7fffffff;
-    int drawDistance_ = 64;
-    std::vector<uint8_t> rowLimits_; // sizeZ*2: minX,maxX per ring z cell
-    std::vector<uint8_t> colLimits_; // sizeX*2: minZ,maxZ per ring x cell
-    std::vector<std::pair<int, int>> showQueue_; // physical (rx,rz) to reveal
-    size_t showHead_ = 0;
-    bool IsHiddenPhysical(int rx, int rz) const;
-};
+    

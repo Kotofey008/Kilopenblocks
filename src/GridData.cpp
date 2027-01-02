@@ -122,8 +122,56 @@ void GridData::SetRowLimits(int ringZ, int minX, int maxX) {
     rowLimits_[(size_t)ringZ * 2 + 1] = (uint8_t)maxX;
 }
 
+unsigned GridData::UpdateBorderVariables(int rx, int rz) {
+    // kiloblocks GridData::UpdateBorderVariables — expand row/col limits when a
+    // physical column is present so interior columns leave IsHidden edge state.
+    // Returns neighbour flags: 1=+X, 8=-X, 4=+Z, 0x20=-Z (for light seam).
+    const int rxCount = sizeX > 0 ? (sizeX + 15) / 16 : 0;
+    const int rzCount = sizeZ > 0 ? (sizeZ + 15) / 16 : 0;
+    if (rx < 0 || rz < 0 || rx >= rxCount || rz >= rzCount) return 0;
+    if (rowLimits_.size() < (size_t)sizeZ * 2 || colLimits_.size() < (size_t)sizeX * 2)
+        return 0;
+
+    const int x0 = rx * 16, z0 = rz * 16, x1 = x0 + 15, z1 = z0 + 15;
+    const int rowMin = rowLimits_[(size_t)z0 * 2] == 0xff ? x0 : rowLimits_[(size_t)z0 * 2];
+    const int rowMax = rowLimits_[(size_t)z0 * 2 + 1] == 0xff ? x1 : rowLimits_[(size_t)z0 * 2 + 1];
+    const int colMin = colLimits_[(size_t)x0 * 2] == 0xff ? z0 : colLimits_[(size_t)x0 * 2];
+    const int colMax = colLimits_[(size_t)x0 * 2 + 1] == 0xff ? z1 : colLimits_[(size_t)x0 * 2 + 1];
+
+    int wRowMin = WorldXFromRing(rowMin), wRowMax = WorldXFromRing(rowMax);
+    int wColMin = WorldZFromRing(colMin), wColMax = WorldZFromRing(colMax);
+    unsigned flags = 0;
+    if (wRowMin - 16 == WorldXFromRing(x0)) {
+        flags = 1;
+        wRowMin -= 16;
+    } else if (wRowMax + 16 == WorldXFromRing(x1)) {
+        wRowMax += 16;
+        flags = 8;
+    }
+    if (wColMin - 16 == WorldZFromRing(z0)) {
+        flags |= 4;
+        wColMin = WorldZFromRing(z0);
+    } else if (wColMax + 16 == WorldZFromRing(z1)) {
+        flags |= 0x20;
+        wColMax += 16;
+    }
+    const int newRowMin = PosModGrid(wRowMin, sizeX);
+    const int newRowMax = PosModGrid(wRowMax, sizeX);
+    const int newColMin = PosModGrid(wColMin, sizeZ);
+    const int newColMax = PosModGrid(wColMax, sizeZ);
+    for (int i = 0; i < 16; ++i) {
+        SetRowLimits(z0 + i, newRowMin, newRowMax);
+        if ((size_t)(x0 + i) * 2 + 1 < colLimits_.size()) {
+            colLimits_[(size_t)(x0 + i) * 2] = (uint8_t)newColMin;
+            colLimits_[(size_t)(x0 + i) * 2 + 1] = (uint8_t)newColMax;
+        }
+    }
+    return flags;
+}
+
 void GridData::InitRowColLimits() {
-    // kiloblocks Restore after SetWindow: full ring span for active window
+    // Default after SetWindow: full ring span (kiloblocks Restore).
+    // SetView overwrites with 0xff and expands via UpdateBorderVariables per column.
     if (sizeX <= 0 || sizeZ <= 0) {
         rowLimits_.clear();
         colLimits_.clear();
@@ -160,26 +208,33 @@ bool GridData::IsHiddenPhysical(int rx, int rz) const {
         const int colMax = colLimits_[(size_t)x0 * 2 + 1];
         if (rowMin == 0xff || rowMax == 0xff || colMin == 0xff || colMax == 0xff)
             return true;
-        // Outer physical ring edge of the resident window is treated as
-        // "border" (kiloblocks hides until limits expand via UpdateBorderVariables).
-        // For a fully filled window this would hide the entire rim always —
-        // ONLY apply when that edge cell is outside the window AABB in world.
-        // Skip strict edge-hide when limits still equal full ring (post-Init).
-        const bool limitsFull =
-            rowMin == ringX0_ && rowMax == ringX1_ &&
-            colMin == ringZ0_ && colMax == ringZ1_;
-        if (!limitsFull) {
-            if (rowMin == x0 && ringX0_ == x0) return true;
-            if (rowMax == x0 + 15 && ringX1_ == x0 + 15) return true;
-            if (colMin == z0 && ringZ0_ == z0) return true;
-            if (colMax == z0 + 15 && ringZ1_ == z0 + 15) return true;
-        }
+        // Outer rim of resident window is hidden unless window sits on logical
+        // world edge (kiloblocks winX0_==worldMinX_ exception). UpdateBorderVariables
+        // expands limits so interior columns leave the "min==x0" / "max==x0+15" case.
+        const int worldMinX = logicalMinX_;
+        const int worldMaxX = logicalMaxX_;
+        const int worldMinZ = logicalMinZ_;
+        const int worldMaxZ = logicalMaxZ_;
+        if (rowMin == x0 && !(ringX0_ == x0 && originX == worldMinX)) return true;
+        if (rowMax == x0 + 15 && !(ringX1_ == x0 + 15 && originX + sizeX == worldMaxX)) return true;
+        if (colMin == z0 && !(ringZ0_ == z0 && originZ == worldMinZ)) return true;
+        if (colMax == z0 + 15 && !(ringZ1_ == z0 + 15 && originZ + sizeZ == worldMaxZ)) return true;
     }
 
     if (viewX_ == 0x7fffffff || viewZ_ == 0x7fffffff) return false;
     const int dd = drawDistance_ > 0 ? drawDistance_ : viewDistanceCells_;
-    if (std::abs(viewX_ - c.worldX - 8) >= dd) return true;
-    if (dd <= std::abs(viewZ_ - c.worldZ - 8)) return true;
+    // Clamp view against logical world (kiloblocks)
+    int vx = viewX_, vz = viewZ_;
+    if (logicalMaxX_ > logicalMinX_) {
+        if (vx < logicalMinX_) vx = logicalMinX_;
+        if (vx > logicalMaxX_) vx = logicalMaxX_;
+    }
+    if (logicalMaxZ_ > logicalMinZ_) {
+        if (vz < logicalMinZ_) vz = logicalMinZ_;
+        if (vz > logicalMaxZ_) vz = logicalMaxZ_;
+    }
+    if (std::abs(vx - c.worldX - 8) >= dd) return true;
+    if (dd <= std::abs(vz - c.worldZ - 8)) return true;
     return false;
 }
 
@@ -5039,27 +5094,27 @@ void GridData::MarkColumnAndNeighborsDirty(int worldX, int worldZ) {
 
 int GridData::FillMissingResidentColumns(bool saveToStorage) {
     if (!streamGenFn_ || sizeX < 16 || sizeZ < 16 || sizeY <= 0) return 0;
-    const int rxCount = sizeX / 16;
-    const int rzCount = sizeZ / 16;
     EnsureColumnsSize();
     int filled = 0;
     SetBatchFlag(1);
-    for (int rz = 0; rz < rzCount; ++rz) {
-        for (int rx = 0; rx < rxCount; ++rx) {
-            // Stamp if empty (AllocateResident already set keys; keep defensive).
-            if (ColumnAt(rx, rz).worldX == 0x7fffffff) {
-                ChunkColumn& c = ColumnAt(rx, rz);
-                c.worldX = originX + rx * 16;
-                c.worldZ = originZ + rz * 16;
+    // Iterate WORLD columns covering the resident window (same as StampColumnWorldCoords).
+    // Never treat physical rx as "window index" — ring slot ≠ origin+rx*16.
+    for (int wz = originZ; wz < originZ + sizeZ; wz += 16) {
+        for (int wx = originX; wx < originX + sizeX; wx += 16) {
+            const int rx = WorldToColumnRx(wx);
+            const int rz = WorldToColumnRz(wz);
+            ChunkColumn& c = ColumnAt(rx, rz);
+            // Stamp this window column into the physical slot (ring-correct).
+            if (c.worldX != wx || c.worldZ != wz) {
+                c.worldX = wx;
+                c.worldZ = wz;
             }
-            const int wx = ColumnWorldX(rx, rz);
-            const int wz = ColumnWorldZ(rx, rz);
             if (logicalMaxX_ > logicalMinX_) {
                 if (wx < logicalMinX_ || wx >= logicalMaxX_ ||
                     wz < logicalMinZ_ || wz >= logicalMaxZ_)
                     continue;
             }
-            ColumnAt(rx, rz).pending = false;
+            c.pending = false;
             // Prefer disk when present, but all-air objects (saved from a
             // still-pending stream strip) must be regenerated.
             if (storage_)
@@ -5079,12 +5134,14 @@ int GridData::FillMissingResidentColumns(bool saveToStorage) {
             }
             if (anySolid) {
                 SyncHierarchyColumn(rx, rz);
+                UpdateBorderVariables(rx, rz);
                 continue;
             }
             streamGenFn_(streamGenUser_, *this, wx, wz, wx + 16, wz + 16);
             if (saveToStorage && storage_)
                 SaveColumn(rx, rz);
             SyncHierarchyColumn(rx, rz);
+            UpdateBorderVariables(rx, rz);
             MarkColumnAndNeighborsDirty(wx, wz);
             ++filled;
         }
@@ -5156,6 +5213,15 @@ int GridData::ProcessStreaming(int budget, float dirX, float dirZ) {
             }
             SetColumnPending(rx, rz, false);
             {
+                // Expand limits then re-evaluate hidden (kiloblocks InitRegions path)
+                unsigned flags = UpdateBorderVariables(rx, rz);
+                (void)flags;
+                // Neighbour light/mesh seams when border expanded (UpdateNewInside analogue)
+                const int wx = pc.worldX, wz = pc.worldZ;
+                if (flags & 1) MarkRegionDirty(wx + 16, 0, wz);
+                if (flags & 8) MarkRegionDirty(wx - 16, 0, wz);
+                if (flags & 4) MarkRegionDirty(wx, 0, wz + 16);
+                if (flags & 0x20) MarkRegionDirty(wx, 0, wz - 16);
                 ChunkColumn& col = ColumnAt(rx, rz);
                 col.hidden = IsHiddenPhysical(rx, rz) ? 1 : 0;
             }
@@ -5275,6 +5341,9 @@ bool GridData::SetView(float worldX, float worldZ, float dirX, float dirZ) {
 
     // 2) SetWindow — origin/base/ring/bias (no cell memmove).
     SetWindow(newOx, newOz);
+    // kiloblocks SetView: wipe limits to 0xff; re-expand as overlap/enter columns settle
+    if (!rowLimits_.empty()) std::fill(rowLimits_.begin(), rowLimits_.end(), (uint8_t)0xff);
+    if (!colLimits_.empty()) std::fill(colLimits_.begin(), colLimits_.end(), (uint8_t)0xff);
     const bool hasOverlap = (std::abs(dColX) < rxCount && std::abs(dColZ) < rzCount);
 
     // 3) Keep overlap meta; queue enter columns at physical PosMod slots.
@@ -5287,8 +5356,8 @@ bool GridData::SetView(float worldX, float worldZ, float dirX, float dirZ) {
             const bool wasInOld = (wx >= oldOx && wx < oldX1 && wz >= oldOz && wz < oldZ1);
             if (wasInOld && col.worldX == wx && col.worldZ == wz) {
                 col.pending = false;
-                // Keep shown if still in range; hide if past drawDistance after shift
-                col.hidden = IsHiddenPhysical(rx, rz) ? (uint8_t)1 : col.hidden;
+                UpdateBorderVariables(rx, rz);
+                col.hidden = IsHiddenPhysical(rx, rz) ? (uint8_t)1 : (uint8_t)0;
                 continue; // overlap — cells already in physical slot
             }
             // Entering (or stale slot): clear + load/gen

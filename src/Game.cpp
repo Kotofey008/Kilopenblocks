@@ -1010,8 +1010,8 @@ void Game::Play(int slot, bool forceNew) {
                 int rzCount = (grid_.sizeZ + 15) / 16;
                 for (int rz = 0; rz < rzCount; ++rz)
                     for (int rx = 0; rx < rxCount; ++rx)
-                        grid_.MarkColumnAndNeighborsDirty(grid_.originX + rx * 16,
-                                                          grid_.originZ + rz * 16);
+                        grid_.MarkColumnAndNeighborsDirty(grid_.ColumnWorldX(rx, rz),
+                                                          grid_.ColumnWorldZ(rx, rz));
             }
             SpawnPlayer();
             if (headerLoaded_ && (header_.flags & 1))
@@ -1142,10 +1142,9 @@ void Game::Play(int slot, bool forceNew) {
     {
         int rxCount = (grid_.sizeX + 15) / 16;
         int rzCount = (grid_.sizeZ + 15) / 16;
-        for (int rz = 0; rz < rzCount; ++rz)
-            for (int rx = 0; rx < rxCount; ++rx)
-                grid_.MarkColumnAndNeighborsDirty(grid_.originX + rx * 16,
-                                                  grid_.originZ + rz * 16);
+        for (int wz = grid_.originZ; wz < grid_.originZ + grid_.sizeZ; wz += 16)
+            for (int wx = grid_.originX; wx < grid_.originX + grid_.sizeX; wx += 16)
+                grid_.MarkColumnAndNeighborsDirty(wx, wz);
     }
 
     if (grid_.OpenStorage(savePath, true)) {
