@@ -1021,11 +1021,13 @@ void Game::Play(int slot, bool forceNew) {
             // unloaded/empty columns until the first SetView shift.
             if (player_) {
                 Vector pp = player_->GetPosition();
+                Vector look = player_->GetLookDirection();
                 if (grid_.IsStreamingWorld()) {
-                    grid_.SetView(pp.x, pp.z);
+                    grid_.SetView(pp.x, pp.z, look.x, look.z);
                     while (grid_.HasPendingStreaming())
-                        grid_.ProcessStreaming(1);
+                        grid_.ProcessStreaming(1, look.x, look.z);
                     grid_.FillMissingResidentColumns(true);
+                    grid_.ProcessColumnVisibility(look.x, look.z);
                 }
             }
             state_ = GameState::Playing;
@@ -1161,10 +1163,12 @@ void Game::Play(int slot, bool forceNew) {
     // New world: centre window on spawn and fill any void columns (same as load path).
     if (player_) {
         Vector pp = player_->GetPosition();
+        Vector look = player_->GetLookDirection();
         if (grid_.IsStreamingWorld()) {
-            grid_.SetView(pp.x, pp.z);
+            grid_.SetView(pp.x, pp.z, look.x, look.z);
             while (grid_.HasPendingStreaming())
-                grid_.ProcessStreaming(1);
+                grid_.ProcessStreaming(1, look.x, look.z);
+            grid_.ProcessColumnVisibility(look.x, look.z);
         }
         grid_.FillMissingResidentColumns(true);
     }
@@ -1268,10 +1272,10 @@ void Game::Update(float frameDt) {
             // Stream window with player (binary ProcessChunk / SetView)
             if (grid_.IsStreamingWorld()) {
                 const Vector& pp = player_->GetPosition();
-                grid_.SetView(pp.x, pp.z);
-                // Drain 1–2 columns/frame (kiloblocks ProcessChunk) to avoid hitch
-                if (grid_.HasPendingStreaming())
-                    grid_.ProcessStreaming(1);
+                Vector look = player_->GetLookDirection();
+                grid_.SetView(pp.x, pp.z, look.x, look.z);
+                // Drain 1 column/frame + visibility (kiloblocks ProcessChunk)
+                grid_.ProcessStreaming(1, look.x, look.z);
             }
             crosshairHit_ = player_->GetHitTrace();
         } else {

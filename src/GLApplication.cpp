@@ -395,6 +395,12 @@ void GLApplication::EnsureRegionMeshes() {
         for (int i = 0; i < nRebuild; ++i) {
             const int ox = dirtyOx[i];
             const int oz = dirtyOz[i];
+            // kiloblocks: no mesh while column.hidden==1 (queued/pending/out of DD)
+            if (grid.IsColumnHiddenWorld(ox, oz) &&
+                grid.GetColumnHidden(grid.WorldToColumnRx(ox), grid.WorldToColumnRz(oz)) == 1) {
+                grid.ClearRegionDirtyAt(ox, oz);
+                continue;
+            }
             // Rebuild existing Y-slabs in band (or all if place-scale dirty set).
             for (size_t mi = 0; mi < regionMeshes_.size(); ++mi) {
                 if (regionMeshes_[mi].ox != ox || regionMeshes_[mi].oz != oz)
@@ -579,9 +585,17 @@ void GLApplication::RenderWorld() {
     // Binary GridData::Draw → DrawMeshes(layer) per MBI:
     //   0 opaque, 1 cutout AlphaFunc(GEQUAL,0.5), 2 translucent blend,
     //   3–4 water, 5–6 lava. NeedFace/BH geometry unchanged — only layer routing.
+    GridData& gridDraw = game_.GetGrid();
     auto drawLayer = [&](int layer) {
         for (auto& rm : regionMeshes_) {
             if (!rm.valid || rm.layers[layer].IndexCount() <= 0) continue;
+            // kiloblocks: skip mesh while column.hidden == 1 (queued/pending/out of DD)
+            {
+                const int prx = gridDraw.WorldToColumnRx(rm.ox);
+                const int prz = gridDraw.WorldToColumnRz(rm.oz);
+                if (gridDraw.GetColumnHidden(prx, prz) == 1)
+                    continue;
+            }
             DrawPrimitive(GL_TRIANGLES,
                           rm.layers[layer].Vertices().data(),
                           rm.layers[layer].Indices().data(),

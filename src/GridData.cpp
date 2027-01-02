@@ -113,6 +113,150 @@ void GridData::SetWindow(int x0, int z0) {
     } else {
         baseZ_ = ringZ0_ = ringZ1_ = biasZ_ = 0;
     }
+    InitRowColLimits();
+}
+
+void GridData::SetRowLimits(int ringZ, int minX, int maxX) {
+    if (ringZ < 0 || ringZ >= sizeZ || rowLimits_.size() < (size_t)sizeZ * 2) return;
+    rowLimits_[(size_t)ringZ * 2] = (uint8_t)minX;
+    rowLimits_[(size_t)ringZ * 2 + 1] = (uint8_t)maxX;
+}
+
+void GridData::InitRowColLimits() {
+    // kiloblocks Restore after SetWindow: full ring span for active window
+    if (sizeX <= 0 || sizeZ <= 0) {
+        rowLimits_.clear();
+        colLimits_.clear();
+        return;
+    }
+    rowLimits_.assign((size_t)sizeZ * 2, 0xff);
+    colLimits_.assign((size_t)sizeX * 2, 0xff);
+    for (int z = 0; z < sizeZ; ++z) {
+        rowLimits_[(size_t)z * 2] = (uint8_t)ringX0_;
+        rowLimits_[(size_t)z * 2 + 1] = (uint8_t)ringX1_;
+    }
+    for (int x = 0; x < sizeX; ++x) {
+        colLimits_[(size_t)x * 2] = (uint8_t)ringZ0_;
+        colLimits_[(size_t)x * 2 + 1] = (uint8_t)ringZ1_;
+    }
+}
+
+bool GridData::IsHiddenPhysical(int rx, int rz) const {
+    // kiloblocks GridData::IsHidden — edge limits + drawDistance from view
+    const int rxCount = sizeX > 0 ? (sizeX + 15) / 16 : 0;
+    const int rzCount = sizeZ > 0 ? (sizeZ + 15) / 16 : 0;
+    if (rx < 0 || rz < 0 || rx >= rxCount || rz >= rzCount) return true;
+    if (columns_.empty()) return true;
+    const ChunkColumn& c = ColumnAt(rx, rz);
+    if (c.worldX == 0x7fffffff || c.pending) return true;
+
+    const int x0 = rx * 16, z0 = rz * 16;
+    if (!rowLimits_.empty() && !colLimits_.empty() &&
+        (size_t)z0 * 2 + 1 < rowLimits_.size() &&
+        (size_t)x0 * 2 + 1 < colLimits_.size()) {
+        const int rowMin = rowLimits_[(size_t)z0 * 2];
+        const int rowMax = rowLimits_[(size_t)z0 * 2 + 1];
+        const int colMin = colLimits_[(size_t)x0 * 2];
+        const int colMax = colLimits_[(size_t)x0 * 2 + 1];
+        if (rowMin == 0xff || rowMax == 0xff || colMin == 0xff || colMax == 0xff)
+            return true;
+        // Outer physical ring edge of the resident window is treated as
+        // "border" (kiloblocks hides until limits expand via UpdateBorderVariables).
+        // For a fully filled window this would hide the entire rim always —
+        // ONLY apply when that edge cell is outside the window AABB in world.
+        // Skip strict edge-hide when limits still equal full ring (post-Init).
+        const bool limitsFull =
+            rowMin == ringX0_ && rowMax == ringX1_ &&
+            colMin == ringZ0_ && colMax == ringZ1_;
+        if (!limitsFull) {
+            if (rowMin == x0 && ringX0_ == x0) return true;
+            if (rowMax == x0 + 15 && ringX1_ == x0 + 15) return true;
+            if (colMin == z0 && ringZ0_ == z0) return true;
+            if (colMax == z0 + 15 && ringZ1_ == z0 + 15) return true;
+        }
+    }
+
+    if (viewX_ == 0x7fffffff || viewZ_ == 0x7fffffff) return false;
+    const int dd = drawDistance_ > 0 ? drawDistance_ : viewDistanceCells_;
+    if (std::abs(viewX_ - c.worldX - 8) >= dd) return true;
+    if (dd <= std::abs(viewZ_ - c.worldZ - 8)) return true;
+    return false;
+}
+
+bool GridData::IsColumnHidden(int rx, int rz) const {
+    return IsHiddenPhysical(rx, rz);
+}
+
+bool GridData::IsColumnHiddenWorld(int worldX, int worldZ) const {
+    int ox = worldX & ~15, oz = worldZ & ~15;
+    if (sizeX <= 0 || sizeZ <= 0) return true;
+    if (ox < originX || ox >= originX + sizeX || oz < originZ || oz >= originZ + sizeZ)
+        return true;
+    return IsHiddenPhysical(WorldToColumnRx(ox), WorldToColumnRz(oz));
+}
+
+uint8_t GridData::GetColumnHidden(int rx, int rz) const {
+    const int rxCount = sizeX > 0 ? (sizeX + 15) / 16 : 0;
+    const int rzCount = sizeZ > 0 ? (sizeZ + 15) / 16 : 0;
+    if (rx < 0 || rz < 0 || rx >= rxCount || rz >= rzCount || columns_.empty())
+        return 1;
+    return ColumnAt(rx, rz).hidden;
+}
+
+void GridData::ProcessColumnVisibility(float dirX, float dirZ) {
+    // kiloblocks ProcessChunk show half: drain queue then scan window for hide/show
+    if (sizeX < 16 || sizeZ < 16) return;
+    const int rxCount = (sizeX + 15) / 16;
+    const int rzCount = (sizeZ + 15) / 16;
+
+    if (showHead_ < showQueue_.size()) {
+        while (showHead_ < showQueue_.size()) {
+            const auto p = showQueue_[showHead_++];
+            if (p.first < 0 || p.second < 0 || p.first >= rxCount || p.second >= rzCount)
+                continue;
+            ChunkColumn& c = ColumnAt(p.first, p.second);
+            if (c.hidden == 2) {
+                c.hidden = 0;
+                if (c.worldX != 0x7fffffff)
+                    MarkRegionDirty(c.worldX, 0, c.worldZ);
+                break; // one reveal per call
+            }
+        }
+        if (showHead_ >= showQueue_.size()) {
+            showQueue_.clear();
+            showHead_ = 0;
+        }
+        return; // kiloblocks: show drain exclusive with pending load same tick
+    }
+
+    int startX = originX, stepX = 16;
+    if (!(dirX >= 0.f)) {
+        stepX = -16;
+        startX = originX + sizeX - 16;
+    }
+    int startZ = originZ, stepZ = 16;
+    if (!(dirZ >= 0.f)) {
+        stepZ = -16;
+        startZ = originZ + sizeZ - 16;
+    }
+    int wz = startZ;
+    for (int j = 0; j < rzCount; ++j, wz += stepZ) {
+        int wx = startX;
+        for (int i = 0; i < rxCount; ++i, wx += stepX) {
+            const int rx = WorldToColumnRx(wx);
+            const int rz = WorldToColumnRz(wz);
+            ChunkColumn& c = ColumnAt(rx, rz);
+            if (c.pending || c.worldX == 0x7fffffff) continue;
+            if (!IsHiddenPhysical(rx, rz)) {
+                if (c.hidden == 1) {
+                    c.hidden = 2;
+                    showQueue_.push_back({rx, rz});
+                }
+            } else {
+                c.hidden = 1;
+            }
+        }
+    }
 }
 
 int GridData::WorldXFromRing(int px) const {
@@ -4953,7 +5097,7 @@ int GridData::FillMissingResidentColumns(bool saveToStorage) {
     return filled;
 }
 
-int GridData::ProcessStreaming(int budget) {
+int GridData::ProcessStreaming(int budget, float dirX, float dirZ) {
     (void)budget;
     // Hard cap: at most one column load/gen OR one deferred save per call.
     // Crossing a chunk boundary queues a strip of pendingLoads_; draining
@@ -5011,6 +5155,10 @@ int GridData::ProcessStreaming(int budget) {
                 MarkColumnModified(rx, rz);
             }
             SetColumnPending(rx, rz, false);
+            {
+                ChunkColumn& col = ColumnAt(rx, rz);
+                col.hidden = IsHiddenPhysical(rx, rz) ? 1 : 0;
+            }
             MarkColumnAndNeighborsDirty(pc.worldX, pc.worldZ);
             // Content is present only now — light was zeroed at SetView/Rebase.
             streamedLightCols_.push_back({pc.worldX, pc.worldZ});
@@ -5059,13 +5207,19 @@ int GridData::ProcessStreaming(int budget) {
             SaveColumn(rx, rz);
         ++done;
     }
+    // After stream work: update hide/show (kiloblocks ProcessChunk)
+    ProcessColumnVisibility(dirX, dirZ);
     return done;
 }
 
-bool GridData::SetView(float worldX, float worldZ) {
+bool GridData::SetView(float worldX, float worldZ, float dirX, float dirZ) {
     // kiloblocks SetView + SetWindow (GridDataChunk.cpp): pure PosMod ring.
     // Physical slot for world W is always PosMod(W, size)>>4 — overlap keeps
     // cells without memmove; leave/enter is by world AABB comparison.
+    (void)dirX; (void)dirZ; // enter-scan order reserved; visibility uses them in Process*
+    // Nearest column origin of the camera (kiloblocks NearestChunk)
+    viewX_ = ((int)std::floor(worldX)) & ~15;
+    viewZ_ = ((int)std::floor(worldZ)) & ~15;
     if (!streamingWorld_ || !storage_) return false;
     if (!pendingLoads_.empty()) return false; // drain first (kiloblocks pendingChunks_)
 
@@ -5112,6 +5266,7 @@ bool GridData::SetView(float worldX, float worldZ) {
             ClearColumnCells(rx, rz);
             col.modified = false;
             col.pending = false;
+            col.hidden = 1;
             col.worldX = 0x7fffffff;
             col.worldZ = 0x7fffffff;
         }
@@ -5132,6 +5287,8 @@ bool GridData::SetView(float worldX, float worldZ) {
             const bool wasInOld = (wx >= oldOx && wx < oldX1 && wz >= oldOz && wz < oldZ1);
             if (wasInOld && col.worldX == wx && col.worldZ == wz) {
                 col.pending = false;
+                // Keep shown if still in range; hide if past drawDistance after shift
+                col.hidden = IsHiddenPhysical(rx, rz) ? (uint8_t)1 : col.hidden;
                 continue; // overlap — cells already in physical slot
             }
             // Entering (or stale slot): clear + load/gen
@@ -5154,6 +5311,7 @@ bool GridData::SetView(float worldX, float worldZ) {
             col.worldZ = wz;
             col.modified = false;
             col.pending = true;
+            col.hidden = 1; // kiloblocks: enter starts hidden until ProcessChunk shows
             PendingColumn pc;
             pc.rx = rx;
             pc.rz = rz;
@@ -5192,7 +5350,9 @@ bool GridData::SetView(float worldX, float worldZ) {
 
     {
         const float fx = worldX, fz = worldZ;
-        std::sort(pendingLoads_.begin(), pendingLoads_.end(),
+        showQueue_.clear();
+    showHead_ = 0;
+    std::sort(pendingLoads_.begin(), pendingLoads_.end(),
                   [fx, fz](const PendingColumn& a, const PendingColumn& b) {
                       float ax = (float)(a.worldX + 8) - fx;
                       float az = (float)(a.worldZ + 8) - fz;

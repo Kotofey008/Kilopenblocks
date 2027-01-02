@@ -306,7 +306,15 @@ public:
     void Restore(const Vector& playerPos); // @ 0xa4d50
     void InvalidateLighting(); // @ 0x798f0
     int GetViewDistanceCells() const { return viewDistanceCells_; }
-    void SetViewDistanceCells(int v) { viewDistanceCells_ = v; }
+    void SetViewDistanceCells(int v) {
+        viewDistanceCells_ = v;
+        drawDistance_ = v > 0 ? v : 64;
+    }
+    int GetDrawDistance() const { return drawDistance_; }
+    bool IsColumnHidden(int rx, int rz) const;
+    bool IsColumnHiddenWorld(int worldX, int worldZ) const;
+    uint8_t GetColumnHidden(int rx, int rz) const;
+    void ProcessColumnVisibility(float dirX, float dirZ);
 
     // Bounds (from scene Globals)
     Vector worldMin{-576.f, -64.f, -576.f};
@@ -579,11 +587,13 @@ public:
 
     // Re-center window on world XZ; flush outgoing columns, queue incoming loads.
     // Binary/kiloblocks: SetView only queues; ProcessChunk drains 1 column/frame.
-    bool SetView(float worldX, float worldZ);
+    // dirX/dirZ optional look (camera forward) for enter-scan order + visibility.
+    bool SetView(float worldX, float worldZ, float dirX = 0.f, float dirZ = 1.f);
 
     // Drain pending save/load queue. budget = max columns processed this call.
     // Returns number of columns processed. Call every frame while streaming.
-    int ProcessStreaming(int budget = 2);
+    // budget columns; dir used for ProcessColumnVisibility after drain
+    int ProcessStreaming(int budget = 2, float dirX = 0.f, float dirZ = 1.f);
 
     bool HasPendingStreaming() const {
         return !pendingLoads_.empty() || !pendingSaves_.empty()
@@ -653,11 +663,13 @@ private:
     // Per XZ resident slot — kiloblocks ChunkColumn (world identity + flags).
     // worldX/Z = column origin in world (multiple of 16); 0x7fffffff = empty.
     // modified = needs EXP1 save; pending = queued for load/gen (ProcessStreaming).
+    // hidden: 0 = shown, 1 = hidden, 2 = queued to show (kiloblocks +0x…).
     struct ChunkColumn {
         int worldX = 0x7fffffff;
         int worldZ = 0x7fffffff;
         bool modified = false;
         bool pending = false;
+        uint8_t hidden = 0;
     };
     std::vector<ChunkColumn> columns_; // size = rxCount * rzCount, index = rx + rz*rxCount
     void EnsureColumnsSize();
@@ -674,6 +686,20 @@ private:
     int ColumnWorldX(int rx, int rz) const;
     int ColumnWorldZ(int rx, int rz) const;
 
+    // Ring edge limits (physical cell indices) — kiloblocks rowLimits_/colLimits_
+    void InitRowColLimits();
+    void SetRowLimits(int ringZ, int minX, int maxX);
+
     ColumnGenFn streamGenFn_ = nullptr;
     void* streamGenUser_ = nullptr;
+
+    // View / hide state (kiloblocks viewX_/viewZ_/drawDistance_/showQueue_)
+    int viewX_ = 0x7fffffff;
+    int viewZ_ = 0x7fffffff;
+    int drawDistance_ = 64;
+    std::vector<uint8_t> rowLimits_; // sizeZ*2: minX,maxX per ring z cell
+    std::vector<uint8_t> colLimits_; // sizeX*2: minZ,maxZ per ring x cell
+    std::vector<std::pair<int, int>> showQueue_; // physical (rx,rz) to reveal
+    size_t showHead_ = 0;
+    bool IsHiddenPhysical(int rx, int rz) const;
 };
