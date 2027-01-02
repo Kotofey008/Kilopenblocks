@@ -122,11 +122,13 @@ public:
         return d;
     }
 
-    // Step 2: heightmap
+    // Step 2: heightmap — skyHeight_ indexed by PosMod(world) like data_
     void RebuildHeightmap(GridData& grid);
     void RefreshColumnSky(GridData& grid, int worldOx, int worldOz, int colsX = 1, int colsZ = 1);
     void UpdateColumnSunRays(GridData& grid, int worldOx, int worldOz); // after stream load/gen
-    void RecalcHeightColumn(GridData& grid, int lx, int lz);
+    /** Recalc one XZ column; wx/wz are WORLD coordinates. */
+    void RecalcHeightColumn(GridData& grid, int wx, int wz);
+    /** Window-local → world (compat). Prefer GetSkyHeightWorld. */
     int GetSkyHeightLocal(int lx, int lz) const;
     int GetSkyHeightWorld(int wx, int wz) const;
     bool IsSkyLit(int wx, int wy, int wz) const;
@@ -160,7 +162,8 @@ private:
     bool tableDirty_ = true;
 
     int Index(int x, int y, int z) const;
-    int XZIndex(int lx, int lz) const { return lx + sizeX_ * lz; }
+    // Physical XZ index into skyHeight_ (PosMod world — matches data_ / GridData ring).
+    int XZPhysical(int wx, int wz) const;
     void InitDefaultCurves();
 
     void SetSky(int wx, int wy, int wz, int sky);

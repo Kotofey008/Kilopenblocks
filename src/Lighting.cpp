@@ -213,6 +213,11 @@ int LightMap::Index(int x, int y, int z) const {
     return px + sizeX_ * (ly + sizeY_ * pz);
 }
 
+int LightMap::XZPhysical(int wx, int wz) const {
+    if (sizeX_ <= 0 || sizeZ_ <= 0) return 0;
+    return PosModLight(wx, sizeX_) + sizeX_ * PosModLight(wz, sizeZ_);
+}
+
 void LightMap::InitDefaultCurves() {
     for (int i = 0; i < 16; ++i) {
         float t = (float)i / 15.f;
@@ -286,10 +291,11 @@ bool LightMap::RebaseToGrid(GridData& grid, int oldOx, int oldOz) {
                         int i = Index(x, y, z);
                         if (i >= 0) data_[(size_t)i] = 0;
                     }
-                    int llx = x - ox_, llz = z - oz_;
-                    if (llx >= 0 && llz >= 0 && llx < sizeX_ && llz < sizeZ_ &&
-                        !skyHeight_.empty())
-                        skyHeight_[(size_t)XZIndex(llx, llz)] = 0;
+                    // skyHeight_ is physical PosMod — same slot as data_ XZ
+                    if (!skyHeight_.empty()) {
+                        const size_t si = (size_t)XZPhysical(x, z);
+                        if (si < skyHeight_.size()) skyHeight_[si] = 0;
+                    }
                 }
             }
         }
@@ -333,36 +339,46 @@ void LightMap::Init(GridData& grid) {
     PropagateBlockLights(grid);
 }
 
-void LightMap::RecalcHeightColumn(GridData& grid, int lx, int lz) {
+void LightMap::RecalcHeightColumn(GridData& grid, int wx, int wz) {
+    // wx/wz = WORLD. Storage index = PosMod (aligned with data_ / GridData ring).
+    int lx = wx - ox_, lz = wz - oz_;
     if (lx < 0 || lz < 0 || lx >= sizeX_ || lz >= sizeZ_) return;
     int y = sizeY_;
     while (y > 0) {
-        int wx = lx + ox_, wy = (y - 1) + oy_, wz = lz + oz_;
+        int wy = (y - 1) + oy_;
         int cidx = grid.CoordToIndex(wx, wy, wz);
         // Directional vertical light flow (slabs/stairs/doors) — not Opacity>=15.
         if (cidx >= 0 && LightRules::BlocksSkyAt(grid, cidx))
             break;
         --y;
     }
-    skyHeight_[(size_t)XZIndex(lx, lz)] = (uint16_t)y;
+    if (skyHeight_.empty()) return;
+    const size_t si = (size_t)XZPhysical(wx, wz);
+    if (si < skyHeight_.size())
+        skyHeight_[si] = (uint16_t)y;
 }
 
 void LightMap::RebuildHeightmap(GridData& grid) {
     if (sizeX_ <= 0 || sizeZ_ <= 0) return;
     skyHeight_.assign((size_t)sizeX_ * (size_t)sizeZ_, 0);
-    for (int z = 0; z < sizeZ_; ++z)
-        for (int x = 0; x < sizeX_; ++x)
-            RecalcHeightColumn(grid, x, z);
+    // Iterate resident window in WORLD space so PosMod slots match cells.
+    for (int wz = oz_; wz < oz_ + sizeZ_; ++wz)
+        for (int wx = ox_; wx < ox_ + sizeX_; ++wx)
+            RecalcHeightColumn(grid, wx, wz);
 }
 
 int LightMap::GetSkyHeightLocal(int lx, int lz) const {
-    if (lx < 0 || lz < 0 || lx >= sizeX_ || lz >= sizeZ_ || skyHeight_.empty())
-        return sizeY_;
-    return (int)skyHeight_[(size_t)XZIndex(lx, lz)];
+    // Compat: local window offsets → world.
+    return GetSkyHeightWorld(lx + ox_, lz + oz_);
 }
 
 int LightMap::GetSkyHeightWorld(int wx, int wz) const {
-    return GetSkyHeightLocal(wx - ox_, wz - oz_);
+    int lx = wx - ox_, lz = wz - oz_;
+    if (lx < 0 || lz < 0 || lx >= sizeX_ || lz >= sizeZ_ || skyHeight_.empty())
+        return sizeY_;
+    const size_t si = (size_t)XZPhysical(wx, wz);
+    if (si >= skyHeight_.size()) return sizeY_;
+    return (int)skyHeight_[si];
 }
 
 bool LightMap::IsSkyLit(int wx, int wy, int wz) const {
@@ -371,7 +387,7 @@ bool LightMap::IsSkyLit(int wx, int wy, int wz) const {
     int lx = wx - ox_, lz = wz - oz_;
     if (lx < 0 || lz < 0 || lx >= sizeX_ || lz >= sizeZ_) return true;
     int ly = wy - oy_;
-    return ly >= GetSkyHeightLocal(lx, lz);
+    return ly >= GetSkyHeightWorld(wx, wz);
 }
 
 // =============================================================================
@@ -407,7 +423,7 @@ void LightMap::Enqueue(LightLayer layer, int x0, int y0, int z0, int x1, int y1,
 void LightMap::OnBlockChange(GridData& grid, int wx, int wy, int wz, int emitRadius) {
     int lx = wx - ox_, lz = wz - oz_;
     if (lx >= 0 && lz >= 0 && lx < sizeX_ && lz < sizeZ_)
-        RecalcHeightColumn(grid, lx, lz);
+        RecalcHeightColumn(grid, wx, wz);
 
     // Sky queue (pad ±16 for chunk seam). ProcessLightQueue re-queues until done.
     int R = emitRadius > 0 ? emitRadius : 2;
@@ -440,12 +456,12 @@ int LightMap::RunUpdate(GridData& grid, const LightUpdateBox& box, int cellBudge
     // neighbour often arrived after the dark cell was already finalized at 0.
     // Use a priority-style multi-pass / BFS so light walks into caves.
     if (box.layer == LightLayer::Sky) {
-        // Heightmap for columns in box (isSkyLit)
+        // Heightmap for columns in box (IsSkyLit) — world coords → PosMod skyHeight_
         for (int z = box.z0; z <= box.z1; ++z)
             for (int x = box.x0; x <= box.x1; ++x) {
                 int lx = x - ox_, lz = z - oz_;
                 if (lx >= 0 && lz >= 0 && lx < sizeX_ && lz < sizeZ_)
-                    RecalcHeightColumn(grid, lx, lz);
+                    RecalcHeightColumn(grid, x, z);
             }
 
         // Seed: sky-lit cells → 15; opaque → 0; others keep current as starting point
@@ -724,9 +740,10 @@ void LightMap::PropagateSky(GridData& grid, int lx0, int lx1, int ly0, int ly1, 
     std::queue<int> q;
     for (int z = lz0; z < lz1; ++z) {
         for (int x = lx0; x < lx1; ++x) {
-            RecalcHeightColumn(grid, x, z);
+            int wx = x + ox_, wz = z + oz_;
+            RecalcHeightColumn(grid, wx, wz);
             for (int y = ly0; y < ly1; ++y) {
-                int wx = x + ox_, wy = y + oy_, wz = z + oz_;
+                int wy = y + oy_;
                 int idx = Index(wx, wy, wz);
                 if (idx < 0) continue;
                 int blk = LightPack::Block(data_[(size_t)idx]);
