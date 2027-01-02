@@ -476,23 +476,21 @@ void GridData::SetCell(int x, int y, int z, unsigned char type, unsigned short s
 // Region array (binary +0x80, stride 0xa4) — XZ index only
 // ---------------------------------------------------------------------------
 void GridData::InitRegions() {
-    // Cover world XZ with 16-aligned region cells.
-    int minX = originX & ~15;
-    int minZ = originZ & ~15;
-    int maxX = (originX + sizeX + 15) & ~15;
-    int maxZ = (originZ + sizeZ + 15) & ~15;
-    regionOriginRx_ = minX >> 4;
-    regionOriginRz_ = minZ >> 4;
-    regionCountX_ = (maxX - minX) >> 4;
-    regionCountZ_ = (maxZ - minZ) >> 4;
+    // Physical ring slots: one Region per PosMod column (same layout as columns_).
+    regionCountX_ = sizeX > 0 ? (sizeX + 15) / 16 : 0;
+    regionCountZ_ = sizeZ > 0 ? (sizeZ + 15) / 16 : 0;
     if (regionCountX_ < 1) regionCountX_ = 1;
     if (regionCountZ_ < 1) regionCountZ_ = 1;
+    // Debug only: window min as "origin" of linear dump tools
+    regionOriginRx_ = (originX & ~15) >> 4;
+    regionOriginRz_ = (originZ & ~15) >> 4;
     regions_.assign((size_t)regionCountX_ * (size_t)regionCountZ_, Region{});
-    for (int rz = 0; rz < regionCountZ_; ++rz) {
-        for (int rx = 0; rx < regionCountX_; ++rx) {
-            Region& r = regions_[(size_t)rz * (size_t)regionCountX_ + (size_t)rx];
-            int wx = (regionOriginRx_ + rx) * 16;
-            int wz = (regionOriginRz_ + rz) * 16;
+    // Stamp world identity from current window via pure PosMod slots
+    for (int wz = originZ; wz < originZ + sizeZ; wz += 16) {
+        for (int wx = originX; wx < originX + sizeX; wx += 16) {
+            const int prx = WorldToColumnRx(wx);
+            const int prz = WorldToColumnRz(wz);
+            Region& r = regions_[(size_t)prz * (size_t)regionCountX_ + (size_t)prx];
             r.Init(wx, 0, wz);
             r.active() = 1;
             r.dirty() = 0;
@@ -505,40 +503,54 @@ void GridData::InitRegions() {
     waterClockMs_ = 0;
 }
 
-GridData::Region* GridData::GetRegionByIndex(int rx, int rz) {
-    int ix = rx - regionOriginRx_;
-    int iz = rz - regionOriginRz_;
-    if (ix < 0 || iz < 0 || ix >= regionCountX_ || iz >= regionCountZ_)
+GridData::Region* GridData::GetRegionByIndex(int prx, int prz) {
+    // prx/prz = physical ring column indices [0, regionCount)
+    if (prx < 0 || prz < 0 || prx >= regionCountX_ || prz >= regionCountZ_)
         return nullptr;
-    return &regions_[(size_t)iz * (size_t)regionCountX_ + (size_t)ix];
+    return &regions_[(size_t)prz * (size_t)regionCountX_ + (size_t)prx];
 }
 
 GridData::Region* GridData::GetRegionByWorld(int worldX, int worldZ) {
     int ox = worldX & ~15;
     int oz = worldZ & ~15;
-    return GetRegionByIndex(ox >> 4, oz >> 4);
+    // Outside resident window → no region (same as cells)
+    if (sizeX <= 0 || sizeZ <= 0) return nullptr;
+    if (ox < originX || ox >= originX + sizeX || oz < originZ || oz >= originZ + sizeZ)
+        return nullptr;
+    return GetRegionByIndex(WorldToColumnRx(ox), WorldToColumnRz(oz));
 }
 
 const GridData::Region* GridData::GetRegionByWorld(int worldX, int worldZ) const {
     int ox = worldX & ~15;
     int oz = worldZ & ~15;
-    int ix = (ox >> 4) - regionOriginRx_;
-    int iz = (oz >> 4) - regionOriginRz_;
-    if (ix < 0 || iz < 0 || ix >= regionCountX_ || iz >= regionCountZ_)
+    if (sizeX <= 0 || sizeZ <= 0) return nullptr;
+    if (ox < originX || ox >= originX + sizeX || oz < originZ || oz >= originZ + sizeZ)
         return nullptr;
-    return &regions_[(size_t)iz * (size_t)regionCountX_ + (size_t)ix];
+    int prx = WorldToColumnRx(ox);
+    int prz = WorldToColumnRz(oz);
+    if (prx < 0 || prz < 0 || prx >= regionCountX_ || prz >= regionCountZ_)
+        return nullptr;
+    return &regions_[(size_t)prz * (size_t)regionCountX_ + (size_t)prx];
 }
 
 void GridData::MarkRegionDirty(int x, int /*y*/, int z) {
-    // Binary: region[rx,rz] + 0x1f = 1. Origin = coord & ~15 (two's-complement).
+    // Dirty the physical ring slot that currently owns this world column.
     int ox = x & ~15;
     int oz = z & ~15;
-    int ix = (ox >> 4) - regionOriginRx_;
-    int iz = (oz >> 4) - regionOriginRz_;
-    if (ix < 0 || iz < 0 || ix >= regionCountX_ || iz >= regionCountZ_)
+    if (sizeX <= 0 || sizeZ <= 0) return;
+    if (ox < originX || ox >= originX + sizeX || oz < originZ || oz >= originZ + sizeZ)
         return;
-    int flat = iz * regionCountX_ + ix;
+    int prx = WorldToColumnRx(ox);
+    int prz = WorldToColumnRz(oz);
+    if (prx < 0 || prz < 0 || prx >= regionCountX_ || prz >= regionCountZ_)
+        return;
+    int flat = prz * regionCountX_ + prx;
     Region& r = regions_[(size_t)flat];
+    // Keep region world identity in sync (enter/leave may have restamped columns)
+    if (r.x != ox || r.z != oz) {
+        r.x = ox;
+        r.z = oz;
+    }
     if (r.dirty() != 0) return; // already on sparse list
     r.dirty() = 1;
     r.active() = 1;
@@ -601,13 +613,15 @@ bool GridData::GetLightDirtyAABB(int& minX, int& minY, int& minZ,
 void GridData::ClearRegionDirtyAt(int worldOx, int worldOz) {
     int ox = worldOx & ~15;
     int oz = worldOz & ~15;
-    int ix = (ox >> 4) - regionOriginRx_;
-    int iz = (oz >> 4) - regionOriginRz_;
-    if (ix < 0 || iz < 0 || ix >= regionCountX_ || iz >= regionCountZ_)
+    if (sizeX <= 0 || sizeZ <= 0) return;
+    if (ox < originX || ox >= originX + sizeX || oz < originZ || oz >= originZ + sizeZ)
         return;
-    int flat = iz * regionCountX_ + ix;
+    int prx = WorldToColumnRx(ox);
+    int prz = WorldToColumnRz(oz);
+    if (prx < 0 || prz < 0 || prx >= regionCountX_ || prz >= regionCountZ_)
+        return;
+    int flat = prz * regionCountX_ + prx;
     regions_[(size_t)flat].dirty() = 0;
-    // Compact sparse list (swap-erase matching flats)
     for (size_t i = 0; i < dirtyRegionIndices_.size(); ) {
         if (dirtyRegionIndices_[i] == flat) {
             dirtyRegionIndices_[i] = dirtyRegionIndices_.back();
@@ -5149,20 +5163,30 @@ bool GridData::SetView(float worldX, float worldZ) {
         }
     }
 
-    // Regions track world column origins for mesh dirty
+    // Restamp region WORLD identity on physical slots (mesh key = r.x/r.z).
     regionOriginRx_ = (originX & ~15) >> 4;
     regionOriginRz_ = (originZ & ~15) >> 4;
     dirtyRegionIndices_.clear();
     dirtyRegions_.clear();
-    for (int rz = 0; rz < regionCountZ_; ++rz) {
-        for (int rx = 0; rx < regionCountX_; ++rx) {
-            Region& r = regions_[(size_t)rz * (size_t)regionCountX_ + (size_t)rx];
-            // Region slots are still window-linear in our mesher; world = origin+rx*16
-            int wx = originX + rx * 16;
-            int wz = originZ + rz * 16;
-            r.Init(wx, 0, wz);
-            r.active() = 1;
-            r.dirty() = 0;
+    if ((int)regions_.size() != regionCountX_ * regionCountZ_ ||
+        regionCountX_ != (sizeX + 15) / 16 || regionCountZ_ != (sizeZ + 15) / 16) {
+        InitRegions();
+    } else {
+        // Clear all, then stamp window coverage (overlap keeps mesh via world key in GL)
+        for (size_t i = 0; i < regions_.size(); ++i) {
+            regions_[i].Init(0x7fffffff, 0, 0x7fffffff);
+            regions_[i].active() = 0;
+            regions_[i].dirty() = 0;
+        }
+        for (int wz = newOz; wz < newZ1; wz += 16) {
+            for (int wx = newOx; wx < newX1; wx += 16) {
+                const int prx = WorldToColumnRx(wx);
+                const int prz = WorldToColumnRz(wz);
+                Region& r = regions_[(size_t)prz * (size_t)regionCountX_ + (size_t)prx];
+                r.Init(wx, 0, wz);
+                r.active() = 1;
+                r.dirty() = 0;
+            }
         }
     }
 

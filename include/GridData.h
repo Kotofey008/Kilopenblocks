@@ -360,10 +360,12 @@ public:
     // Bias at Store() — physical layout of storeTypes_/storeStates_.
     int storeBiasX_ = 0, storeBiasZ_ = 0;
 
-    // Binary region array at GridData+0x80, stride 0xa4, indexed by XZ only.
-    // SetCell writes region[rx,rz]+0x1f = 1; Region::Update clears after AddMesh.
+    // Region array: PHYSICAL ring slots (same as columns_) — index =
+    //   (PosMod(worldZ,sizeZ)>>4) * regionCountX_ + (PosMod(worldX,sizeX)>>4)
+    // Region.x/z hold current WORLD column origin; after SetWindow they track the
+    // world identity of that physical slot (kiloblocks-style).
     std::vector<Region> regions_;
-    int regionOriginRx_ = 0; // world region index of regions_[0]
+    int regionOriginRx_ = 0; // unused for lookup (compat); kept for debug dumps
     int regionOriginRz_ = 0;
     int regionCountX_ = 0;
     int regionCountZ_ = 0;
