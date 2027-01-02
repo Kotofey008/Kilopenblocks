@@ -686,4 +686,23 @@ private:
     bool IsColumnPending(int rx, int rz) const;
     void ClearColumnCells(int rx, int rz); // zero 16×Y×16 physical cells
     // Prefer meta.world when assigned; else origin + rx*16 (legacy).
-    
+
+    // Ring edge limits (physical cell indices) — kiloblocks rowLimits_/colLimits_
+    void InitRowColLimits();
+    void SetRowLimits(int ringZ, int minX, int maxX);
+    // kiloblocks: expand row/col limits after a column is resident; returns neighbour flags
+    unsigned UpdateBorderVariables(int rx, int rz);
+
+    ColumnGenFn streamGenFn_ = nullptr;
+    void* streamGenUser_ = nullptr;
+
+    // View / hide state (kiloblocks viewX_/viewZ_/drawDistance_/showQueue_)
+    int viewX_ = 0x7fffffff;
+    int viewZ_ = 0x7fffffff;
+    int drawDistance_ = 64;
+    std::vector<uint8_t> rowLimits_; // sizeZ*2: minX,maxX per ring z cell
+    std::vector<uint8_t> colLimits_; // sizeX*2: minZ,maxZ per ring x cell
+    std::vector<std::pair<int, int>> showQueue_; // physical (rx,rz) to reveal
+    size_t showHead_ = 0;
+    bool IsHiddenPhysical(int rx, int rz) const;
+};
